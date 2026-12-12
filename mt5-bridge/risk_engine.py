@@ -58,7 +58,7 @@ def calculate_position_size(
 
     risk_per_lot = loss_per_lot + costs_per_lot
     raw_volume = allowed_risk / risk_per_lot
-    volume = min(volume_max, _floor_to_step(raw_volume, volume_step))
+    volume = _floor_to_step(min(raw_volume, volume_max), volume_step)
     if volume + 1e-12 < volume_min:
         return {
             "approved": False,
