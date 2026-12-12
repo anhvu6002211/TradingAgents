@@ -11,6 +11,18 @@ This branch adds the first isolated building blocks. It does **not** enable live
 - The TypeScript adapter has an explicit tool-name allowlist.
 - Use a demo terminal first. Never paste API keys or account passwords into source files.
 
+## ViLao model endpoint
+
+The repository already has an OpenAI-compatible provider. To use ViLao from a PowerShell session, set:
+
+```powershell
+$env:TRADINGAGENTS_BASE_URL = "https://api.vilao.ai/v1"
+$env:TRADINGAGENTS_MODEL = "<exact-model-id-from-your-ViLao-account>"
+$env:TRADINGAGENTS_MODEL_API_KEY = "<your-private-api-key>"
+```
+
+Do not commit the key, put it in a source file, or paste it into chat. Function calling is model-dependent: the platform's compatibility does not guarantee that every marketplace model returns valid tool calls. Before relying on a selected model, run a controlled tool-calling test with a harmless dummy tool. No model ID or API key is hard-coded by this branch.
+
 ## Windows setup (HP Victus)
 
 1. Install Python 3.11 or a version supported by the installed MetaTrader 5 terminal package.
