@@ -33,12 +33,13 @@ import { type ProviderDeps, providerOf } from "../models/providers.js";
 import { computeTools, dataTools } from "../tools/catalog.js";
 import type { EvidenceStore } from "../tools/evidence-store.js";
 import { evidenceTool, ToolRegistry } from "../tools/index.js";
+import type { Tool } from "../tools/tool.js";
 import { Engine, type RestoredState } from "./engine.js";
 import { Memory } from "./memory.js";
 import type { ClosesSource } from "./settlement.js";
 import type { RemoteSessions, RemoteSummary } from "./sync.js";
 
-type EngineSettings = {
+export type EngineSettings = {
   model: ModelRoute;
   /** What a question and its agents may use; the defaults (step guards only) unless given. */
   limits?: Limits;
@@ -49,6 +50,8 @@ type EngineSettings = {
   fetch?: typeof globalThis.fetch;
   /** The data providers to use instead of this setup's own (recorded answers, say). */
   providers?: Providers;
+  /** Additional explicitly opted-in tools, such as the local read-only MT5 bridge. */
+  extraTools?: readonly Tool[];
   /** The model's context window in tokens; requests of the main agent and sub-agents are kept within it. */
   contextWindow?: number;
   /** What the model takes in and writes at most, when its catalog entry says. */
@@ -180,7 +183,7 @@ export function createEngine(settings: EngineSettings): Engine {
   const offered = dataTools(data, clock);
   // Every tool is offered; one whose data no source here serves says so when called, and the
   // session shows the sign-up nudge then (once).
-  const tools = offered.map(([, tool]) => tool);
+  const tools = [...offered.map(([, tool]) => tool), ...(settings.extraTools ?? [])];
   const capabilityOf = new Map(offered.map(([capability, tool]) => [tool.name, capability]));
   const hasMarketData = served.has("priceHistory");
   const missing = [...new Set(offered.map(([capability]) => capability))].filter((c) => !served.has(c));
