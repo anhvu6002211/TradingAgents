@@ -110,7 +110,7 @@ def mt5_get_account_snapshot() -> dict:
     if account is None:
         raise RuntimeError(f"Cannot read MT5 account: {mt5.last_error()}")
     return {key: _plain(getattr(account, key, None)) for key in
-            ("login", "server", "currency", "balance", "equity", "profit",
+            ("currency", "balance", "equity", "profit",
              "margin", "margin_free", "margin_level", "leverage", "trade_allowed")}
 
 
@@ -128,7 +128,7 @@ def mt5_get_open_positions() -> dict:
         if position.sl and position.sl > 0:
             risk = mt5.order_calc_profit(position.type, position.symbol, position.volume,
                                          position.price_open, position.sl)
-            risk = abs(float(risk)) if risk is not None else None
+            risk = max(0.0, -float(risk)) if risk is not None else None
         rows.append({
             "ticket": int(position.ticket), "symbol": position.symbol, "side": side,
             "volume": float(position.volume), "open_price": float(position.price_open),
@@ -178,9 +178,11 @@ def mt5_calculate_position_size(symbol: str, side: str,
     if account is None:
         raise RuntimeError("Cannot read MT5 account")
     order_type = mt5.ORDER_TYPE_BUY if side == "buy" else mt5.ORDER_TYPE_SELL
-    one_lot_pl = mt5.order_calc_profit(order_type, symbol, 1.0, entry_price, stop_loss_price)
-    if one_lot_pl is None or float(one_lot_pl) >= 0:
-        raise RuntimeError(f"Cannot calculate a valid one-lot stop loss: {mt5.last_error()}")
+    probe_volume = max(float(info.volume_min), min(1.0, float(info.volume_max)))
+    probe_pl = mt5.order_calc_profit(order_type, symbol, probe_volume, entry_price, stop_loss_price)
+    if probe_pl is None or float(probe_pl) >= 0:
+        raise RuntimeError(f"Cannot calculate a valid stop loss: {mt5.last_error()}")
+    loss_per_lot = abs(float(probe_pl)) / probe_volume
     positions = mt5_get_open_positions()["positions"]
     existing_risks = [row["risk_to_stop_account_currency"] for row in positions]
     per_trade_pct = float(os.environ.get("MT5_PER_TRADE_RISK_PCT", "0.01"))
@@ -190,7 +192,7 @@ def mt5_calculate_position_size(symbol: str, side: str,
         balance=float(account.balance),
         per_trade_risk_pct=per_trade_pct,
         max_total_risk_pct=max_total_pct,
-        loss_per_lot=abs(float(one_lot_pl)),
+        loss_per_lot=loss_per_lot,
         costs_per_lot=costs_per_lot,
         volume_min=float(info.volume_min),
         volume_max=float(info.volume_max),
@@ -200,7 +202,7 @@ def mt5_calculate_position_size(symbol: str, side: str,
     return {
         "symbol": symbol, "side": side, "entry_price": entry_price,
         "stop_loss_price": stop_loss_price, "account_currency": account.currency,
-        "balance": float(account.balance), "loss_per_lot": abs(float(one_lot_pl)),
+        "balance": float(account.balance), "loss_per_lot": loss_per_lot,
         "estimated_costs_per_lot": costs_per_lot,
         "risk_settings": {"per_trade_pct": per_trade_pct, "max_total_pct": max_total_pct},
         "decision": result,
