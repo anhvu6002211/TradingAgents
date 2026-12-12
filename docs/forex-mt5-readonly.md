@@ -12,18 +12,26 @@ This branch contains opt-in Forex research building blocks. It does **not** enab
 - The TypeScript adapter has an explicit tool-name allowlist.
 - Use a demo terminal first. Never paste API keys or account passwords into source files.
 
-## Forex analysis architecture
+## Forex Trading Desk: eight AI agents + independent Risk Engine
 
-The opt-in `createForexMt5Engine(settings)` adds six specialist agents and instructs the main agent to consult all six for each eligible Forex setup:
+The opt-in `createForexMt5Engine(settings)` adds eight specialist agents. The main agent is instructed to consult all eight for each eligible setup:
 
-1. `fx-trend-h4`: primary trend and market regime from closed H4 candles.
-2. `fx-structure-h1`: H1 swings, support/resistance, break of structure and invalidation.
-3. `fx-trigger-m15`: M15 confirmation, entry trigger and stale-tick checks.
-4. `fx-volatility-execution`: Bid/Ask, spread and broker symbol constraints.
-5. `fx-portfolio-exposure`: account currency, open positions and measured risk-to-stop.
-6. `fx-risk-challenger`: independent attempt to disprove the setup; the deterministic MT5 sizing tool remains authoritative.
+1. `fx-trend-analyst` — H4/H1 trend, swing structure and market regime from completed candles.
+2. `fx-technical-analyst` — H1/M15 price structure, support/resistance, breakouts, retests and entry confirmation.
+3. `fx-macro-analyst` — central-bank policy, rates, USD drivers and economic releases.
+4. `fx-sentiment-analyst` — positioning, crowding and market sentiment.
+5. `fx-bull-researcher` — strongest evidence-based BUY thesis and its invalidation.
+6. `fx-bear-researcher` — strongest evidence-based SELL thesis and its invalidation.
+7. `fx-trader-agent` — synthesizes analysis and debate into BUY/SELL/HOLD with conditional entry, SL, TP and holding horizon.
+8. `fx-risk-challenger` — challenges the proposed setup, broker conditions and aggregate exposure.
 
-The intended decision flow is H4 bias -> H1 setup -> M15 confirmation -> independent risk challenge -> BUY / SELL / HOLD report for a human to review. The agents do not place trades. Missing or stale data, conflicting timeframes, unknown open-position risk, or a broker minimum volume above the risk budget must result in HOLD.
+The deterministic Risk Engine is separate from the eight AI agents. It remains the only authority for position sizing, per-trade risk, aggregate open-position risk, broker minimum volume and risk acceptance. It can reject a proposal regardless of the AI consensus.
+
+### Important: macro and sentiment data providers
+
+The current branch does not yet connect a live economic-calendar/news provider or a positioning/sentiment provider. Those two agents are deliberately configured to report **DATA UNAVAILABLE** unless current, timestamped evidence is explicitly supplied through the analysis request or a connected tool. They must not invent headlines, event values, COT/retail positioning, order flow or sentiment scores. Connecting reliable providers is a separate implementation step; until then, do not treat their reports as live market intelligence.
+
+The intended decision flow is H4 trend -> H1/M15 technical setup -> macro/sentiment evidence check -> bull/bear debate -> Trader Agent proposal -> Risk Challenger -> deterministic Risk Engine -> human review. The agents do not place trades. Missing/stale data, conflicting timeframes, unknown open-position risk, or a broker minimum volume above the risk budget must result in HOLD.
 
 ## Balanced analysis gate
 
@@ -32,7 +40,7 @@ The intended decision flow is H4 bias -> H1 setup -> M15 confirmation -> indepen
 - Suggested MT5 polling interval: 10 seconds.
 - A full multi-agent run is eligible only on a new completed H1 candle or a changed non-empty setup fingerprint.
 - Default cooldown: 60 minutes.
-- Default ceiling: 6 full AI runs per UTC day (about 180 in a 30-day month if every daily allowance is used).
+- Default ceiling: 6 full desk runs per UTC day (about 180 in a 30-day month if every daily allowance is used). A full desk run may produce multiple model/API calls because it invokes eight agents; this is not a six-call API limit.
 - The gate is in-memory. A caller that needs limits to survive restarts must persist its state.
 - The gate does not enforce a currency spend ceiling; provider usage and pricing still need a separate budget guard.
 
@@ -47,7 +55,7 @@ const decision = gate.shouldAnalyze({
   setupFingerprint: currentSetupFingerprint,
 });
 if (decision.analyze) {
-  // Ask the engine only when the gate allows a full six-agent analysis.
+  // Ask the engine only when the gate allows a full eight-agent desk run.
   const turn = engine.ask("Analyze the current Forex setup in read-only mode.");
 }
 ```
@@ -105,7 +113,7 @@ The MCP server is launched by the TypeScript client as `python -u mt5-bridge/ser
 
 ## Risk sizing
 
-`risk_engine.py` is deterministic and separate from the AI. Monetary inputs must be in the account currency. It:
+`risk_engine.py` is deterministic and separate from the AI. It:
 - applies a per-trade risk ceiling and an aggregate portfolio ceiling;
 - includes estimated costs per lot;
 - sums current position risk;
@@ -117,8 +125,9 @@ The bridge position-sizing tool reads operator-only settings from environment va
 
 ## Current integration and verification status
 
-- The default CLI still does not start MT5 automatically or run the Balanced scheduler. Programmatic callers can explicitly opt in with `createForexMt5Engine(settings)` from `src/forex/engine.ts`; it adds the six Forex agents and allowlisted MT5 tools, and returns a `close()` function that must be called when the session ends.
+- The default CLI still does not start MT5 automatically or run the Balanced scheduler. Programmatic callers can explicitly opt in with `createForexMt5Engine(settings)` from `src/forex/engine.ts`; it adds the eight Forex agents and allowlisted MT5 tools, and returns a `close()` function that must be called when the session ends.
 - The MCP process starts lazily on the first MT5 tool call.
 - The Balanced gate is a separate helper; it must be called by the application before starting a full AI run. Its daily count resets on UTC date change and is not persisted across process restarts.
 - ViLao has not been tested with a real account API key/model in this branch. Confirm the chosen model's function-calling behavior locally before using it.
+- Macro/news and sentiment/positioning providers are not connected yet. The corresponding agents must report unavailable data rather than hallucinate.
 - Do not run this branch against a live account. Keep all testing read-only on an MT5 demo terminal.
