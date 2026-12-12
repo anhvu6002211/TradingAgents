@@ -222,7 +222,9 @@ def mt5_calculate_position_size(symbol: str, side: str,
     )
     return {
         "symbol": symbol, "side": side, "entry_price": entry_price,
-        "stop_loss_price": stop_loss_price, "current_market_price": current_price,\n        "entry_deviation_points": entry_deviation_points, "tick_age_seconds": tick_age,\n        "account_currency": account.currency,
+        "stop_loss_price": stop_loss_price, "current_market_price": current_price,
+        "entry_deviation_points": entry_deviation_points, "tick_age_seconds": tick_age,
+        "account_currency": account.currency,
         "balance": float(account.balance), "loss_per_lot": loss_per_lot,
         "estimated_costs_per_lot": costs_per_lot,
         "risk_settings": {"per_trade_pct": per_trade_pct, "max_total_pct": max_total_pct},
