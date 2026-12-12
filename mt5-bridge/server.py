@@ -1,0 +1,163 @@
+"""Local stdio MCP bridge for MetaTrader 5. Read-only by design."""
+from __future__ import annotations
+
+import os
+from datetime import datetime, timezone
+from typing import Any
+
+from mcp.server.fastmcp import FastMCP
+
+mcp = FastMCP("mt5-readonly")
+_mt5 = None
+
+
+def _terminal():
+    global _mt5
+    if _mt5 is None:
+        try:
+            import MetaTrader5 as mt5
+        except ImportError as exc:
+            raise RuntimeError("MetaTrader5 Python package is not installed in this Windows environment.") from exc
+        terminal_path = os.environ.get("MT5_TERMINAL_PATH")
+        initialized = mt5.initialize(terminal_path) if terminal_path else mt5.initialize()
+        if not initialized:
+            raise RuntimeError(f"MT5 initialize failed: {mt5.last_error()}")
+        _mt5 = mt5
+    return _mt5
+
+
+def _require_symbol(symbol: str):
+    if not symbol or len(symbol) > 32:
+        raise ValueError("Invalid symbol")
+    mt5 = _terminal()
+    info = mt5.symbol_info(symbol)
+    if info is None:
+        raise RuntimeError(f"Unknown MT5 symbol: {symbol}")
+    if not info.visible and not mt5.symbol_select(symbol, True):
+        raise RuntimeError(f"Cannot select MT5 symbol: {symbol}")
+    return mt5, info
+
+
+def _plain(value: Any):
+    if hasattr(value, "_asdict"):
+        return {key: _plain(item) for key, item in value._asdict().items()}
+    if isinstance(value, (tuple, list)):
+        return [_plain(item) for item in value]
+    if hasattr(value, "item"):
+        return value.item()
+    return value
+
+
+@mcp.tool()
+def mt5_get_closed_candles(symbol: str, timeframe: str, count: int = 200) -> dict:
+    """Read only completed H4, H1 or M15 candles, oldest first."""
+    if timeframe not in {"H4", "H1", "M15"}:
+        raise ValueError("timeframe must be H4, H1 or M15")
+    if not 10 <= count <= 2000:
+        raise ValueError("count must be between 10 and 2000")
+    mt5, _ = _require_symbol(symbol)
+    tf = {"H4": mt5.TIMEFRAME_H4, "H1": mt5.TIMEFRAME_H1, "M15": mt5.TIMEFRAME_M15}[timeframe]
+    # Position 0 is the forming candle. Start at 1 to exclude it.
+    rates = mt5.copy_rates_from_pos(symbol, tf, 1, count)
+    if rates is None or len(rates) < 10:
+        raise RuntimeError(f"Insufficient candle history: {mt5.last_error()}")
+    candles = []
+    for row in rates:
+        candles.append({
+            "time": datetime.fromtimestamp(int(row["time"]), tz=timezone.utc).isoformat(),
+            "open": float(row["open"]), "high": float(row["high"]),
+            "low": float(row["low"]), "close": float(row["close"]),
+            "tick_volume": int(row["tick_volume"]),
+            "spread_points": int(row["spread"]),
+            "real_volume": int(row["real_volume"]),
+            "closed": True,
+        })
+    return {"symbol": symbol, "timeframe": timeframe, "candles": candles,
+            "count": len(candles), "source_time": datetime.now(timezone.utc).isoformat()}
+
+
+@mcp.tool()
+def mt5_get_tick(symbol: str) -> dict:
+    """Read the latest Bid/Ask tick and its timestamp."""
+    mt5, _ = _require_symbol(symbol)
+    tick = mt5.symbol_info_tick(symbol)
+    if tick is None:
+        raise RuntimeError(f"No tick available: {mt5.last_error()}")
+    return {"symbol": symbol, "bid": float(tick.bid), "ask": float(tick.ask),
+            "last": float(tick.last), "time": datetime.fromtimestamp(
+                int(tick.time), tz=timezone.utc).isoformat(),
+            "spread": float(tick.ask - tick.bid)}
+
+
+@mcp.tool()
+def mt5_get_symbol_specs(symbol: str) -> dict:
+    """Read broker contract, tick and volume specifications for a symbol."""
+    _, info = _require_symbol(symbol)
+    fields = ("name", "description", "digits", "point", "trade_tick_size",
+              "trade_tick_value", "trade_tick_value_profit", "trade_tick_value_loss",
+              "trade_contract_size", "volume_min", "volume_max", "volume_step",
+              "currency_base", "currency_profit", "currency_margin", "trade_mode",
+              "trade_stops_level", "trade_freeze_level")
+    return {field: _plain(getattr(info, field, None)) for field in fields} | {"symbol": symbol}
+
+
+@mcp.tool()
+def mt5_get_account_snapshot() -> dict:
+    """Read account balance, equity, free margin and account currency."""
+    mt5 = _terminal()
+    account = mt5.account_info()
+    if account is None:
+        raise RuntimeError(f"Cannot read MT5 account: {mt5.last_error()}")
+    return {key: _plain(getattr(account, key, None)) for key in
+            ("login", "server", "currency", "balance", "equity", "profit",
+             "margin", "margin_free", "margin_level", "leverage", "trade_allowed")}
+
+
+@mcp.tool()
+def mt5_get_open_positions() -> dict:
+    """Read open positions and estimate stop-loss risk. Positions without SL are marked unknown."""
+    mt5 = _terminal()
+    positions = mt5.positions_get()
+    if positions is None:
+        raise RuntimeError(f"Cannot read MT5 positions: {mt5.last_error()}")
+    rows = []
+    for position in positions:
+        side = "buy" if position.type == mt5.POSITION_TYPE_BUY else "sell"
+        risk = None
+        if position.sl and position.sl > 0:
+            risk = mt5.order_calc_profit(position.type, position.symbol, position.volume,
+                                         position.price_open, position.sl)
+            risk = abs(float(risk)) if risk is not None else None
+        rows.append({
+            "ticket": int(position.ticket), "symbol": position.symbol, "side": side,
+            "volume": float(position.volume), "open_price": float(position.price_open),
+            "current_price": float(position.price_current), "stop_loss": float(position.sl),
+            "take_profit": float(position.tp), "profit": float(position.profit),
+            "swap": float(position.swap), "risk_to_stop_account_currency": risk,
+            "risk_known": risk is not None,
+        })
+    return {"positions": rows, "count": len(rows)}
+
+
+@mcp.tool()
+def mt5_calculate_profit(symbol: str, side: str, volume: float,
+                         entry_price: float, exit_price: float) -> dict:
+    """Calculate hypothetical P/L in account currency. This does not place or modify an order."""
+    if side not in {"buy", "sell"} or volume <= 0 or entry_price <= 0 or exit_price <= 0:
+        raise ValueError("Invalid side, volume or price")
+    mt5, _ = _require_symbol(symbol)
+    order_type = mt5.ORDER_TYPE_BUY if side == "buy" else mt5.ORDER_TYPE_SELL
+    profit = mt5.order_calc_profit(order_type, symbol, volume, entry_price, exit_price)
+    if profit is None:
+        raise RuntimeError(f"MT5 profit calculation failed: {mt5.last_error()}")
+    account = mt5.account_info()
+    if account is None:
+        raise RuntimeError("Cannot read account currency")
+    return {"symbol": symbol, "side": side, "volume": volume,
+            "entry_price": entry_price, "exit_price": exit_price,
+            "profit_account_currency": float(profit), "account_currency": account.currency}
+
+
+if __name__ == "__main__":
+    # stdio only: no TCP listener and no externally reachable endpoint.
+    mcp.run(transport="stdio")
