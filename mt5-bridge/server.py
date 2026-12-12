@@ -114,10 +114,7 @@ def mt5_get_account_snapshot() -> dict:
              "margin", "margin_free", "margin_level", "leverage", "trade_allowed")}
 
 
-@mcp.tool()
-def mt5_get_open_positions() -> dict:
-    """Read open positions and estimate stop-loss risk. Positions without SL are marked unknown."""
-    mt5 = _terminal()
+def _read_open_positions(mt5) -> dict:
     positions = mt5.positions_get()
     if positions is None:
         raise RuntimeError(f"Cannot read MT5 positions: {mt5.last_error()}")
@@ -126,9 +123,9 @@ def mt5_get_open_positions() -> dict:
         side = "buy" if position.type == mt5.POSITION_TYPE_BUY else "sell"
         risk = None
         if position.sl and position.sl > 0:
-            risk = mt5.order_calc_profit(position.type, position.symbol, position.volume,
-                                         position.price_open, position.sl)
-            risk = max(0.0, -float(risk)) if risk is not None else None
+            calculated = mt5.order_calc_profit(position.type, position.symbol, position.volume,
+                                               position.price_open, position.sl)
+            risk = max(0.0, -float(calculated)) if calculated is not None else None
         rows.append({
             "ticket": int(position.ticket), "symbol": position.symbol, "side": side,
             "volume": float(position.volume), "open_price": float(position.price_open),
@@ -138,6 +135,12 @@ def mt5_get_open_positions() -> dict:
             "risk_known": risk is not None,
         })
     return {"positions": rows, "count": len(rows)}
+
+
+@mcp.tool()
+def mt5_get_open_positions() -> dict:
+    """Read open positions and estimate stop-loss risk. Positions without SL are marked unknown."""
+    return _read_open_positions(_terminal())
 
 
 @mcp.tool()
@@ -183,7 +186,7 @@ def mt5_calculate_position_size(symbol: str, side: str,
     if probe_pl is None or float(probe_pl) >= 0:
         raise RuntimeError(f"Cannot calculate a valid stop loss: {mt5.last_error()}")
     loss_per_lot = abs(float(probe_pl)) / probe_volume
-    positions = mt5_get_open_positions()["positions"]
+    positions = _read_open_positions(mt5)["positions"]
     existing_risks = [row["risk_to_stop_account_currency"] for row in positions]
     per_trade_pct = float(os.environ.get("MT5_PER_TRADE_RISK_PCT", "0.01"))
     max_total_pct = float(os.environ.get("MT5_MAX_TOTAL_RISK_PCT", "0.02"))
