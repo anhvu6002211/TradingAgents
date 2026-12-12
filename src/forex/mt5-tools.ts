@@ -49,13 +49,13 @@ export function createMt5Tools(client: Mt5McpClient): Tool[] {
     defineTool({
       name: "mt5_calculate_position_size",
       description: "Calculate risk-capped volume using live account balance, broker specifications and existing position risk. Risk limits are operator settings, not model inputs. Does not place an order.",
-      kind: "compute", parallelSafe: false,
+      kind: "data", parallelSafe: false,
       input: z.object({ symbol: z.string().min(1).max(32), side: z.enum(["buy", "sell"]), entry_price: z.number().positive(), stop_loss_price: z.number().positive() }).strict(),
       output: anyOutput,
       run: (input, context) => answer(client, "mt5_calculate_position_size", input, context.signal),
     }),
     defineTool({
-      name: "mt5_calculate_profit", description: "Calculate hypothetical profit/loss in account currency; does not place or modify orders.", kind: "compute", parallelSafe: true,
+      name: "mt5_calculate_profit", description: "Calculate hypothetical profit/loss in account currency; does not place or modify orders.", kind: "data", parallelSafe: true,
       input: z.object({ symbol: z.string().min(1).max(32), side: z.enum(["buy", "sell"]), volume: z.number().positive(), entry_price: z.number().positive(), exit_price: z.number().positive() }).strict(),
       output: anyOutput,
       run: (input, context) => answer(client, "mt5_calculate_profit", input, context.signal),
