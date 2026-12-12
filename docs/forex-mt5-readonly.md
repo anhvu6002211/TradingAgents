@@ -14,7 +14,7 @@ This branch contains opt-in Forex research building blocks. It does **not** enab
 
 ## Forex analysis architecture
 
-The opt-in `createForexMt5Engine(settings)` adds six specialist agents:
+The opt-in `createForexMt5Engine(settings)` adds six specialist agents and instructs the main agent to consult all six for each eligible Forex setup:
 
 1. `fx-trend-h4`: primary trend and market regime from closed H4 candles.
 2. `fx-structure-h1`: H1 swings, support/resistance, break of structure and invalidation.
@@ -41,17 +41,18 @@ The caller must consult the gate before starting a full AI analysis. The current
 Example:
 
 ```ts
-import { BalancedAnalysisGate } from "./balanced-policy.js";
-
-const gate = new BalancedAnalysisGate();
+const { engine, gate, close } = createForexMt5Engine(settings);
 const decision = gate.shouldAnalyze({
   closedH1CandleTime: latestClosedH1CandleTime,
   setupFingerprint: currentSetupFingerprint,
 });
 if (decision.analyze) {
-  // Start one full six-agent analysis here.
+  // Ask the engine only when the gate allows a full six-agent analysis.
+  const turn = engine.ask("Analyze the current Forex setup in read-only mode.");
 }
 ```
+
+Call `close()` when the session ends. The caller owns the polling loop and must not ask the engine on every poll.
 
 ## ViLao model endpoint
 
