@@ -57,8 +57,8 @@ The MCP server is launched by the TypeScript client as `python -u mt5-bridge/ser
 - rejects a minimum lot that exceeds the remaining risk budget;
 - fails closed if an existing position's risk is unknown.
 
-The current defaults are not configured to a real account. The operator must supply verified account-currency amounts and risk limits before any demo evaluation.
+The bridge position-sizing tool reads operator-only settings from environment variables: MT5_PER_TRADE_RISK_PCT (default 0.01), MT5_MAX_TOTAL_RISK_PCT (default 0.02) and MT5_ESTIMATED_COSTS_PER_LOT (default 0). Set a realistic cost allowance for the account before demo testing; zero is not a claim that trading costs are zero. All calculations are in the broker account currency and use the actual MT5 balance and contract specifications. The current defaults are not configured to a real account.
 
 ## Current integration status
 
-The MCP client and tool factory are reusable modules, but the default engine composition root remains unchanged. The next integration task is to add explicit opt-in configuration and lifecycle management, then test against a demo terminal. Do not run this branch against a live account.
+The default CLI still does not start MT5 automatically. Programmatic callers can explicitly opt in with createForexMt5Engine(settings) from src/forex/engine.ts; it adds the allowlisted MT5 tools to the main agent and returns a close() function that must be called when the session ends. The MCP process starts lazily on the first MT5 tool call. This helper does not change the default CLI or model provider settings. Do not run this branch against a live account.
