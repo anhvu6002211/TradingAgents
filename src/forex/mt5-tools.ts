@@ -14,7 +14,7 @@ async function answer(client: Mt5McpClient, name: string, args: Record<string, u
   };
 }
 
-/** Six explicitly allowlisted read-only tools. No order/modify/close operations exist here. */
+/** Seven explicitly allowlisted read-only tools. No order/modify/close operations exist here. */
 export function createMt5Tools(client: Mt5McpClient): Tool[] {
   return [
     defineTool({
