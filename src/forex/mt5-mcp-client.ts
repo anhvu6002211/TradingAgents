@@ -13,7 +13,7 @@ export class Mt5McpClient {
   private buffer = "";
   private readonly pending = new Map<number, Pending>();
   private started = false;
-  private connecting?: Promise<void>;
+  private connecting: Promise<void> | undefined;
 
   constructor(private readonly command = "python", private readonly args = ["-u", "mt5-bridge/server.py"]) {}
 
