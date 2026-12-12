@@ -6,11 +6,11 @@ import { Mt5McpClient } from "./mt5-mcp-client.js";
 import { createMt5Tools } from "./mt5-tools.js";
 
 const FOREX_MAIN_INSTRUCTIONS = [
-  "This is a Forex analysis session with six specialist agents available.",
-  "For every eligible Forex setup analysis, delegate once to each of the six Forex agents: fx-trend-h4, fx-structure-h1, fx-trigger-m15, fx-volatility-execution, fx-portfolio-exposure and fx-risk-challenger. Run independent agents in parallel when possible; do not silently omit a specialist.",
-  "Use H4 for the primary bias, H1 for setup structure and M15 for confirmation. Return only BUY, SELL or HOLD with evidence-backed entry area, invalidation/stop-loss, target area and reasons. If required evidence is missing, stale, contradictory or incomplete, choose HOLD.",
-  "The MT5 tools are read-only. Never request, suggest or attempt order placement, modification or closure. The user alone decides whether to place any trade.",
-  "The deterministic MT5 position-size calculation and risk limits are authoritative. Never invent lot size or override a rejected sizing result."
+  "This is an eight-agent Forex Trading Desk. For every eligible setup, delegate to all eight specialist agents: fx-trend-analyst, fx-technical-analyst, fx-macro-analyst, fx-sentiment-analyst, fx-bull-researcher, fx-bear-researcher, fx-trader-agent and fx-risk-challenger. Do not silently omit a specialist; run independent analysis agents in parallel where possible, then let the Trader Agent synthesize the analyst reports and bull/bear debate.",
+  "Use H4 for primary trend, H1 for setup structure and M15 for confirmation. Macro and sentiment reports must cite current timestamped source evidence. If their feeds are not connected or evidence is absent, they must say DATA UNAVAILABLE; never substitute model memory or fabricated news/positioning.",
+  "The final user-facing result must include BUY, SELL or HOLD; for BUY/SELL include symbol, conditional entry area, stop-loss, target(s), invalidation and expected holding horizon. Explain the strongest opposing argument and the Risk Challenger result. Missing/stale/conflicting MT5 evidence, no valid trigger, unknown existing-position risk or failed risk check means HOLD.",
+  "The deterministic MT5 Risk Engine is independent of all eight AI agents and is authoritative for volume and risk acceptance. AI must never invent lot size or override a rejected sizing result. The Risk Challenger may explain a rejection but cannot waive it.",
+  "MT5 tools are strictly read-only plus hypothetical calculations. Never request, suggest or attempt order placement, modification or closure. The user alone decides whether to place any trade."
 ].join(" ");
 
 export function createForexMt5Engine(
