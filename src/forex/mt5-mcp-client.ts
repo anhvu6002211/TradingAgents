@@ -13,11 +13,22 @@ export class Mt5McpClient {
   private buffer = "";
   private readonly pending = new Map<number, Pending>();
   private started = false;
+  private connecting?: Promise<void>;
 
   constructor(private readonly command = "python", private readonly args = ["-u", "mt5-bridge/server.py"]) {}
 
   async connect(): Promise<void> {
     if (this.started) return;
+    if (this.connecting) return this.connecting;
+    this.connecting = this.start();
+    try {
+      await this.connecting;
+    } finally {
+      this.connecting = undefined;
+    }
+  }
+
+  private async start(): Promise<void> {
     this.child = spawn(this.command, this.args, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
     this.child.stdout.setEncoding("utf8");
     this.child.stdout.on("data", (chunk: string) => this.onData(chunk));
