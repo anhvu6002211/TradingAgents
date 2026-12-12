@@ -40,7 +40,7 @@ export class Mt5McpClient {
 
   async callTool(name: string, args: JsonObject, signal?: AbortSignal): Promise<unknown> {
     if (!this.started) await this.connect();
-    if (!/^mt5_(get_closed_candles|get_tick|get_symbol_specs|get_account_snapshot|get_open_positions|calculate_profit)$/.test(name)) {
+    if (!/^mt5_(get_closed_candles|get_tick|get_symbol_specs|get_account_snapshot|get_open_positions|calculate_profit|calculate_position_size)$/.test(name)) {
       throw new Error(`MT5 tool is not allowlisted: ${name}`);
     }
     if (signal?.aborted) throw new Error("MT5 MCP call cancelled");
