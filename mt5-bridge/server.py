@@ -180,6 +180,24 @@ def mt5_calculate_position_size(symbol: str, side: str,
     account = mt5.account_info()
     if account is None:
         raise RuntimeError("Cannot read MT5 account")
+    tick = mt5.symbol_info_tick(symbol)
+    if tick is None:
+        raise RuntimeError("No live tick available; refusing position sizing")
+    tick_age = datetime.now(timezone.utc).timestamp() - float(tick.time)
+    max_tick_age = float(os.environ.get("MT5_MAX_TICK_AGE_SECONDS", "30"))
+    if tick_age < -5 or tick_age > max_tick_age:
+        raise RuntimeError(f"MT5 tick is stale ({tick_age:.1f}s); refusing position sizing")
+    point = float(info.point)
+    if point <= 0:
+        raise RuntimeError("Invalid broker point size; refusing position sizing")
+    current_price = float(tick.ask if side == "buy" else tick.bid)
+    entry_deviation_points = abs(entry_price - current_price) / point
+    max_entry_deviation = float(os.environ.get("MT5_MAX_ENTRY_DEVIATION_POINTS", "30"))
+    if entry_deviation_points > max_entry_deviation:
+        raise RuntimeError(
+            f"Entry is {entry_deviation_points:.1f} points from market; "
+            f"limit is {max_entry_deviation:.1f} points"
+        )
     order_type = mt5.ORDER_TYPE_BUY if side == "buy" else mt5.ORDER_TYPE_SELL
     probe_volume = max(float(info.volume_min), min(1.0, float(info.volume_max)))
     probe_pl = mt5.order_calc_profit(order_type, symbol, probe_volume, entry_price, stop_loss_price)
@@ -204,7 +222,7 @@ def mt5_calculate_position_size(symbol: str, side: str,
     )
     return {
         "symbol": symbol, "side": side, "entry_price": entry_price,
-        "stop_loss_price": stop_loss_price, "account_currency": account.currency,
+        "stop_loss_price": stop_loss_price, "current_market_price": current_price,\n        "entry_deviation_points": entry_deviation_points, "tick_age_seconds": tick_age,\n        "account_currency": account.currency,
         "balance": float(account.balance), "loss_per_lot": loss_per_lot,
         "estimated_costs_per_lot": costs_per_lot,
         "risk_settings": {"per_trade_pct": per_trade_pct, "max_total_pct": max_total_pct},
