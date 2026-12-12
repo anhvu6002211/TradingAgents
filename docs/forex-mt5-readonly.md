@@ -57,7 +57,7 @@ The MCP server is launched by the TypeScript client as `python -u mt5-bridge/ser
 - rejects a minimum lot that exceeds the remaining risk budget;
 - fails closed if an existing position's risk is unknown.
 
-The bridge position-sizing tool reads operator-only settings from environment variables: MT5_PER_TRADE_RISK_PCT (default 0.01), MT5_MAX_TOTAL_RISK_PCT (default 0.02) and MT5_ESTIMATED_COSTS_PER_LOT (default 0). Set a realistic cost allowance for the account before demo testing; zero is not a claim that trading costs are zero. All calculations are in the broker account currency and use the actual MT5 balance and contract specifications. The current defaults are not configured to a real account.
+The bridge position-sizing tool reads operator-only settings from environment variables: MT5_PER_TRADE_RISK_PCT (default 0.01), MT5_MAX_TOTAL_RISK_PCT (default 0.02) and MT5_ESTIMATED_COSTS_PER_LOT (default 0), MT5_MAX_TICK_AGE_SECONDS (default 30) and MT5_MAX_ENTRY_DEVIATION_POINTS (default 30). Set a realistic cost allowance for the account before demo testing; zero is not a claim that trading costs are zero. All calculations are in the broker account currency and use the actual MT5 balance and contract specifications. The current defaults are not configured to a real account.
 
 ## Current integration status
 
