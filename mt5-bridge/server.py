@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
+from risk_engine import calculate_position_size
 
 mcp = FastMCP("mt5-readonly")
 _mt5 = None
@@ -156,6 +157,54 @@ def mt5_calculate_profit(symbol: str, side: str, volume: float,
     return {"symbol": symbol, "side": side, "volume": volume,
             "entry_price": entry_price, "exit_price": exit_price,
             "profit_account_currency": float(profit), "account_currency": account.currency}
+
+
+@mcp.tool()
+def mt5_calculate_position_size(symbol: str, side: str,
+                                entry_price: float, stop_loss_price: float) -> dict:
+    """Calculate a risk-capped volume from live account, broker specs and open positions.
+
+    Risk percentages and per-lot cost allowance are operator environment settings, never AI inputs.
+    This function calculates only; it cannot submit or modify orders.
+    """
+    if side not in {"buy", "sell"} or entry_price <= 0 or stop_loss_price <= 0:
+        raise ValueError("Invalid side or price")
+    if (side == "buy" and stop_loss_price >= entry_price) or (
+        side == "sell" and stop_loss_price <= entry_price
+    ):
+        raise ValueError("Stop loss is on the wrong side of the entry")
+    mt5, info = _require_symbol(symbol)
+    account = mt5.account_info()
+    if account is None:
+        raise RuntimeError("Cannot read MT5 account")
+    order_type = mt5.ORDER_TYPE_BUY if side == "buy" else mt5.ORDER_TYPE_SELL
+    one_lot_pl = mt5.order_calc_profit(order_type, symbol, 1.0, entry_price, stop_loss_price)
+    if one_lot_pl is None or float(one_lot_pl) >= 0:
+        raise RuntimeError(f"Cannot calculate a valid one-lot stop loss: {mt5.last_error()}")
+    positions = mt5_get_open_positions()["positions"]
+    existing_risks = [row["risk_to_stop_account_currency"] for row in positions]
+    per_trade_pct = float(os.environ.get("MT5_PER_TRADE_RISK_PCT", "0.01"))
+    max_total_pct = float(os.environ.get("MT5_MAX_TOTAL_RISK_PCT", "0.02"))
+    costs_per_lot = float(os.environ.get("MT5_ESTIMATED_COSTS_PER_LOT", "0"))
+    result = calculate_position_size(
+        balance=float(account.balance),
+        per_trade_risk_pct=per_trade_pct,
+        max_total_risk_pct=max_total_pct,
+        loss_per_lot=abs(float(one_lot_pl)),
+        costs_per_lot=costs_per_lot,
+        volume_min=float(info.volume_min),
+        volume_max=float(info.volume_max),
+        volume_step=float(info.volume_step),
+        existing_position_risks=existing_risks,
+    )
+    return {
+        "symbol": symbol, "side": side, "entry_price": entry_price,
+        "stop_loss_price": stop_loss_price, "account_currency": account.currency,
+        "balance": float(account.balance), "loss_per_lot": abs(float(one_lot_pl)),
+        "estimated_costs_per_lot": costs_per_lot,
+        "risk_settings": {"per_trade_pct": per_trade_pct, "max_total_pct": max_total_pct},
+        "decision": result,
+    }
 
 
 if __name__ == "__main__":
