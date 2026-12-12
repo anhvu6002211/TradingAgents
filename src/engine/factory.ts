@@ -52,6 +52,8 @@ export type EngineSettings = {
   providers?: Providers;
   /** Additional explicitly opted-in tools, such as the local read-only MT5 bridge. */
   extraTools?: readonly Tool[];
+  /** Additional instructions appended to the main agent's system prompt by an opt-in integration. */
+  mainInstructions?: string;
   /** The model's context window in tokens; requests of the main agent and sub-agents are kept within it. */
   contextWindow?: number;
   /** What the model takes in and writes at most, when its catalog entry says. */
@@ -192,14 +194,17 @@ export function createEngine(settings: EngineSettings): Engine {
   // The main agent thinks: it gets that mode's sampling, and the server is told to think when it can be.
   const main: AgentSpec = {
     name: "main",
-    system: mainPrompt({
-      app: APP_NAME,
-      missing: missing.map((capability) => CAPABILITY_LABELS[capability]),
-      keyAdds:
-        Boolean(keyFix) &&
-        missing.length > 0 &&
-        missing.every((capability) => keyFix?.capabilities.has(capability)),
-    }),
+    system: [
+      mainPrompt({
+        app: APP_NAME,
+        missing: missing.map((capability) => CAPABILITY_LABELS[capability]),
+        keyAdds:
+          Boolean(keyFix) &&
+          missing.length > 0 &&
+          missing.every((capability) => keyFix?.capabilities.has(capability)),
+      }),
+      settings.mainInstructions,
+    ].filter(Boolean).join("\n\n"),
     tools: tools.map((tool) => tool.name),
     // The question's limits are applied by the engine for each question.
     caps: { steps: limits.question.steps },
