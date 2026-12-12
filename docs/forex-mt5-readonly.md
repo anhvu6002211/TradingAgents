@@ -1,6 +1,6 @@
 # Forex MT5 read-only integration
 
-This branch adds the first isolated building blocks. It does **not** enable live trading or wire MT5 into the default engine startup yet.
+This branch contains opt-in Forex research building blocks. It does **not** enable live trading or wire MT5 into the default CLI startup.
 
 ## Safety boundary
 
@@ -8,8 +8,50 @@ This branch adds the first isolated building blocks. It does **not** enable live
 - The bridge exposes seven read/calculation tools only.
 - There is no `order_send`, order modification, order close, or trade execution method.
 - `mt5_calculate_profit` uses MetaTrader5's hypothetical P/L calculator only.
+- `mt5_calculate_position_size` calculates a risk-capped volume; it does not submit an order.
 - The TypeScript adapter has an explicit tool-name allowlist.
 - Use a demo terminal first. Never paste API keys or account passwords into source files.
+
+## Forex analysis architecture
+
+The opt-in `createForexMt5Engine(settings)` adds six specialist agents:
+
+1. `fx-trend-h4`: primary trend and market regime from closed H4 candles.
+2. `fx-structure-h1`: H1 swings, support/resistance, break of structure and invalidation.
+3. `fx-trigger-m15`: M15 confirmation, entry trigger and stale-tick checks.
+4. `fx-volatility-execution`: Bid/Ask, spread and broker symbol constraints.
+5. `fx-portfolio-exposure`: account currency, open positions and measured risk-to-stop.
+6. `fx-risk-challenger`: independent attempt to disprove the setup; the deterministic MT5 sizing tool remains authoritative.
+
+The intended decision flow is H4 bias -> H1 setup -> M15 confirmation -> independent risk challenge -> BUY / SELL / HOLD report for a human to review. The agents do not place trades. Missing or stale data, conflicting timeframes, unknown open-position risk, or a broker minimum volume above the risk budget must result in HOLD.
+
+## Balanced analysis gate
+
+`src/forex/balanced-policy.ts` provides `BalancedAnalysisGate` for callers that poll MT5 more frequently than they call the AI team:
+
+- Suggested MT5 polling interval: 10 seconds.
+- A full multi-agent run is eligible only on a new completed H1 candle or a changed non-empty setup fingerprint.
+- Default cooldown: 60 minutes.
+- Default ceiling: 6 full AI runs per UTC day (about 180 in a 30-day month if every daily allowance is used).
+- The gate is in-memory. A caller that needs limits to survive restarts must persist its state.
+- The gate does not enforce a currency spend ceiling; provider usage and pricing still need a separate budget guard.
+
+The caller must consult the gate before starting a full AI analysis. The current default CLI does not yet run this scheduler automatically.
+
+Example:
+
+```ts
+import { BalancedAnalysisGate } from "./balanced-policy.js";
+
+const gate = new BalancedAnalysisGate();
+const decision = gate.shouldAnalyze({
+  closedH1CandleTime: latestClosedH1CandleTime,
+  setupFingerprint: currentSetupFingerprint,
+});
+if (decision.analyze) {
+  // Start one full six-agent analysis here.
+}
+```
 
 ## ViLao model endpoint
 
@@ -25,9 +67,10 @@ Do not commit the key, put it in a source file, or paste it into chat. Function 
 
 ## Windows setup (HP Victus)
 
-1. Install Python 3.11 or a version supported by the installed MetaTrader 5 terminal package.
-2. Open MT5, sign in to a demo account, and keep the terminal running.
-3. From the repository root, create and activate a virtual environment:
+1. Install Node.js 22 or newer.
+2. Install Python 3.11 or a version supported by the installed MetaTrader 5 terminal package.
+3. Open MT5, sign in to a demo account, and keep the terminal running.
+4. From the repository root, create and activate a virtual environment:
 
    ```powershell
    py -m venv .venv
@@ -35,13 +78,13 @@ Do not commit the key, put it in a source file, or paste it into chat. Function 
    pip install -r mt5-bridge/requirements.txt
    ```
 
-4. Verify the bridge dependencies import:
+5. Verify the bridge dependencies import:
 
    ```powershell
    python -c "import MetaTrader5; from mcp.server.fastmcp import FastMCP; print('ready')"
    ```
 
-5. Run the pure risk-engine tests:
+6. Run the pure risk-engine tests:
 
    ```powershell
    cd mt5-bridge
@@ -69,8 +112,12 @@ The MCP server is launched by the TypeScript client as `python -u mt5-bridge/ser
 - rejects a minimum lot that exceeds the remaining risk budget;
 - fails closed if an existing position's risk is unknown.
 
-The bridge position-sizing tool reads operator-only settings from environment variables: MT5_PER_TRADE_RISK_PCT (default 0.01), MT5_MAX_TOTAL_RISK_PCT (default 0.02) and MT5_ESTIMATED_COSTS_PER_LOT (default 0), MT5_MAX_TICK_AGE_SECONDS (default 30) and MT5_MAX_ENTRY_DEVIATION_POINTS (default 30). Set a realistic cost allowance for the account before demo testing; zero is not a claim that trading costs are zero. All calculations are in the broker account currency and use the actual MT5 balance and contract specifications. The current defaults are not configured to a real account.
+The bridge position-sizing tool reads operator-only settings from environment variables: `MT5_PER_TRADE_RISK_PCT` (default 0.01), `MT5_MAX_TOTAL_RISK_PCT` (default 0.02), `MT5_ESTIMATED_COSTS_PER_LOT` (default 0), `MT5_MAX_TICK_AGE_SECONDS` (default 30) and `MT5_MAX_ENTRY_DEVIATION_POINTS` (default 30). Set a realistic cost allowance for the account before demo testing; zero is not a claim that trading costs are zero. All calculations are in the broker account currency and use the actual MT5 balance and contract specifications. The current defaults are not configured to a real account.
 
-## Current integration status
+## Current integration and verification status
 
-The default CLI still does not start MT5 automatically. Programmatic callers can explicitly opt in with createForexMt5Engine(settings) from src/forex/engine.ts; it adds the allowlisted MT5 tools to the main agent and returns a close() function that must be called when the session ends. The MCP process starts lazily on the first MT5 tool call. This helper does not change the default CLI or model provider settings. Do not run this branch against a live account.
+- The default CLI still does not start MT5 automatically or run the Balanced scheduler. Programmatic callers can explicitly opt in with `createForexMt5Engine(settings)` from `src/forex/engine.ts`; it adds the six Forex agents and allowlisted MT5 tools, and returns a `close()` function that must be called when the session ends.
+- The MCP process starts lazily on the first MT5 tool call.
+- The Balanced gate is a separate helper; it must be called by the application before starting a full AI run. Its daily count resets on UTC date change and is not persisted across process restarts.
+- ViLao has not been tested with a real account API key/model in this branch. Confirm the chosen model's function-calling behavior locally before using it.
+- Do not run this branch against a live account. Keep all testing read-only on an MT5 demo terminal.
