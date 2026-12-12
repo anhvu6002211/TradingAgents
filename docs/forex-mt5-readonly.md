@@ -5,7 +5,7 @@ This branch adds the first isolated building blocks. It does **not** enable live
 ## Safety boundary
 
 - The Python MCP server uses stdio only; it does not open a TCP listener.
-- The bridge exposes six read/calculation tools only.
+- The bridge exposes seven read/calculation tools only.
 - There is no `order_send`, order modification, order close, or trade execution method.
 - `mt5_calculate_profit` uses MetaTrader5's hypothetical P/L calculator only.
 - The TypeScript adapter has an explicit tool-name allowlist.
