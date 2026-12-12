@@ -23,7 +23,7 @@ class RiskEngineTests(unittest.TestCase):
         self.assertIn("minimum volume", result["reason"])
 
     def test_aggregates_existing_risk(self):
-        result = calculate_position_size(**(BASE | {"existing_position_risks": [15]}))
+        result = calculate_position_size(**(BASE | {"existing_position_risks": [19.5]}))
         self.assertFalse(result["approved"])
         self.assertIn("total-risk", result["reason"])
 
