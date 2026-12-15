@@ -56,6 +56,8 @@ type TurnRuntimeOptions = {
   /** The main agent's run id: the parent of every sub-agent run. */
   main: string;
   client: ModelClient;
+  /** A client per agent model: an agent whose file names a `model` runs on its own one. */
+  agentClients?: ReadonlyMap<string, ModelClient>;
   /** The data tools; the turn wraps those that fetch (kind data) in its shared call limit. */
   data: readonly Tool[];
   /** Tools every agent has (compute and the evidence tool), outside the call limit. */
@@ -193,13 +195,14 @@ export class TurnRuntime {
         }
         const given = this.given(evidence, context);
         const run = `${this.options.turn}.${agentFile.name}.${++this.started}`;
-        const { client, main, emit } = this.options;
+        const { client, agentClients, main, emit } = this.options;
+        const runClient = (agentFile.model ? agentClients?.get(agentFile.model) : undefined) ?? client;
         emit(run, main, {
           type: "agent.started",
           agent: agentFile.name,
           label: agentFile.label,
           tier: agentFile.tier,
-          model: client.model,
+          model: runClient.model,
           ...(context.call ? { call: context.call } : {}),
         });
         const child: AgentSpec = {
@@ -224,7 +227,7 @@ export class TurnRuntime {
         this.unfinished.set(run, agentFile.name);
         const task = this.settle(agentFile, run, () =>
           runAgent(child, briefWith(brief, given), {
-            client,
+            client: runClient,
             registry,
             emit: (event) => {
               if (!this.closed) emit(run, main, event);

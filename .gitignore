@@ -4,3 +4,6 @@ coverage/
 *.log
 .env
 dist-bin/
+mt5-bridge/__pycache__/
+.forex-desk/
+tmp-escape-test.ts

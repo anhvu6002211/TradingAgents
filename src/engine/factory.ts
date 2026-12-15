@@ -71,6 +71,8 @@ export type EngineSettings = {
   evidence?: EvidenceStore;
   /** The agents and skills to offer; the built-in ones when unset. */
   catalog?: Catalog;
+  /** A route per agent model id: an agent whose file names a `model` runs on its own one. */
+  agentModels?: ReadonlyMap<string, ModelRoute>;
   /** Whether a person is there to answer the main agent's questions (the terminal UI). */
   asks?: boolean;
 };
@@ -162,6 +164,16 @@ export function createEngine(settings: EngineSettings): Engine {
   });
   const { sampling } = provider;
 
+  // A client per agent model: the same provider setup, bound to the agent's own route.
+  const agentClients = new Map(
+    [...(settings.agentModels ?? [])].map(([id, agentRoute]) => [id, providerOf(agentRoute).client({
+      ...(limits.modelStallMs !== undefined ? { stallMs: limits.modelStallMs } : {}),
+      ...(settings.chatgptAuthPath ? { chatgptAuthPath: settings.chatgptAuthPath } : {}),
+      ...(settings.fetch ? { fetch: settings.fetch } : {}),
+      ...(settings.secrets ? { secrets: settings.secrets } : {}),
+    })]),
+  );
+
   const clock: Clock = () => settings.today ?? new Date();
   // The routing table decides which of this setup's providers serves what.
   // A Tauric key adds what Tauric serves, in this setup's own providers without one (not in replayed data).
@@ -234,6 +246,7 @@ export function createEngine(settings: EngineSettings): Engine {
   const skills = offeredSkills(agents, catalog.skills);
   return new Engine({
     client,
+    ...(agentClients.size ? { agentClients } : {}),
     route: routeOf(model),
     signUpNudge: Boolean(keyFix),
     registry,

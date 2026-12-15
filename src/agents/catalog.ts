@@ -77,8 +77,6 @@ export async function loadCatalog(
       matchTools(agent.tools, tools).missing.map((tool) => `no tool matches ${tool}`)[0] ??
       agent.skills.filter((skill) => !known.has(skill)).map((skill) => `there is no skill ${skill}`)[0];
     if (problem) skip(agent.source, problem);
-    else if (agent.model !== undefined)
-      notices.push(message("agentFiles.modelReserved", { path: agent.source }));
     return !problem;
   });
   // A user's agent replaces a built-in one of its name, as /agents shows; skills say so, as their standard asks.

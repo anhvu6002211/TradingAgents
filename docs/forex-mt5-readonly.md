@@ -27,9 +27,13 @@ The opt-in `createForexMt5Engine(settings)` adds eight specialist agents. The ma
 
 The deterministic Risk Engine is separate from the eight AI agents. It remains the only authority for position sizing, per-trade risk, aggregate open-position risk, broker minimum volume and risk acceptance. It can reject a proposal regardless of the AI consensus.
 
-### Important: macro and sentiment data providers
+### Data sources for indicators, macro and sentiment
 
-The current branch does not yet connect a live economic-calendar/news provider or a positioning/sentiment provider. Those two agents are deliberately configured to report **DATA UNAVAILABLE** unless current, timestamped evidence is explicitly supplied through the analysis request or a connected tool. They must not invent headlines, event values, COT/retail positioning, order flow or sentiment scores. Connecting reliable providers is a separate implementation step; until then, do not treat their reports as live market intelligence.
+- `fx_indicators`: EMA, SMA, RSI, ATR, MACD, ADX, Bollinger, Stochastic and ROC computed from completed MT5 candles (H4/H1/M15) with the repository's TA-Lib-compatible indicator code; refuses stale/invalid candles. Used by trend, technical, bull, bear, trader and risk agents.
+- `fx_economic_calendar`: ForexFactory current-week calendar feed (https://nfs.faireconomy.media/ff_calendar_thisweek.json), no API key; gives UTC time, impact, forecast and previous values; has NO actual values and NO headlines; cached 30 minutes. Used by macro, trader and risk agents.
+- `fx_cot_positioning`: CFTC Traders in Financial Futures weekly file (https://www.cftc.gov/dea/newcot/FinFutWk.txt), no API key; leveraged funds, asset managers, dealers and small traders long, short, net and weekly change; positions as of Tuesday, released Friday; cached 6 hours. Used by the sentiment agent.
+- Still unavailable (agents must say **DATA UNAVAILABLE**): news headlines, actual release values, central-bank commentary, rate expectations, retail sentiment and order flow.
+- Both external sources are public read-only GET requests; nothing about the user or account is sent.
 
 The intended decision flow is H4 trend -> H1/M15 technical setup -> macro/sentiment evidence check -> bull/bear debate -> Trader Agent proposal -> Risk Challenger -> deterministic Risk Engine -> human review. The agents do not place trades. Missing/stale data, conflicting timeframes, unknown open-position risk, or a broker minimum volume above the risk budget must result in HOLD.
 
@@ -74,6 +78,23 @@ $env:TRADINGAGENTS_MODEL_API_KEY = "<your-private-api-key>"
 
 Do not commit the key, put it in a source file, or paste it into chat. Function calling is model-dependent: the platform's compatibility does not guarantee that every marketplace model returns valid tool calls. Before relying on a selected model, run a controlled tool-calling test with a harmless dummy tool. No model ID or API key is hard-coded by this branch.
 
+### Per-agent models
+
+Each of the eight desk agents may run on its own model: `src/forex/catalog.ts` names a `model` id per agent (as the endpoint names it). An agent's model goes to the same endpoint and key the session's model uses, so only the ids need to be right:
+
+| Agent | Model id in catalog |
+| --- | --- |
+| Trend Analyst | `occ` |
+| Technical Analyst | `gx` |
+| Macro Analyst | `gx` |
+| Sentiment Analyst | `occ` |
+| Bull Researcher | `gx` |
+| Bear Researcher | `gx` |
+| Trader Agent | `gx` |
+| Risk Challenger | `mx` |
+
+If an agent's id does not exist on the endpoint, that agent's calls fail at run time and the run ends in an error; the session's own model (from `TRADINGAGENTS_MODEL`) is the fallback for any agent without a `model` line. Rebuild with `npm run build` after changing the ids.
+
 ## Windows setup (HP Victus)
 
 1. Install Node.js 22 or newer.
@@ -114,6 +135,7 @@ The MCP server is launched by the TypeScript client as `python -u mt5-bridge/ser
 ## Risk sizing
 
 `risk_engine.py` is deterministic and separate from the AI. It:
+
 - applies a per-trade risk ceiling and an aggregate portfolio ceiling;
 - includes estimated costs per lot;
 - sums current position risk;
@@ -123,11 +145,28 @@ The MCP server is launched by the TypeScript client as `python -u mt5-bridge/ser
 
 The bridge position-sizing tool reads operator-only settings from environment variables: `MT5_PER_TRADE_RISK_PCT` (default 0.01), `MT5_MAX_TOTAL_RISK_PCT` (default 0.02), `MT5_ESTIMATED_COSTS_PER_LOT` (default 0), `MT5_MAX_TICK_AGE_SECONDS` (default 30) and `MT5_MAX_ENTRY_DEVIATION_POINTS` (default 30). Set a realistic cost allowance for the account before demo testing; zero is not a claim that trading costs are zero. All calculations are in the broker account currency and use the actual MT5 balance and contract specifications. The current defaults are not configured to a real account.
 
+### Symbols: FX, gold and bitcoin
+
+`MT5_ALLOWED_SYMBOLS` (comma-separated) defaults to `EURUSD,GBPUSD,XAUUSD,BTCUSD`. Use your broker's exact names (for example `XAUUSDm`, `BTCUSD.r`); a symbol whose live specs are incomplete or whose trade mode is not full trading is still forced to HOLD. The old `MT5_ENABLE_XAUUSD` switch is gone: the allowlist alone decides.
+
+The global point limits (`MT5_MAX_SPREAD_POINTS` 30, `MT5_SLIPPAGE_POINTS` 10, `MT5_MAX_ENTRY_DEVIATION_POINTS` 30) are sized for FX. Gold and bitcoin use defaults in USD, converted with the broker's live `point`:
+
+| Class | Symbols | Max spread | Slippage | Entry within | Daily break tolerated |
+|---|---|---|---|---|---|
+| metal | XAU*, XAG*, GOLD* | 0.50 | 0.30 | 1.00 | up to 2 h mid-week gap |
+| crypto | BTC*, XBT* | 50 | 30 | 100 | up to 2 h mid-week gap |
+
+Any setting can be overridden per symbol by appending the symbol name, upper-cased with non-alphanumerics as `_`: `MT5_MAX_SPREAD_POINTS_BTCUSD=3000`, `MT5_SLIPPAGE_POINTS_XAUUSDM=40`. Gold and bitcoin commissions differ from FX, so they do **not** reuse `MT5_ESTIMATED_COSTS_PER_LOT`: set `MT5_ESTIMATED_COSTS_PER_LOT_XAUUSD` and `MT5_ESTIMATED_COSTS_PER_LOT_BTCUSD` (account currency per 1.0 lot round trip), or the Risk Engine returns HOLD.
+
+External evidence: the calendar lists only USD releases for XAUUSD/BTCUSD. CFTC positioning covers CME Bitcoin (code 133741); gold futures are in the Disaggregated report, which is not read, so gold sentiment is reported as unavailable.
+
+Four symbols mean up to twice as many AI runs as two; the daily AI budget (`ai-budget.ts`) still caps the total.
+
 ## Current integration and verification status
 
 - The default CLI still does not start MT5 automatically or run the Balanced scheduler. Programmatic callers can explicitly opt in with `createForexMt5Engine(settings)` from `src/forex/engine.ts`; it adds the eight Forex agents and allowlisted MT5 tools, and returns a `close()` function that must be called when the session ends.
 - The MCP process starts lazily on the first MT5 tool call.
 - The Balanced gate is a separate helper; it must be called by the application before starting a full AI run. Its daily count resets on UTC date change and is not persisted across process restarts.
 - ViLao has not been tested with a real account API key/model in this branch. Confirm the chosen model's function-calling behavior locally before using it.
-- Macro/news and sentiment/positioning providers are not connected yet. The corresponding agents must report unavailable data rather than hallucinate.
+- Indicator, economic-calendar and CFTC COT tools are connected. Headlines, actual release values and retail sentiment are still not connected; agents must report them as unavailable.
 - Do not run this branch against a live account. Keep all testing read-only on an MT5 demo terminal.

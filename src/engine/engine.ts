@@ -40,6 +40,8 @@ import type { Memory } from "./memory.js";
 
 export type EngineOptions = {
   client: ModelClient;
+  /** A client per agent model: an agent whose file names a `model` runs on its own one. */
+  agentClients?: ReadonlyMap<string, ModelClient>;
   /** The model's route as a session remembers it. */
   route?: RouteName;
   /** Whether a call for data no source here serves brings the one-time sign-up nudge (true unless set). */
@@ -286,6 +288,7 @@ export class Engine {
       turn,
       main: run,
       client,
+      ...(this.options.agentClients?.size ? { agentClients: this.options.agentClients } : {}),
       data: registry.list(),
       core: this.options.core ?? [],
       evidence: this.evidence,

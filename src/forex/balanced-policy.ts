@@ -9,12 +9,16 @@ export type BalancedAnalysisInput = {
 
 export type BalancedAnalysisDecision =
   | { analyze: true; reason: "new-h1-candle" | "setup-changed"; callsToday: number }
-  | { analyze: false; reason: "no-new-information" | "cooldown" | "daily-call-limit" | "invalid-candle-time"; callsToday: number };
+  | {
+      analyze: false;
+      reason: "no-new-information" | "cooldown" | "daily-call-limit" | "invalid-candle-time";
+      callsToday: number;
+    };
 
 export const BALANCED_POLICY_DEFAULTS = {
   pollIntervalMs: 10_000,
   cooldownMs: 60 * 60 * 1000,
-  maxCallsPerUtcDay: 6
+  maxCallsPerUtcDay: 6,
 } as const;
 
 /**
@@ -34,7 +38,7 @@ export class BalancedAnalysisGate {
     private readonly options: {
       cooldownMs?: number;
       maxCallsPerUtcDay?: number;
-    } = {}
+    } = {},
   ) {}
 
   shouldAnalyze(input: BalancedAnalysisInput): BalancedAnalysisDecision {
@@ -75,7 +79,7 @@ export class BalancedAnalysisGate {
     return {
       analyze: true,
       reason: newCandle ? "new-h1-candle" : "setup-changed",
-      callsToday: this.callsToday
+      callsToday: this.callsToday,
     };
   }
 }
