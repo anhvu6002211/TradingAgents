@@ -230,6 +230,30 @@ class MetalCryptoTests(unittest.TestCase):
                 self.assertEqual(snap["limits_points"]["max_spread"], limit)
                 self.assertNotEqual(snap["asset_class"], "fx")
 
+    @mock.patch.dict(os.environ, {
+        'MT5_ALLOWED_SYMBOLS': 'BTCUSDc', 'MT5_MAX_ENTRY_DEVIATION_USD_BTCUSDC': '250',
+        'MT5_ESTIMATED_COSTS_PER_LOT_BTCUSDC': '10', 'MT5_COSTS_CURRENCY': 'USD',
+        'MT5_PER_TRADE_RISK_PCT': '0.01', 'MT5_MAX_TOTAL_RISK_PCT': '0.01',
+    }, clear=True)
+    def test_btc_cent_entry_distance_boundary(self):
+        symbol = 'BTCUSDc'
+        self.fake.symbols[symbol] = self.fake.symbols['BTCUSD']
+        self.fake.ticks[symbol] = tick = self.fake.ticks['BTCUSD']
+        seed_rates(self.fake, symbol)
+        self.assertEqual(self.svc.market_snapshot(symbol)['limits_points']['max_entry_deviation'], 25000)
+        for side, price, sign in [('buy', tick.ask, 1), ('sell', tick.bid, -1)]:
+            for distance in (250, 250.01, 455.46):
+                with self.subTest(side=side, distance=distance):
+                    entry = price + sign * distance
+                    result = self.svc.position_size(symbol, side, entry, entry - sign * 1000)
+                    near = next(c for c in result['checks'] if c['check'] == 'entry_near_market')
+                    self.assertEqual(near['passed'], distance <= 250)
+                    if distance <= 250:
+                        self.assertEqual(result['decision'], 'RISK_APPROVED', result['reasons'])
+                        self.assertLessEqual(result['sizing']['estimated_risk'], self.fake.account.equity * .01)
+                    else:
+                        self.assertEqual(result['decision'], 'HOLD')
+
     def test_bitcoin_spread_above_its_limit_holds(self):
         self.fake.ticks["BTCUSD"] = self.fake.make_tick(90000.0, 6000, age_s=1, point=0.01)  # 60 USD
         snap = self.svc.market_snapshot("BTCUSD")

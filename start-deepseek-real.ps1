@@ -70,6 +70,8 @@ if ($Live) {
         throw 'Missing live build. Run: .\node_modules\.bin\tsc.cmd -p tsconfig.build.json --outDir .forex-desk/deepseek-live-build --noEmitOnError'
     }
     $start.Arguments = '"' + $entry + '" --live'
+    # Price distance, not points or account risk. Only the 8795 live profile opts in.
+    $vars['MT5_MAX_ENTRY_DEVIATION_USD_BTCUSDC'] = '250'
     $vars['FOREX_DESK_DIR'] = Join-Path $PSScriptRoot '.forex-desk\profiles\deepseek-live'
     $vars['TRADINGAGENTS_HOME'] = Join-Path $vars['FOREX_DESK_DIR'] 'home'
     foreach ($symbol in $symbols) {

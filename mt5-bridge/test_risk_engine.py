@@ -168,6 +168,24 @@ class SymbolConfigTests(unittest.TestCase):
         self.assertEqual(btc.max_spread_points, 5000)     # 50 USD
         self.assertEqual(btc.max_entry_deviation_points, 10000)
 
+    def test_desk_btc_cent_distance_is_price_based_and_opt_in(self):
+        key = 'MT5_MAX_ENTRY_DEVIATION_USD_BTCUSDC'
+        with mock.patch.dict(os.environ, {}, clear=True):
+            symbols = ('BTCUSDc', 'BTCUSD', 'BTCUSD.r', 'XAUUSDc', 'EURUSDc', 'GBPUSDc')
+            baseline = {s: RiskConfig.for_symbol(s, .01) for s in symbols}
+            self.assertEqual(baseline['BTCUSDc'].max_entry_deviation_points, 10000)
+            os.environ[key] = '500'
+            self.assertEqual(RiskConfig.for_symbol('BTCUSDc', .01), baseline['BTCUSDc'])
+            os.environ[key] = '250'
+            for symbol in symbols[1:]:
+                self.assertEqual(RiskConfig.for_symbol(symbol, .01), baseline[symbol])
+            for point, limit in ((.01, 25000), (.001, 250000)):
+                cfg = RiskConfig.for_symbol('BTCUSDc', point)
+                self.assertEqual(cfg.max_entry_deviation_points, limit)
+                self.assertEqual((cfg.max_spread_points * point, cfg.slippage_points * point), (50, 30))
+            os.environ['MT5_MAX_ENTRY_DEVIATION_POINTS_BTCUSDC'] = '9000'
+            self.assertEqual(RiskConfig.for_symbol('BTCUSDc', .01).max_entry_deviation_points, 9000)
+
     def test_per_symbol_settings_override_and_costs_must_be_per_symbol(self):
         env = self.CLEAN | {"MT5_ESTIMATED_COSTS_PER_LOT": "7", "MT5_MAX_SPREAD_POINTS_BTCUSD": "3000",
                             "MT5_ESTIMATED_COSTS_PER_LOT_BTCUSD_R": "12"}

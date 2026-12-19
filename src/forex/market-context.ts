@@ -246,15 +246,37 @@ export function approvedSizing(raw: unknown, args: Record<string, unknown>, now:
 }
 
 /** Scope to one engine turn. Coalesce only compact reads, never quotes or risk checks. */
-export function contextSession(client: Mt5Caller, symbol: string, now = Date.now) {
+export function contextSession(client: Mt5Caller, symbol: string, now = Date.now, onHold?: () => void) {
+  // The first failure invalidates this entire turn, including parallel readers. Only a
+  // new session may recover; never clear the latch or reuse an earlier approval.
+  let retryable = false;
+  function hold(reason: string, transient = false) {
+    if (issue === "DATA_HOLD") return;
+    issue = "DATA_HOLD";
+    dataReason = reason;
+    retryable = transient;
+    cached = null;
+    onHold?.();
+  }
+  function quoteHold(raw: unknown, source: string, snapshotAt?: unknown) {
+    const quote = z.object({ time_utc: time, as_of_utc: time.optional(), fresh: z.boolean(), bid: price, ask: price }).safeParse(raw);
+    if (quote.success && quote.data.ask >= quote.data.bid) {
+      // IPC latency can hide a small negative age. Use the bridge's original observation.
+      const observed = time.safeParse(quote.data.as_of_utc ?? snapshotAt);
+      const tickAt = Date.parse(quote.data.time_utc);
+      const age = Math.min(now(), observed.success ? Date.parse(observed.data) : Infinity) - tickAt;
+      if (age < 0) return hold(`${source}: thời gian báo giá đi trước đồng hồ máy.`, age >= -100);
+      if (age > quoteLifetimeMs || now() - tickAt > quoteLifetimeMs) return hold(`${source}: báo giá đã quá 30 giây.`, true);
+    }
+    hold(`${source}: báo giá hoặc dữ liệu thị trường không hợp lệ.`);
+  }
   // Refreshes can change the quote and advance M15, never the setup's H4/H1 bars.
   let initial: MarketContext | undefined;
   function matchesFrame(tf: "H4" | "H1", closed: string) {
     return initial !== undefined && Date.parse(closed) === Date.parse(initial.regime[tf].as_of_utc);
   }
   function frameHold() {
-    issue = "DATA_HOLD";
-    dataReason = "Nến H4/H1 không khớp dữ liệu đầu lượt. Cần phân tích lại.";
+    hold("Nến H4/H1 không khớp dữ liệu đầu lượt. Cần phân tích lại.", true);
     return { analysis_allowed: false, hold_reasons: [dataReason] };
   }
   let cached: MarketContext | null = null;
@@ -281,9 +303,12 @@ export function contextSession(client: Mt5Caller, symbol: string, now = Date.now
       pending ??= client.callTool("mt5_get_market_context", { symbol }, signal).finally(() => {
         pending = undefined;
       });
-      const checked = checkContext(await pending, symbol, now());
-      if (typeof checked === "string") dataReason = checked;
-      else if (initial && (!matchesFrame("H4", checked.regime.H4.as_of_utc) || !matchesFrame("H1", checked.regime.H1.as_of_utc))) {
+      const raw = await pending;
+      const checked = checkContext(raw, symbol, now());
+      if (typeof checked === "string") {
+        const refusal = unavailableContext.safeParse(raw);
+        hold(checked, refusal.success && ["TICK_INVALID", "STALE_TICK", "FUTURE_TICK", "STALE"].includes(refusal.data.reason));
+      } else if (initial && (!matchesFrame("H4", checked.regime.H4.as_of_utc) || !matchesFrame("H1", checked.regime.H1.as_of_utc))) {
         frameHold();
       } else if (!signal?.aborted && !dataHeld()) {
         initial ??= checked;
@@ -291,15 +316,15 @@ export function contextSession(client: Mt5Caller, symbol: string, now = Date.now
         return structuredClone(cached);
       }
     } catch {
-      dataReason = "Không đọc được dữ liệu thị trường từ bridge.";
+      hold("Không đọc được dữ liệu thị trường từ bridge.", !signal?.aborted);
     }
-    issue = "DATA_HOLD";
+    hold("Lượt đọc dữ liệu đã bị hủy.");
     return null;
   }
   const tools: Mt5Caller = {
     async callTool(name, args, signal, run, proposalId) {
       if (name === "mt5_get_market_context") {
-        if (args.symbol !== symbol) issue = "DATA_HOLD";
+        if (args.symbol !== symbol) hold("Dữ liệu không đúng mã yêu cầu.");
         return (await load(signal)) ?? { status: "UNAVAILABLE", reason: "DATA_HOLD" };
       }
       // Never send a sizing request after this session lost its data gate.
@@ -314,7 +339,10 @@ export function contextSession(client: Mt5Caller, symbol: string, now = Date.now
               !matchesFrame("H1", parsed.data.timeframes.H1.quality.last_closed_close_utc))) return frameHold();
           if (!parsed.success || parsed.data.symbol !== symbol || !freshTick(parsed.data.tick.time_utc, now()) ||
               !(Date.parse(parsed.data.tick.time_utc) <= Date.parse(parsed.data.as_of_utc) &&
-                Date.parse(parsed.data.as_of_utc) <= now())) issue = "DATA_HOLD";
+                Date.parse(parsed.data.as_of_utc) <= now())) {
+            if (data?.symbol !== symbol) hold("Ảnh chụp thiếu hoặc sai mã thị trường.");
+            else quoteHold(data.tick, "Ảnh chụp thị trường", data.as_of_utc);
+          }
         }
         if (name === "mt5_get_closed_candles" && (args.timeframe === "H1" || args.timeframe === "H4")) {
           const parsed = closedFrame.safeParse(result);
@@ -323,8 +351,10 @@ export function contextSession(client: Mt5Caller, symbol: string, now = Date.now
         }
         if (name === "mt5_get_tick" && (data?.symbol !== symbol || data.fresh !== true ||
             !freshTick(data.time_utc, now()) || !freshTick(data.as_of_utc, now()) ||
-            Date.parse(String(data.time_utc)) > Date.parse(String(data.as_of_utc))))
-          issue = "DATA_HOLD";
+            Date.parse(String(data.time_utc)) > Date.parse(String(data.as_of_utc)))) {
+          if (data?.symbol !== symbol) hold("Tick thiếu hoặc sai mã thị trường.");
+          else quoteHold(data, "Tick");
+        }
         if (name === "mt5_calculate_position_size") {
           const id = key(args.side, args.entry_price, args.stop_loss_price);
           const proof = JSON.stringify([run, proposalId]);
@@ -341,7 +371,9 @@ export function contextSession(client: Mt5Caller, symbol: string, now = Date.now
         }
         return result;
       } catch (error) {
-        issue = "DATA_HOLD";
+        const sizing = name === "mt5_calculate_position_size";
+        hold(sizing ? "Không xác minh được khối lượng." : "Không đọc được công cụ dữ liệu thị trường.",
+          !sizing && !signal?.aborted);
         throw error;
       }
     },
@@ -364,5 +396,5 @@ export function contextSession(client: Mt5Caller, symbol: string, now = Date.now
       ? `Phương án thử gần nhất bị từ chối. ${lastRejectedReason}`
       : undefined;
   }
-  return { load, tools, issue: verdict, rejectionReason, dataReason: () => dataReason };
+  return { load, tools, issue: verdict, rejectionReason, dataReason: () => dataReason, retryable: () => retryable };
 }

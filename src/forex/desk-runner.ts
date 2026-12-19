@@ -107,6 +107,8 @@ export type DeskDeps = {
   gate?: { cooldownMs?: number; maxCallsPerUtcDay?: number };
   /** Run an analysis on the first poll instead of waiting for the next H1 close. */
   analyzeOnStart?: boolean;
+  /** Opt in only for continuous desks. Never restart a one-shot or a stopped desk. */
+  allowDataRecovery?: () => boolean;
   /** Strict one-shot sessions must not repeat even a failed final read. */
   retryFinalQuote?: false;
 };
@@ -154,8 +156,18 @@ export class ForexDeskRunner {
   private readonly running = new Map<string, Promise<void>>();
   private readonly controller = new AbortController();
   private readonly now: () => number;
-  /** Set by the web page's pause button: MT5 polling continues, no analysis starts. */
-  paused = false;
+  // A ticket contains no market evidence, approvals or orders. One fresh poll can consume it.
+  private readonly recovery = new Map<string, { at: number; permissions: number | undefined }>();
+  private pauseVersion = 0;
+  private isPaused = false;
+  get paused() { return this.isPaused; }
+  set paused(value: boolean) {
+    this.isPaused = value;
+    if (value) {
+      this.pauseVersion++;
+      this.recovery.clear();
+    }
+  }
 
   constructor(private readonly deps: DeskDeps) {
     this.now = deps.now ?? Date.now;
@@ -251,7 +263,12 @@ export class ForexDeskRunner {
         continue;
       }
       const fingerprint = this.setupFingerprint(s);
-      if (h1 === start && !fingerprint) continue;
+      const ticket = this.recovery.get(symbol);
+      if (ticket && (ticket.permissions !== this.deps.permissionVersion?.() || !this.deps.allowDataRecovery?.()
+          || this.now() - ticket.at > 90_000 || this.now() < ticket.at)) this.recovery.delete(symbol);
+      const recovering = this.recovery.has(symbol);
+      if (recovering && ticket && Date.parse(at) - ticket.at < 10_000) continue;
+      if (!recovering && h1 === start && !fingerprint) continue;
 
       const budget = this.deps.budget.check();
       if (!budget.allowed) {
@@ -271,7 +288,7 @@ export class ForexDeskRunner {
         closedH1CandleTime: h1,
         ...(fingerprint ? { setupFingerprint: fingerprint } : {}),
         nowMs: this.now(),
-      });
+      }, recovering);
       if (!decision.analyze) {
         if (
           decision.reason !== "no-new-information" &&
@@ -288,7 +305,7 @@ export class ForexDeskRunner {
           : fingerprint
             ? `price broke the last closed H1 range (${fingerprint})`
             : `analysis on start (H1 ${h1})`;
-      this.launch(symbol, trigger, s);
+      this.launch(symbol, recovering ? `fresh analysis after data recovery (H1 ${h1})` : trigger, s, recovering);
     }
   }
 
@@ -368,11 +385,12 @@ export class ForexDeskRunner {
     return undefined;
   }
 
-  private launch(symbol: string, trigger: string, state: ReadyPoll): void {
+  private launch(symbol: string, trigger: string, state: ReadyPoll, recovering = false): void {
+    this.recovery.delete(symbol); // a manual run also supersedes any queued recovery
     const progress: AnalysisProgress = { completed: 0 };
     this.progress.set(symbol, progress);
     this.pendingUsage++;
-    const run = this.analyze(symbol, trigger, state, progress)
+    const run = this.analyze(symbol, trigger, state, progress, recovering)
       .catch(() => {
         progress.failed = true;
         this.deps.emit({ type: "error", at: this.iso(), message: `${symbol} analysis failed` });
@@ -404,30 +422,43 @@ export class ForexDeskRunner {
     trigger: string,
     state: ReadyPoll,
     progress: AnalysisProgress,
+    recovering: boolean,
   ): Promise<void> {
     const update = (agents: string[]) => {
       progress.completed = this.deps.requiredAgents.filter((name) => agents.includes(name)).length;
     };
     const cycle_id = randomUUID();
     const permissions = this.deps.permissionVersion?.();
-    const session = contextSession(this.deps.mt5, symbol, this.now);
+    const pauseVersion = this.pauseVersion;
+    const turn = new AbortController();
+    const signalForTurn = AbortSignal.any([this.controller.signal, turn.signal]);
+    const session = contextSession(this.deps.mt5, symbol, this.now,
+      this.deps.allowDataRecovery ? () => turn.abort() : undefined);
+    const held = () => {
+      const at = this.iso();
+      const reason = session.dataReason() ?? "Không lấy được dữ liệu thị trường.";
+      if (!recovering && session.retryable() && this.deps.allowDataRecovery?.() &&
+          !this.controller.signal.aborted && !this.paused && pauseVersion === this.pauseVersion &&
+          permissions === this.deps.permissionVersion?.()) {
+        this.recovery.set(symbol, { at: Date.parse(at), permissions });
+      }
+      progress.result = { at, final: "HOLD", displayStatus: "DATA_HOLD", duplicate: false, dataReason: reason };
+      this.dataHold(symbol, [reason], at, "context");
+    };
     let result: AnalysisResult;
     let initial: MarketContext | null;
     try {
-      initial = await session.load(this.controller.signal);
+      initial = await session.load(signalForTurn);
+      if (!initial) return held();
       if (
-        !initial ||
-        this.dataIssue(symbol) ||
-        this.paused ||
-        this.controller.signal.aborted ||
-        permissions !== this.deps.permissionVersion?.()
+        this.dataIssue(symbol) || this.paused || pauseVersion !== this.pauseVersion ||
+        this.controller.signal.aborted || permissions !== this.deps.permissionVersion?.() ||
+        (recovering && (!this.deps.allowDataRecovery?.() || !this.deps.budget.check().allowed ||
+          this.feeIssue(this.ready.get(symbol)?.state)))
       ) {
         const at = this.iso();
-        const displayStatus = initial ? "BLOCKED" : "DATA_HOLD";
-        const reason = initial ? "BLOCKED: analysis interrupted"
-          : session.dataReason() ?? "Không lấy được dữ liệu thị trường.";
-        progress.result = { at, final: "HOLD", displayStatus, duplicate: false,
-          ...(!initial ? { dataReason: reason } : {}) };
+        const reason = "BLOCKED: analysis interrupted";
+        progress.result = { at, final: "HOLD", displayStatus: "BLOCKED", duplicate: false };
         this.dataHold(symbol, [reason], at, "context");
         return;
       }
@@ -435,22 +466,24 @@ export class ForexDeskRunner {
       this.deps.emit({ type: "analysis-started", at, symbol, trigger, cycle_id });
       result = await this.deps.analyze(
         deskPrompt(symbol, trigger, state, at),
-        this.controller.signal,
+        signalForTurn,
         update,
         session.tools,
       );
     } catch (error) {
+      this.deps.budget.record({ inputTokens: 0, outputTokens: 0 });
+      if (turn.signal.aborted) return held();
       progress.failed = true;
       const message = error instanceof Error ? error.message : String(error);
-      this.deps.budget.record({ inputTokens: 0, outputTokens: 0 });
       this.deps.emit({ type: "error", at: this.iso(), message: `${symbol} analysis failed: ${message}` });
       return;
     } finally {
       this.pendingUsage--;
     }
     update(result.agents);
-    progress.failed = result.status !== "completed";
     this.deps.budget.record(result.usage);
+    if (turn.signal.aborted) return held();
+    progress.failed = result.status !== "completed";
     if (progress.failed) {
       progress.failureReason = result.modelDenied
         ? "API từ chối quyền dùng model. Kiểm tra model và gói API."

@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterable
 
 TIMEFRAME_SECONDS = {"H4": 4 * 3600, "H1": 3600, "M15": 15 * 60}
+FUTURE_TICK_PROBLEM = "tick timestamp is in the future; server time offset is wrong"
 STALE_GRACE_SECONDS = 180
 MAX_INTRAWEEK_MISSING_RATIO = 0.02
 
@@ -189,7 +190,7 @@ def build_tick(tick: Any, *, point: float, offset_seconds: int, now_utc: float, 
     if age > max_age_s:
         problems.append(f"tick is {age:.0f}s old (limit {max_age_s:.0f}s)")
     if age < 0:
-        problems.append("tick timestamp is in the future; server time offset is wrong")
+        problems.append(FUTURE_TICK_PROBLEM)
     return {
         "bid": bid, "ask": ask, "last": float(getattr(tick, "last", 0.0) or 0.0),
         "spread_price": ask - bid,

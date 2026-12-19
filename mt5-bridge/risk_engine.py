@@ -176,6 +176,9 @@ class RiskConfig:
         defaults = CLASS_PRICE_LIMITS.get(klass)
         if defaults and isinstance(point, (int, float)) and point > 0:
             changes.update({field: float(round(price / point)) for field, price in defaults.items()})
+            # Opt-in for the 8795 cent symbol only. Never round the USD ceiling upward.
+            if symbol == 'BTCUSDc' and os.environ.get('MT5_MAX_ENTRY_DEVIATION_USD_BTCUSDC') == '250':
+                changes['max_entry_deviation_points'] = float(math.floor(250.0 / point))
         suffix = env_suffix(symbol)
         for field, setting in _SYMBOL_SETTINGS:
             value = _env_number(f"{setting}_{suffix}", None)

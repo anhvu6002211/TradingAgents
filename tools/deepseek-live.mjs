@@ -17,7 +17,9 @@ const market = new Set(['mt5_get_market_snapshot','mt5_get_market_context','mt5_
 
 export function fullDesk({client, controller, audit, submit, ...deps}) {
   const analyze = deskAnalyzer(client, deps.symbols);
-  return createLiveAutoDesk({...deps, analyze}, controller, audit, submit);
+  return createLiveAutoDesk({...deps, analyze,
+    allowDataRecovery: () => !controller.snapshot().emergencyStop,
+  }, controller, audit, submit);
 }
 
 export function deskAnalyzer(client, symbols) {
@@ -91,6 +93,9 @@ export function livePort(lock, report, launch = spawn, journal) {
     if (!authorized()) return 'REFUSED';
     const env = Object.fromEntries(Object.entries(process.env).filter(([k]) =>
       /^(SystemRoot|WINDIR|TEMP|TMP|APPDATA|LOCALAPPDATA|USERPROFILE|MT5_(LOGIN|SERVER|TERMINAL_PATH|READONLY_ACCOUNT|ALLOWED_SYMBOLS|COSTS_CURRENCY|ESTIMATED_COSTS_PER_LOT_[A-Z]+|PER_TRADE_RISK_PCT|MAX_TOTAL_RISK_PCT))$/i.test(k)));
+    if (process.env.MT5_MAX_ENTRY_DEVIATION_USD_BTCUSDC === '250') {
+      env.MT5_MAX_ENTRY_DEVIATION_USD_BTCUSDC = '250';
+    }
     const child = launch(process.env.MT5_PYTHON, ['-u',join('mt5-bridge','live_entry.py'),mode],
       {windowsHide:true,stdio:['pipe','pipe','ignore'],env:{...env, MT5_TRADING_ENABLED:'1'}});
     let committed = false;

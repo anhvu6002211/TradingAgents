@@ -12,13 +12,14 @@ from typing import Any
 
 from market_analysis import InvalidData, build as build_market_context, compact_market_context, detect
 from market_analysis.quality import number, read_bars, timestamp, utc
-from market_data import TIMEFRAME_SECONDS, build_candles, build_tick, iso_utc
+from market_data import FUTURE_TICK_PROBLEM, TIMEFRAME_SECONDS, build_candles, build_tick, iso_utc
 from mt5_connection import ACCOUNT_TRADE_MODES, Mt5Connection
 from risk_engine import RiskConfig, RiskConfigError, evaluate_trade_proposal
 from symbols import allowed_symbols, asset_class, describe_specs, require_allowed, validate_symbol_name
 
 SOURCE = "MetaTrader 5 terminal via local read-only bridge"
 DEFAULT_SNAPSHOT_COUNTS = {"H4": 60, "H1": 72, "M15": 64}
+FUTURE_TICK_RETRY_SECONDS = 0.100
 # Longest mid-week gap accepted as a scheduled daily break, per asset class (FX has none).
 SESSION_BREAK_SECONDS = {"metal": 2 * 3600, "crypto": 2 * 3600}
 
@@ -147,7 +148,8 @@ class Mt5Service:
         return {"symbol": symbol, "source": SOURCE, "as_of_utc": iso_utc(self.clock()),
                 "analysis_enabled": enabled, **specs}
 
-    def tick(self, symbol: str) -> dict[str, Any]:
+    def tick(self, symbol: str, *, retry_future: bool = False) -> dict[str, Any]:
+        """Only analysis may request a single reread. Risk and execution stay single-shot."""
         mt5, info = self._symbol(symbol)
         tick = mt5.symbol_info_tick(symbol)
         if tick is None:
@@ -159,8 +161,17 @@ class Mt5Service:
                     "bid": float(tick.bid), "ask": float(tick.ask), "fresh": False,
                     "spread_points": round((tick.ask - tick.bid) / info.point) if info.point else None,
                     "problems": [offset_source], "server_utc_offset_source": offset_source}
+        config = self._risk_config(symbol, info.point)
         result = build_tick(tick, point=float(info.point), offset_seconds=offset, now_utc=now,
-                            max_age_s=self._risk_config(symbol, info.point).max_tick_age_seconds)
+                            max_age_s=config.max_tick_age_seconds)
+        # Compare at microsecond precision to avoid float subtraction noise at exactly 100 ms.
+        if (retry_future and result['problems'] == [FUTURE_TICK_PROBLEM]
+                and round(-result['age_seconds'], 6) <= FUTURE_TICK_RETRY_SECONDS
+                and result['spread_points'] is not None
+                and 0 <= result['spread_points'] <= config.max_spread_points):
+            time.sleep(FUTURE_TICK_RETRY_SECONDS)
+            # Discard the first sample. Never adjust timestamps or retry the second verdict.
+            return self.tick(symbol, retry_future=False)
         return {"symbol": symbol, "source": SOURCE, "as_of_utc": iso_utc(now),
                 "server_utc_offset_hours": offset / 3600, "server_utc_offset_source": offset_source,
                 **result}
@@ -297,7 +308,7 @@ class Mt5Service:
         """One timestamped bundle for the agents: H4/H1/M15 closed candles, tick, specs and verdict."""
         counts = {**DEFAULT_SNAPSHOT_COUNTS, **(counts or {})}
         specs = self.symbol_specs(symbol)
-        tick = self.tick(symbol)
+        tick = self.tick(symbol, retry_future=True)
         series = {tf: self.closed_candles(symbol, tf, counts[tf]) for tf in ("H4", "H1", "M15")}
         reasons: list[str] = []
         if not specs["eligible_for_trade_analysis"]:
@@ -398,7 +409,7 @@ class Mt5Service:
                 fee = self.fee_check(symbol, currency)
                 # Fee readiness governs trading, not whether market data can be analyzed.
                 h1 = self.closed_candles(symbol, "H1", 10)
-                tick = self.tick(symbol)
+                tick = self.tick(symbol, retry_future=True)
                 last = h1["candles"][-1] if h1["candles"] else {}
                 out[symbol] = {
                     "ok": True, "fee_check": fee,

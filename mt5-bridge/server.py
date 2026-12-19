@@ -48,7 +48,7 @@ def mt5_get_symbol_specs(symbol: str) -> dict:
 @mcp.tool()
 def mt5_get_tick(symbol: str) -> dict:
     """Latest Bid/Ask/Last, spread in points, UTC time and freshness."""
-    return service.tick(symbol)
+    return service.tick(symbol, retry_future=True)
 
 
 @mcp.tool()
