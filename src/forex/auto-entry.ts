@@ -1,0 +1,168 @@
+/** Shared entry checks. Paper has no write transport. Only the opt-in launcher supplies a live port. */
+import { z } from "zod";
+import type { AutoTradingController } from "./auto-controller.js";
+import { FOREX_AGENT_NAMES } from "./catalog.js";
+import { ForexDeskRunner, type DeskDeps, type DeskSignal } from "./desk-runner.js";
+import { readDecision, triggerConfirmed } from "./entry-contract.js";
+import { approvedSizing, freshTick } from "./market-context.js";
+
+const positive = z.number().positive();
+const limit = positive.max(0.01);
+const proof = z.object({
+  balance: positive, equity: positive, volume: positive,
+  account_currency: z.string().min(1),
+  existing_known_risk: z.literal(0), positions_with_unknown_risk: z.literal(0),
+  config: z.object({ per_trade_risk_pct: limit, max_total_risk_pct: limit, costs_currency: z.string().min(1) }),
+  sizing: z.object({ approved: z.literal(true), volume: positive, estimated_risk: positive,
+    combined_risk: positive, existing_risk: z.literal(0), allowed_risk: positive }),
+});
+const flat = z.object({ count: z.literal(0), positions: z.array(z.unknown()).length(0),
+  account_currency: z.string(), unknown_risk_count: z.literal(0) });
+const frame = z.object({ quality: z.object({ valid: z.literal(true), stale: z.literal(false) }) });
+const snapshot = z.object({ symbol: z.string(), analysis_allowed: z.literal(true), as_of_utc: z.iso.datetime(),
+  tick: z.object({ fresh: z.literal(true), time_utc: z.iso.datetime(), bid: positive, ask: positive }),
+  timeframes: z.object({ H4: frame, H1: frame, M15: frame }) });
+
+function withinBudget(raw: unknown, currency: string, volume: number) {
+  const parsed = proof.safeParse(raw);
+  if (!parsed.success) return false;
+  const { balance, equity, config, sizing, account_currency } = parsed.data;
+  const cap = Math.min(balance, equity) * Math.min(config.per_trade_risk_pct, config.max_total_risk_pct);
+  return account_currency === currency && config.costs_currency === currency &&
+    parsed.data.volume === volume && sizing.volume === volume && sizing.combined_risk === sizing.estimated_risk &&
+    sizing.estimated_risk <= sizing.allowed_risk && sizing.allowed_risk <= cap;
+}
+
+export type PaperOrder = Readonly<{
+  mode: "PAPER"; cycle: string; symbol: string; side: "buy" | "sell";
+  price: number; volume: number; stopLoss: number; takeProfit: number;
+}>;
+export type LiveEntry = {
+  cycle: string; symbol: string; side: "buy" | "sell"; entry_price: number;
+  volume: number; stop_loss: number; take_profit: number; expires_ms: number;
+};
+export type LivePort = (order: LiveEntry, authorized: () => boolean,
+  plan: { trigger: unknown; targets: number[] }) => Promise<"CONFIRMED" | "REFUSED">;
+export type EntryOutcome = "LIVE_CONFIRMED" | "LIVE_REFUSED" | "LIVE_UNCERTAIN" | "PAPER_OPEN" | "DISABLED" | "NOT_READY" | "BUSY" | "EXPOSURE" |
+  "STALE" | "RISK_REJECTED" | "PREFLIGHT_FAILED";
+
+/** Own the runner: accept only newly emitted signals from a locally validated turn, never a web payload or log. */
+type Inputs = Omit<DeskDeps, "permissionVersion" | "requiredAgents">;
+type Audit = (result: { cycle: string; symbol: string; status: EntryOutcome }) => void;
+
+export function createPaperAutoDesk(deps: Inputs, controller: AutoTradingController, currency: string, audit: Audit) {
+  const { runner, stop, position } = autoDesk(deps, controller, currency, audit);
+  return {
+    pollOnce: () => runner.pollOnce(), idle: () => runner.idle(), position, stop,
+    setPaperAuto: (on: boolean) => controller.setAutoEntry(!runner.paused && on === true),
+    emergencyStop: () => controller.setEmergencyStop(true),
+  };
+}
+
+export function createLiveAutoDesk(deps: Inputs, controller: AutoTradingController, audit: Audit, submit: LivePort) {
+  if (typeof submit !== "function" || controller.canAutoEntry()) throw new Error("Live requires manual activation after startup");
+  const { runner, stop } = autoDesk(deps, controller, "VNC", audit, submit);
+  return { runner, stop };
+}
+
+function autoDesk(deps: Inputs, controller: AutoTradingController, currency: string, audit: Audit, submit?: LivePort) {
+  const now = deps.now ?? Date.now;
+  let position: PaperOrder | undefined;
+  let busy = false;
+  const roster = [...FOREX_AGENT_NAMES];
+  const runner = new ForexDeskRunner({
+    ...deps,
+    requiredAgents: roster,
+    permissionVersion: () => controller.version,
+    async emit(event) {
+      if (event.type !== "signal") return deps.emit(event);
+      const s = event.signal;
+      const status = await offer(s);
+      audit({ cycle: s.cycle_id, symbol: s.symbol, status });
+      await deps.emit(event);
+    },
+  });
+
+  async function offer(s: DeskSignal): Promise<EntryOutcome> {
+    const revision = controller.version;
+    const enabled = () => controller.canAutoEntry() && controller.version === revision && !runner.paused && !stopped;
+    if (!enabled()) return "DISABLED";
+    if (busy) return "BUSY";
+    if (position) return "EXPOSURE";
+    const p = readDecision(s.answer, s.symbol, "FINAL_DECISION");
+    if (!p || p.decision === "HOLD" || p.status !== "READY_TO_EXECUTE" || p.decision !== s.final ||
+        s.displayStatus !== s.final || p.proposal_id !== s.proposal_id || s.reasons.length ||
+        roster.length !== 8 || s.missingAgents.length || s.agentsConsulted.length !== 8 ||
+        !roster.every(name => s.agentsConsulted.includes(name)) || !s.volume || !p.take_profit.length) return "NOT_READY";
+    const buy = p.decision === "BUY";
+    const side = buy ? "buy" : "sell";
+    const protectedAt = (price: number) => buy
+      ? p.stop_loss < price && p.take_profit.every(tp => tp > price)
+      : p.stop_loss > price && p.take_profit.every(tp => tp < price);
+    if (!protectedAt(p.entry)) return "NOT_READY";
+    const args = { symbol: s.symbol, side, entry_price: p.entry, stop_loss_price: p.stop_loss };
+    if (!approvedSizing(s.riskEngine, args, now()) || !withinBudget(s.riskEngine, currency, s.volume)) return "RISK_REJECTED";
+    busy = true;
+    try {
+      const isFlat = async () => {
+        const result = flat.safeParse(await deps.mt5.callTool("mt5_get_open_positions", {}));
+        return result.success && result.data.account_currency === currency;
+      };
+      if (!(await isFlat())) return "EXPOSURE";
+      if (!enabled()) return "DISABLED";
+      const raw = await deps.mt5.callTool("mt5_get_market_snapshot", { symbol: s.symbol });
+      const parsed = snapshot.safeParse(raw);
+      if (!parsed.success || parsed.data.symbol !== s.symbol || !triggerConfirmed(p, raw)) return "STALE";
+      const { tick, as_of_utc } = parsed.data;
+      const price = buy ? tick.ask : tick.bid;
+      if (tick.ask < tick.bid || !protectedAt(price) || !freshTick(tick.time_utc, now()) ||
+          Date.parse(tick.time_utc) > Date.parse(as_of_utc) || Date.parse(as_of_utc) > now()) return "STALE";
+      if (!enabled()) return "DISABLED";
+      // Validate the proposed entry again, then size at the simulated executable quote if it moved.
+      const recheck = await deps.mt5.callTool("mt5_calculate_position_size", args);
+      if (!approvedSizing(recheck, args, now()) || !withinBudget(recheck, currency, s.volume)) return "RISK_REJECTED";
+      if (!enabled()) return "DISABLED";
+      const actual = { ...args, entry_price: price };
+      const sized = price === p.entry ? recheck : await deps.mt5.callTool("mt5_calculate_position_size", actual);
+      if (!(await isFlat())) return "EXPOSURE";
+      if (!enabled()) return "DISABLED";
+      const time = now();
+      const state = runner.analysisStatus().find(item => item.symbol === s.symbol);
+      if (!state || state.dataIssue || state.feeIssue || !freshTick(s.at, time) || !freshTick(tick.time_utc, time) ||
+          !approvedSizing(s.riskEngine, args, time) || !approvedSizing(recheck, args, time)) return "STALE";
+      if (!approvedSizing(sized, actual, time) || !withinBudget(sized, currency, s.volume)) return "RISK_REJECTED";
+      if (submit) {
+        const deadline = Math.min(Date.parse(s.at), Date.parse(tick.time_utc),
+          ...[s.riskEngine, recheck, sized].map(r => Date.parse((r as { tick: { time_utc: string } }).tick.time_utc))) + 30_000;
+        const authorized = () => {
+          const market = runner.analysisStatus().find(item => item.symbol === s.symbol);
+          return enabled() && now() < deadline && !!market && !market.dataIssue && !market.feeIssue;
+        };
+        if (!authorized()) return "DISABLED";
+        try {
+          const result = await submit({ cycle: s.cycle_id, symbol: s.symbol, side, entry_price: p.entry,
+            volume: s.volume, stop_loss: p.stop_loss, take_profit: p.take_profit[0]!, expires_ms: deadline }, authorized,
+            { trigger: p.trigger, targets: p.take_profit });
+          if (result === "CONFIRMED") return "LIVE_CONFIRMED";
+          if (result === "REFUSED") return "LIVE_REFUSED";
+          throw new Error("Unverified entry");
+        } catch {
+          stopped = true;
+          controller.setEmergencyStop(true);
+          return "LIVE_UNCERTAIN";
+        }
+      }
+      // Synchronous reservation across ALL symbols. Only a paper position can be created here.
+      position = Object.freeze({ mode: "PAPER", cycle: s.cycle_id, symbol: s.symbol, side, price,
+        volume: s.volume, stopLoss: p.stop_loss, takeProfit: p.take_profit[0]! });
+      return "PAPER_OPEN";
+    } catch { return "PREFLIGHT_FAILED"; }
+    finally { busy = false; }
+  }
+
+  let stopped = false;
+  return {
+    runner, position: () => position,
+    stop() { stopped = true; runner.paused = true; runner.stop(); controller.setAutoEntry(false); },
+  };
+}

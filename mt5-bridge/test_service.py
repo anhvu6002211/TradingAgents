@@ -1,0 +1,267 @@
+"""B (account), C/D (EURUSD/GBPUSD specs), I (positions) and the unified agent snapshot."""
+import os
+import unittest
+from copy import deepcopy
+from types import SimpleNamespace as NS
+from unittest import mock
+
+from bridge_service import Mt5Service
+from fake_mt5 import NOW_UTC, FakeMt5, last_open, make_rates
+from mt5_connection import Mt5Connection, Mt5ConnectionError
+
+ENV = {"MT5_ALLOWED_SYMBOLS": "EURUSD,GBPUSD", "MT5_ESTIMATED_COSTS_PER_LOT": "7", "MT5_COSTS_CURRENCY": "USD"}
+
+
+def build(fake):
+    conn = Mt5Connection(loader=lambda: fake, terminal_path="", clock=lambda: NOW_UTC,
+                         sleep=lambda _s: None, max_attempts=1)
+    return Mt5Service(conn, clock=lambda: NOW_UTC)
+
+
+def seed_rates(fake, symbol):
+    for tf_const, seconds in ((fake.TIMEFRAME_H4, 14400), (fake.TIMEFRAME_H1, 3600), (fake.TIMEFRAME_M15, 900)):
+        fake.rates[(symbol, tf_const)] = make_rates(last_closed_open_utc=last_open(NOW_UTC, seconds),
+                                                    timeframe_s=seconds, count=120)
+
+
+@mock.patch.dict(os.environ, ENV)
+class ServiceTests(unittest.TestCase):
+    def setUp(self):
+        os.environ.pop("MT5_SERVER_UTC_OFFSET_HOURS", None)
+        self.fake = FakeMt5(NOW_UTC)
+        for s in ("EURUSD", "GBPUSD"):
+            seed_rates(self.fake, s)
+        self.svc = build(self.fake)
+
+    # B
+    def test_account_snapshot(self):
+        a = self.svc.account_snapshot()
+        for key in ("balance", "equity", "margin", "margin_free", "margin_level_pct", "currency", "broker", "server"):
+            self.assertIn(key, a)
+        self.assertEqual(a["currency"], "USD")
+        self.assertNotIn("login", a)
+        self.assertIn("as_of_utc", a)
+        self.assertIn("source", a)
+
+    def test_disconnected_terminal_raises_instead_of_fabricating(self):
+        self.fake.init_ok = False
+        self.fake.init_error = (-10003, "IPC initialize failed")
+        with self.assertRaises(Mt5ConnectionError):
+            self.svc.account_snapshot()
+
+    # C / D
+    def test_eurusd_and_gbpusd_specs(self):
+        for symbol, base in (("EURUSD", "EUR"), ("GBPUSD", "GBP")):
+            with self.subTest(symbol=symbol):
+                s = self.svc.symbol_specs(symbol)
+                self.assertTrue(s["eligible_for_trade_analysis"], s["eligibility_problems"])
+                self.assertEqual(s["currency_base"], base)
+                self.assertEqual(s["currency_profit"], "USD")
+                for key in ("currency_margin", "digits", "point", "trade_tick_size", "trade_tick_value",
+                            "trade_contract_size", "volume_min", "volume_max", "volume_step",
+                            "trade_stops_level", "trade_freeze_level", "trade_mode"):
+                    self.assertIsNotNone(s[key], key)
+
+    def test_missing_critical_spec_makes_symbol_ineligible(self):
+        self.fake.symbols["EURUSD"].trade_tick_value = 0.0
+        s = self.svc.symbol_specs("EURUSD")
+        self.assertFalse(s["eligible_for_trade_analysis"])
+        self.assertTrue(any("trade_tick_value" in p for p in s["eligibility_problems"]))
+
+    def test_symbol_outside_allowlist_is_blocked_but_specs_inspectable(self):
+        # ENV allows only EURUSD,GBPUSD here.
+        s = self.svc.symbol_specs("XAUUSD")
+        self.assertFalse(s["analysis_enabled"])
+        self.assertFalse(s["eligible_for_trade_analysis"])
+        with self.assertRaises(ValueError):
+            self.svc.closed_candles("XAUUSD", "H1", 20)
+        with self.assertRaises(ValueError):
+            self.svc.position_size("XAUUSD", "buy", 2000.0, 1990.0)
+
+    def test_unknown_symbol_is_an_error(self):
+        with mock.patch.dict(os.environ, {"MT5_ALLOWED_SYMBOLS": "EURUSD,NOPE"}):
+            with self.assertRaises(RuntimeError):
+                self.svc.tick("NOPE")
+
+    # I
+    def test_open_positions_with_and_without_stop_loss(self):
+        self.fake.positions = [
+            NS(ticket=1, symbol="EURUSD", type=0, volume=0.10, price_open=1.1000, price_current=1.1010,
+               sl=1.0950, tp=1.1100, profit=10.0, swap=-0.5, magic=0),
+            NS(ticket=2, symbol="GBPUSD", type=1, volume=0.05, price_open=1.2700, price_current=1.2690,
+               sl=0.0, tp=0.0, profit=5.0, swap=0.0, magic=0),
+        ]
+        self.fake.deals = {1: [NS(commission=-0.35, fee=0.0)], 2: [NS(commission=-0.17, fee=0.0)]}
+        p = self.svc.open_positions()
+        self.assertEqual(p["count"], 2)
+        first, second = p["positions"]
+        self.assertEqual(first["direction"], "BUY")
+        self.assertAlmostEqual(first["risk_to_stop_account_currency"], 50.0)
+        self.assertAlmostEqual(first["commission"], -0.35)
+        self.assertEqual(second["direction"], "SELL")
+        self.assertIsNone(second["stop_loss"])
+        self.assertFalse(second["risk_known"])
+        self.assertIsNone(second["risk_to_stop_account_currency"])  # unknown, never zero
+        self.assertEqual(p["unknown_risk_count"], 1)
+        self.assertTrue(any("NO STOP-LOSS" in w for w in p["warnings"]))
+
+    # Snapshot for the agents
+    def test_market_snapshot_allows_analysis_when_data_is_clean(self):
+        snap = self.svc.market_snapshot("EURUSD")
+        self.assertTrue(snap["analysis_allowed"], snap["hold_reasons"])
+        self.assertEqual(set(snap["timeframes"]), {"H4", "H1", "M15"})
+        self.assertEqual(len(snap["timeframes"]["H1"]["rows"]), 72)
+        self.assertTrue(snap["timeframes"]["M15"]["rows"][-1][0].endswith("Z"))
+        self.assertIn("source", snap)
+        self.assertIn("as_of_utc", snap)
+
+    def test_market_snapshot_holds_on_stale_tick(self):
+        self.fake.ticks["EURUSD"] = self.fake.make_tick(1.1, 12, age_s=120)
+        snap = self.svc.market_snapshot("EURUSD")
+        self.assertFalse(snap["analysis_allowed"])
+        self.assertTrue(any("tick" in r for r in snap["hold_reasons"]))
+
+    def test_market_snapshot_holds_on_wide_spread(self):
+        self.fake.ticks["EURUSD"] = self.fake.make_tick(1.1, 80, age_s=1)
+        snap = self.svc.market_snapshot("EURUSD")
+        self.assertFalse(snap["analysis_allowed"])
+        self.assertTrue(any("spread" in r for r in snap["hold_reasons"]))
+
+    def test_market_snapshot_holds_when_market_closed(self):
+        for s in ("EURUSD", "GBPUSD"):
+            self.fake.ticks[s] = self.fake.make_tick(1.1, 12, age_s=2 * 86400)
+        snap = self.svc.market_snapshot("EURUSD")
+        self.assertFalse(snap["analysis_allowed"])
+
+    def test_poll_state(self):
+        state = self.svc.poll_state(["EURUSD", "GBPUSD"])
+        self.assertTrue(state["symbols"]["EURUSD"]["ok"])
+        self.assertEqual(state["symbols"]["EURUSD"]["last_closed_h1_open_utc"], "2026-12-09T09:00:00Z")
+        self.fake.rates.pop(("GBPUSD", self.fake.TIMEFRAME_H1))
+        self.assertFalse(self.svc.poll_state(["GBPUSD"])["symbols"]["GBPUSD"]["ok"])
+
+    def test_position_size_end_to_end_with_simulated_terminal(self):
+        tick = self.fake.ticks["EURUSD"]
+        r = self.svc.position_size("EURUSD", "buy", tick.ask, round(tick.ask - 0.0020, 5))
+        self.assertEqual(r["decision"], "RISK_APPROVED", r["reasons"])
+        self.assertLessEqual(r["sizing"]["estimated_risk"], 100.0)
+        self.assertEqual(r["account_currency"], "USD")
+
+
+class MarketContextTests(unittest.TestCase):
+    def setUp(self):
+        env = mock.patch.dict(os.environ, ENV)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("MT5_SERVER_UTC_OFFSET_HOURS", None)
+        self.fake = FakeMt5(NOW_UTC)
+        seed_rates(self.fake, "EURUSD")
+        self.svc = build(self.fake)
+
+    def test_clean_context_is_available_and_wraps_snapshot(self):
+        ctx = self.svc.market_context("EURUSD", counts={"M15": 48})
+        self.assertTrue(ctx["analysis_allowed"], ctx["hold_reasons"])
+        analysis = ctx["market_context"]
+        self.assertEqual(analysis["symbol"], ctx["symbol"])
+        self.assertEqual(analysis["as_of_utc"], ctx["as_of_utc"])
+        self.assertEqual(analysis["m15_profile"]["bars"], 48)
+
+    def test_upstream_hold_is_unavailable_and_engine_not_called(self):
+        self.fake.ticks["EURUSD"] = self.fake.make_tick(1.1, 12, age_s=120)
+        with mock.patch("bridge_service.build_market_context") as engine:
+            ctx = self.svc.market_context("EURUSD")
+        engine.assert_not_called()
+        self.assertFalse(ctx["analysis_allowed"])
+        self.assertEqual(ctx["market_context"], {"status": "UNAVAILABLE", "reason": "UPSTREAM_HOLD"})
+
+    def test_market_context_does_not_mutate_market_snapshot(self):
+        snapshot = self.svc.market_snapshot("EURUSD")
+        before = deepcopy(snapshot)
+        with mock.patch.object(self.svc, "market_snapshot", return_value=snapshot) as fetch:
+            ctx = self.svc.market_context("EURUSD")
+        fetch.assert_called_once_with("EURUSD", None)
+        self.assertEqual(snapshot, before)
+        self.assertEqual({k: v for k, v in ctx.items() if k != "market_context"}, before)
+
+    def test_invalid_context_preserves_snapshot_verdict(self):
+        snapshot = self.svc.market_snapshot("EURUSD")
+        snapshot["timeframes"]["M15"]["rows"][-1][5] = -1
+        with mock.patch.object(self.svc, "market_snapshot", return_value=snapshot):
+            ctx = self.svc.market_context("EURUSD")
+        self.assertTrue(ctx["analysis_allowed"])
+        self.assertEqual(ctx["market_context"], {"status": "UNAVAILABLE", "reason": "INVALID_DATA"})
+
+
+METAL_CRYPTO_ENV = {
+    "MT5_COSTS_CURRENCY": "USD",
+    "MT5_ALLOWED_SYMBOLS": "EURUSD,GBPUSD,XAUUSD,BTCUSD",
+    "MT5_ESTIMATED_COSTS_PER_LOT": "7",
+    "MT5_ESTIMATED_COSTS_PER_LOT_XAUUSD": "7",
+    "MT5_ESTIMATED_COSTS_PER_LOT_BTCUSD": "10",
+}
+
+
+def daily_break_rates(symbol_fake, symbol, tf_const, seconds, break_hours=1):
+    """Contiguous Tuesday-Wednesday bars with one daily break (gold's ~1 h close) removed."""
+    rows = make_rates(last_closed_open_utc=last_open(NOW_UTC, seconds), timeframe_s=seconds, count=120)
+    drop = (break_hours * 3600) // seconds
+    del rows[-30:-30 + drop]  # inside the newest 64 bars the snapshot reads, and not on a weekend
+    symbol_fake.rates[(symbol, tf_const)] = rows
+
+
+@mock.patch.dict(os.environ, METAL_CRYPTO_ENV)
+class MetalCryptoTests(unittest.TestCase):
+    def setUp(self):
+        os.environ.pop("MT5_SERVER_UTC_OFFSET_HOURS", None)
+        self.fake = FakeMt5(NOW_UTC)
+        for s in ("EURUSD", "GBPUSD", "XAUUSD", "BTCUSD"):
+            seed_rates(self.fake, s)
+        self.svc = build(self.fake)
+
+    def test_default_allowlist_includes_gold_and_bitcoin(self):
+        with mock.patch.dict(os.environ, {"MT5_ALLOWED_SYMBOLS": ""}):
+            self.assertEqual(self.svc.health()["enabled_symbols"], ["EURUSD", "GBPUSD", "XAUUSD", "BTCUSD"])
+
+    def test_gold_and_bitcoin_snapshots_use_their_own_spread_limits(self):
+        for symbol, limit in (("XAUUSD", 50), ("BTCUSD", 5000)):
+            with self.subTest(symbol=symbol):
+                snap = self.svc.market_snapshot(symbol)
+                self.assertTrue(snap["analysis_allowed"], snap["hold_reasons"])
+                self.assertEqual(snap["limits_points"]["max_spread"], limit)
+                self.assertNotEqual(snap["asset_class"], "fx")
+
+    def test_bitcoin_spread_above_its_limit_holds(self):
+        self.fake.ticks["BTCUSD"] = self.fake.make_tick(90000.0, 6000, age_s=1, point=0.01)  # 60 USD
+        snap = self.svc.market_snapshot("BTCUSD")
+        self.assertFalse(snap["analysis_allowed"])
+        self.assertTrue(any("spread" in r for r in snap["hold_reasons"]))
+
+    def test_gold_daily_break_is_not_missing_data_but_fx_gap_is(self):
+        for tf_const, seconds in ((self.fake.TIMEFRAME_H1, 3600), (self.fake.TIMEFRAME_M15, 900)):
+            daily_break_rates(self.fake, "XAUUSD", tf_const, seconds)
+            daily_break_rates(self.fake, "EURUSD", tf_const, seconds)
+        gold = self.svc.market_snapshot("XAUUSD")
+        self.assertTrue(gold["analysis_allowed"], gold["hold_reasons"])
+        self.assertEqual(gold["timeframes"]["M15"]["quality"]["session_breaks"], 1)
+        fx = self.svc.closed_candles("EURUSD", "M15", 120)
+        self.assertEqual(fx["quality"]["missing_bars_intraweek"], 4)
+
+    def test_position_size_for_gold_and_bitcoin(self):
+        for symbol, stop_distance in (("XAUUSD", 10.0), ("BTCUSD", 500.0)):
+            with self.subTest(symbol=symbol):
+                tick = self.fake.ticks[symbol]
+                r = self.svc.position_size(symbol, "buy", tick.ask, round(tick.ask - stop_distance, 2))
+                self.assertEqual(r["decision"], "RISK_APPROVED", r["reasons"])
+                self.assertLessEqual(r["sizing"]["estimated_risk"], 100.0)
+                self.assertGreater(r["volume"], 0)
+
+    def test_gold_without_its_own_cost_setting_holds(self):
+        with mock.patch.dict(os.environ, {"MT5_ESTIMATED_COSTS_PER_LOT_XAUUSD": ""}):
+            tick = self.fake.ticks["XAUUSD"]
+            r = self.svc.position_size("XAUUSD", "buy", tick.ask, round(tick.ask - 10.0, 2))
+        self.assertEqual(r["decision"], "HOLD")
+        self.assertTrue(any("MT5_ESTIMATED_COSTS_PER_LOT_XAUUSD" in x for x in r["reasons"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

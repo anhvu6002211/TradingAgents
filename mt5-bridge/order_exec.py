@@ -1,0 +1,570 @@
+"""Order execution for MetaTrader 5, deliberately separate from readonly_guard.
+
+ReadOnlyMt5 never exposes order functions, so this module must wrap the raw MetaTrader5
+module itself. The boundary is explicit: TradingMt5 has a whitelist of the read functions
+it needs for legacy offline simulations. The analysis server does not import this
+executor, and the environment can no longer arm it.
+
+Safety rules (fail closed, all enforced here, never delegated to the caller):
+- the legacy OrderExecutor cannot send. Only the separate one-shot LiveEntry can open a position;
+- a stop-loss price is mandatory on every order;
+- volume must be positive and within the broker's volume range;
+- the entry is a market order at Bid (sell) or Ask (buy); a deviation in points is allowed;
+- every order carries the desk's magic number so its positions are identifiable;
+- modify/close only touch positions that carry the desk's magic — manual positions are never modified;
+- a stop modification may only tighten the stop (never move it to widen the maximum loss);
+- partial close keeps the remaining volume within the broker's volume bounds.
+"""
+from __future__ import annotations
+
+import logging
+import math
+from decimal import Decimal
+from threading import Lock
+from functools import wraps
+
+from bridge_service import Mt5Service
+from dataclasses import dataclass
+from typing import Any
+
+logger = logging.getLogger("mt5-trading")
+
+# The desk's orders carry this magic so they can be told apart from manual ones.
+DESK_MAGIC = 26051
+
+# Offline tests supply a simulated sink; never forward a write to the module.
+TRADING_FUNCTIONS = frozenset({
+    "symbol_info", "symbol_info_tick", "account_info", "positions_get",
+    "last_error",
+})
+
+FALLBACK_FILLING = ("IOC", "FOK", "RETURN")
+
+
+class TradingDisabledError(PermissionError):
+    """Raised for disabled trading or a submission in the analysis build."""
+
+
+class OrderRejectedError(RuntimeError):
+    """Raised when MT5 rejects an order or the pre-order checks fail."""
+
+
+@dataclass(frozen=True)
+class TradingGate:
+    enabled: bool
+
+    @classmethod
+    def from_env(cls) -> "TradingGate":
+        # No environment flag can grant write access in the analysis build.
+        return cls(enabled=False)
+
+
+class TradingMt5:
+    """Offline calculations only. No broker submission method is exposed."""
+
+    __slots__ = ("_module",)
+
+    def __init__(self, module: Any):
+        object.__setattr__(self, "_module", module)
+
+    def __getattr__(self, name: str) -> Any:
+        if name.isupper():
+            return getattr(self._module, name)
+        if name in TRADING_FUNCTIONS:
+            return getattr(self._module, name)
+        raise AttributeError(f"MT5 function '{name}' is not available to the order executor")
+
+
+def serialized(method):
+    @wraps(method)
+    def locked(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return locked
+
+
+def positive(value):
+    return type(value) in (int, float) and math.isfinite(value) and value > 0
+
+
+def valid_volume(info, value):
+    return (positive(value) and positive(info.volume_step) and positive(info.volume_min)
+            and info.volume_min <= value <= info.volume_max
+            and Decimal(str(value)) % Decimal(str(info.volume_step)) == 0)
+
+
+class LiveEntry:
+    """One disposable worker per validated signal. No general-purpose request or edit API."""
+
+    def __init__(self, module, service, pin, authorize):
+        self.module = module
+        self.service = service
+        self.pin = pin
+        self.authorize = authorize
+        self.attempted = False
+
+    def _ready(self, expires_ms, *, managing=False):
+        now = self.service.clock() * 1000
+        if type(expires_ms) is not int or not now < expires_ms <= now + 30_000:
+            raise OrderRejectedError("expired")
+        mt = self.module
+        terminal = mt.terminal_info()
+        account = mt.account_info()
+        if (not terminal or terminal.connected is not True or terminal.trade_allowed is not True
+                or terminal.tradeapi_disabled is not False or not account or account.trade_mode != 2
+                or account.trade_allowed is not True or account.trade_expert is not True
+                or (str(getattr(account, 'login', '')), account.server, account.currency) != self.pin):
+            raise TradingDisabledError("account_or_algo")
+        if mt.orders_get() != () or (not managing and mt.positions_get() != ()):
+            raise OrderRejectedError("exposure")
+        return account
+
+    def open(self, *, symbol, side, entry_price, volume, stop_loss, take_profit, expires_ms):
+        if self.attempted or side not in ('buy', 'sell') or not all(
+                positive(x) for x in (entry_price, volume, stop_loss, take_profit)):
+            raise OrderRejectedError("invalid_entry")
+        mt = self.module
+        self.service.conn.ensure()
+        self._ready(expires_ms)
+        snapshot = self.service.market_snapshot(symbol)
+        info = mt.symbol_info(symbol)
+        if not info or not valid_volume(info, volume) or snapshot['analysis_allowed'] is not True:
+            raise OrderRejectedError("market")
+        buy = side == 'buy'
+        price = snapshot['tick']['ask' if buy else 'bid']
+        if not positive(price) or not all((stop_loss < p < take_profit if buy else take_profit < p < stop_loss)
+                                          for p in (entry_price, price)):
+            raise OrderRejectedError("protection")
+        risk = self.service.position_size(symbol, side, price, stop_loss)
+        config = risk['config']
+        if (risk['decision'] != 'RISK_APPROVED' or risk['approved'] is not True
+                or risk['account_type'] != 'real' or risk['account_currency'] != self.pin[2]
+                or config['costs_currency'] != self.pin[2] or not positive(risk['volume'])
+                or volume > risk['volume'] or not 0 < config['per_trade_risk_pct'] <= 0.01
+                or not 0 < config['max_total_risk_pct'] <= 0.01
+                or abs(price - entry_price) > config['max_entry_deviation_points'] * info.point):
+            raise OrderRejectedError("risk")
+        sizing = risk['sizing']
+        # Prefer all-or-nothing. Select the broker-supported policy before submission, never retry a send.
+        if info.filling_mode & 1:
+            filling = mt.ORDER_FILLING_FOK
+        elif info.filling_mode & 2:
+            filling = mt.ORDER_FILLING_IOC
+        else:
+            raise OrderRejectedError("filling")
+        request = dict(action=mt.TRADE_ACTION_DEAL, symbol=symbol, volume=float(volume),
+                       type=mt.ORDER_TYPE_BUY if buy else mt.ORDER_TYPE_SELL, price=float(price),
+                       sl=float(stop_loss), tp=float(take_profit), magic=DESK_MAGIC, comment='forex-desk',
+                       deviation=0, type_time=mt.ORDER_TIME_GTC, type_filling=filling)
+        check = mt.order_check(request)
+        if check is None or check.retcode != 0:
+            raise OrderRejectedError("broker_check")
+        if not self.authorize():
+            raise TradingDisabledError("revoked")
+        account = self._ready(expires_ms)
+        if (not positive(account.balance) or not positive(account.equity) or not positive(sizing['combined_risk'])
+                or not sizing['combined_risk'] <= sizing['allowed_risk'] <= min(account.equity, account.balance) * 0.01):
+            raise OrderRejectedError("risk_changed")
+        tick = self.service.tick(symbol)
+        if (tick['fresh'] is not True or tick['ask' if buy else 'bid'] != price
+                or tick['spread_points'] > risk['tick']['spread_points']
+                or self.service.clock() * 1000 >= expires_ms):
+            raise OrderRejectedError("quote_changed")
+        self.attempted = True
+        result = mt.order_send(request)
+        if not result or result.retcode != mt.TRADE_RETCODE_DONE or not result.deal or not result.order:
+            raise OrderRejectedError("unconfirmed")
+        positions = mt.positions_get()
+        if not positions or len(positions) != 1 or mt.orders_get() != ():
+            raise OrderRejectedError("unconfirmed")
+        p = positions[0]
+        if (p.magic != DESK_MAGIC or p.symbol != symbol or p.type != request['type'] or p.volume != volume
+                or p.sl != stop_loss or p.tp != take_profit or p.identifier != result.order
+                or (p.price_open > price if buy else p.price_open < price)):
+            raise OrderRejectedError("unconfirmed")
+        self.fill = dict(ticket=int(p.ticket), identifier=int(p.identifier), price=float(p.price_open))
+        return int(result.deal)
+
+
+class LiveManagement:
+    """One action bound to the exact known fill. Never create or reverse a position."""
+
+    def __init__(self, module, service, pin, authorize):
+        self.guard = LiveEntry(module, service, pin, authorize)
+        self.attempted = False
+
+    def manage(self, *, symbol, ticket, identifier, deal, side, open_price, initial_sl, initial_volume,
+               volume, sl, tp, action, level, expires_ms, m15):
+        if (self.attempted or action not in ('TP', 'SL', 'HALF', 'CLOSE') or side not in ('buy', 'sell')
+                or not all(type(v) is int and v > 0 for v in (ticket, identifier, deal))
+                or not all(positive(v) for v in (open_price, initial_sl, initial_volume, volume, sl, tp))
+                or (not positive(level) if action in ('TP', 'SL') else level is not None)):
+            raise OrderRejectedError('invalid_management')
+        mt, service = self.guard.module, self.guard.service
+        service.conn.ensure()
+        self.guard._ready(expires_ms, managing=True)
+        snapshot = service.market_snapshot(symbol)
+        info = mt.symbol_info(symbol)
+        if (snapshot['analysis_allowed'] is not True or not valid_volume(info, volume)
+                or not m15 or snapshot['timeframes']['M15']['quality']['last_closed_close_utc'] != m15):
+            raise OrderRejectedError('market')
+        config = service._risk_config(symbol, info.point)
+        if config.fee_issue(self.guard.pin[2]):
+            raise OrderRejectedError('fees')
+        buy = side == 'buy'
+        sign = 1 if buy else -1
+        direction = mt.ORDER_TYPE_BUY if buy else mt.ORDER_TYPE_SELL
+        risk = sign * (open_price - initial_sl)
+        if risk <= 0 or sign * (sl - initial_sl) < 0 or volume not in (initial_volume, initial_volume / 2):
+            raise OrderRejectedError('invalid_plan')
+
+        def prepare():
+            tick = service.tick(symbol)
+            if tick['fresh'] is not True or not 0 <= tick['spread_points'] <= config.max_spread_points:
+                raise OrderRejectedError('quote')
+            price = tick['bid' if buy else 'ask']
+            if not positive(price) or not sign * (price - sl) > 0 or not sign * (tp - price) > 0:
+                raise OrderRejectedError('protection')
+            rows = mt.positions_get()
+            if not rows or len(rows) != 1:
+                raise OrderRejectedError('exposure')
+            p = rows[0]
+            if (p.magic, p.ticket, p.identifier, p.symbol, p.type, p.price_open, p.volume, p.sl, p.tp) != (
+                    DESK_MAGIC, ticket, identifier, symbol, direction, open_price, volume, sl, tp):
+                raise OrderRejectedError('position_changed')
+            history = mt.history_deals_get(position=identifier)
+            if not history or any(d.magic != DESK_MAGIC or d.symbol != symbol for d in history):
+                raise OrderRejectedError('unknown_history')
+            entries = [d for d in history if d.entry == mt.DEAL_ENTRY_IN]
+            exits = [d for d in history if d.entry == mt.DEAL_ENTRY_OUT]
+            if (len(entries) != 1 or entries[0].ticket != deal or entries[0].volume != initial_volume
+                    or entries[0].type != direction or entries[0].order != identifier
+                    or len(history) != len(entries) + len(exits) or len(exits) != int(volume != initial_volume)
+                    or (exits and exits[0].volume != initial_volume / 2)):
+                raise OrderRejectedError('history_changed')
+            fee = max(config.costs_per_lot * volume,
+                      sum(abs(d.commission) + abs(d.fee) for d in history)) + max(0, -p.swap)
+
+            def protected(stop):
+                value = mt.order_calc_profit(direction, symbol, float(volume), open_price, float(stop))
+                return value is not None and math.isfinite(value) and value >= fee
+
+            request = dict(position=ticket, symbol=symbol, magic=DESK_MAGIC, comment='forex-desk-manage')
+            if action in ('TP', 'SL'):
+                new_sl, new_tp = (sl, level) if action == 'TP' else (level, tp)
+                margin = max(info.trade_stops_level, info.trade_freeze_level) * info.point
+                if (not positive(info.trade_tick_size) or Decimal(str(level)) % Decimal(str(info.trade_tick_size))
+                        or sign * (price - new_sl) <= margin or sign * (new_tp - price) <= margin
+                        or (action == 'SL' and sign * (new_sl - sl) <= 0)
+                        or (action == 'TP' and (tp == new_tp or not protected(new_tp)))
+                        or (action == 'TP' and sign * (new_tp - tp) > 0 and not protected(sl))):
+                    raise OrderRejectedError('unsafe_levels')
+                return dict(request, action=mt.TRADE_ACTION_SLTP, sl=float(new_sl), tp=float(new_tp))
+            size = volume if action == 'CLOSE' else volume / 2
+            if action == 'HALF' and (exits or not valid_volume(info, size) or not protected(sl)
+                    or sign * (price - open_price) < risk or not positive(p.profit - fee)):
+                raise OrderRejectedError('half_not_safe')
+            if not info.filling_mode & 3:
+                raise OrderRejectedError('filling')
+            return dict(request, action=mt.TRADE_ACTION_DEAL, price=float(price), volume=float(size),
+                        type=mt.ORDER_TYPE_SELL if buy else mt.ORDER_TYPE_BUY, deviation=0,
+                        type_filling=mt.ORDER_FILLING_FOK if info.filling_mode & 1 else mt.ORDER_FILLING_IOC,
+                        type_time=mt.ORDER_TIME_GTC)
+
+        request = prepare()
+        check = mt.order_check(request)
+        if check is None or check.retcode != 0 or not self.guard.authorize():
+            raise OrderRejectedError('check_or_revoked')
+        if prepare() != request:
+            raise OrderRejectedError('quote_changed')
+        self.guard._ready(expires_ms, managing=True)
+        self.attempted = True
+        result = mt.order_send(request)
+        if not result or result.retcode != mt.TRADE_RETCODE_DONE or mt.orders_get() != ():
+            raise OrderRejectedError('unconfirmed')
+        rows = mt.positions_get()
+        if action in ('HALF', 'CLOSE') and (not result.deal or result.volume != request['volume']):
+            raise OrderRejectedError('unconfirmed')
+        if action == 'CLOSE':
+            if rows != ():
+                raise OrderRejectedError('unconfirmed')
+        else:
+            if not rows or len(rows) != 1:
+                raise OrderRejectedError('unconfirmed')
+            p = rows[0]
+            if (p.ticket, p.identifier, p.symbol, p.magic, p.type, p.volume, p.sl, p.tp) != (
+                    ticket, identifier, symbol, DESK_MAGIC, direction, volume / 2 if action == 'HALF' else volume,
+                    request.get('sl', sl), request.get('tp', tp)):
+                raise OrderRejectedError('unconfirmed')
+        return ticket
+
+
+class OrderExecutor:
+    """Places the desk's confirmed orders. Every rule fails closed."""
+
+    def __init__(self, module: Any, gate: TradingGate, service: Mt5Service):
+        self.mt5 = TradingMt5(module)
+        self.gate = gate
+        self.service = service
+        self._lock = Lock()
+        self._unverified_entry = False
+        self._partial_attempts: set[int] = set()
+
+    def _submit(self, request):
+        raise TradingDisabledError("Analysis-only build; submission is unavailable")
+
+    def _require_flat(self):
+        if self._unverified_entry:
+            raise OrderRejectedError("previous entry unverified; reconcile in MT5 before restarting")
+        positions = self.mt5.positions_get()
+        if positions is None or len(positions) != 0:
+            raise OrderRejectedError("cannot confirm account has zero open positions")
+
+    @serialized
+    def place_order(
+        self,
+        *,
+        symbol: str,
+        side: str,
+        volume: float,
+        stop_loss: float,
+        take_profit: float | None = None,
+        deviation_points: int = 30,
+        entry_price: float | None = None,
+    ) -> dict[str, Any]:
+        if not self.gate.enabled:
+            raise TradingDisabledError(
+                "Order placement is disabled: analysis-only build"
+            )
+        if side not in {"buy", "sell"}:
+            raise OrderRejectedError(f"side must be buy or sell, got {side!r}")
+        if not all(positive(v) for v in (volume, entry_price, stop_loss)):
+            raise OrderRejectedError("positive finite volume, approved entry and protective stop required")
+        if take_profit is not None and not positive(take_profit):
+            raise OrderRejectedError("invalid target")
+        if type(deviation_points) is not int or deviation_points < 0:
+            raise OrderRejectedError("invalid deviation")
+        mt5 = self.mt5
+        self.service.conn.ensure()
+        self._require_flat()
+        info = mt5.symbol_info(symbol)
+        if info is None or not valid_volume(info, volume):
+            raise OrderRejectedError("unknown symbol or volume outside broker bounds/step")
+        account = mt5.account_info()
+        if account is None:
+            raise OrderRejectedError("account unavailable")
+        order_type = mt5.ORDER_TYPE_BUY if side == "buy" else mt5.ORDER_TYPE_SELL
+        for filling in FALLBACK_FILLING:
+            snapshot = self.service.market_snapshot(symbol)
+            if snapshot.get("analysis_allowed") is not True:
+                raise OrderRejectedError("market snapshot not eligible for execution")
+            quote = "ask" if side == "buy" else "bid"
+            price = snapshot["tick"][quote]
+            if not positive(price) or (take_profit is not None and not (
+                    take_profit > price if side == "buy" else take_profit < price)):
+                raise OrderRejectedError("invalid price or target direction")
+            risk = self.service.position_size(symbol, side, price, stop_loss)
+            if (risk.get("decision") != "RISK_APPROVED" or risk.get("approved") is not True
+                    or not positive(risk.get("volume")) or volume > risk["volume"]):
+                raise OrderRejectedError("final risk check rejected volume or setup")
+            limits = risk["config"]
+            if abs(price - entry_price) > limits["max_entry_deviation_points"] * info.point:
+                raise OrderRejectedError("entry moved beyond allowed deviation")
+            current = mt5.account_info()
+            if current is None or not getattr(account, "login", None) or (
+                getattr(current, "login", None), current.server
+            ) != (getattr(account, "login"), account.server):
+                raise OrderRejectedError("account changed during preflight")
+            self._require_flat()
+            request = {
+                "action": mt5.TRADE_ACTION_DEAL,
+                "symbol": symbol,
+                "volume": volume,
+                "type": order_type,
+                "price": price,
+                "sl": float(stop_loss),
+                "tp": float(take_profit) if take_profit else 0.0,
+                "deviation": min(deviation_points, int(limits["slippage_points"])),
+                "magic": DESK_MAGIC,
+                "comment": "forex-desk",
+                "type_time": mt5.ORDER_TIME_GTC,
+                "type_filling": getattr(mt5, f"ORDER_FILLING_{filling}"),
+            }
+            self._unverified_entry = True
+            result = self._submit(request)
+            if result is None:
+                raise OrderRejectedError(f"order_send returned None: {mt5.last_error()}")
+            retcode = int(result.retcode)
+            # TRADE_RETCODE_INVALID_FILL means this filling mode is not the broker's; try the next.
+            if retcode == mt5.TRADE_RETCODE_INVALID_FILL:
+                self._unverified_entry = False
+                logger.info("filling %s rejected for %s; trying the next mode", filling, symbol)
+                continue
+            break
+        else:
+            raise OrderRejectedError("no filling mode accepted by the broker")
+
+        if retcode != mt5.TRADE_RETCODE_DONE:
+            raise OrderRejectedError(
+                f"order rejected by MT5: retcode {retcode} ({_retcode_name(mt5, retcode)})"
+            )
+        visible = mt5.positions_get()
+        if visible and any(p.magic == DESK_MAGIC and p.symbol == symbol for p in visible):
+            self._unverified_entry = False
+        logger.info(
+            "order done: %s %s %.2f @ %s sl %s tp %s deal %s",
+            side, symbol, volume, price, stop_loss, take_profit, result.deal,
+        )
+        return {
+            "placed": True,
+            "symbol": symbol,
+            "side": side,
+            "volume": volume,
+            "price": price,
+            "stop_loss": float(stop_loss),
+            "take_profit": float(take_profit) if take_profit else None,
+            "retcode": retcode,
+            "deal_ticket": int(result.deal) if result.deal else None,
+            "order_ticket": int(result.order) if result.order else None,
+            "comment": result.comment if result.comment else "",
+        }
+
+    # ---- position management (same gate, same rules: desk-owned positions only) ------------
+
+    def _desk_position(self, ticket: int) -> tuple[Any, Any]:
+        """The open position with this ticket that carries the desk's magic, or an error."""
+        if not self.gate.enabled:
+            raise TradingDisabledError(
+                "Position management is disabled: analysis-only build"
+            )
+        self.service.conn.ensure()
+        mt5 = self.mt5
+        positions = mt5.positions_get(ticket=ticket)
+        if not positions:
+            raise OrderRejectedError(f"no open position with ticket {ticket}")
+        position = positions[0]
+        if int(position.magic) != DESK_MAGIC:
+            raise OrderRejectedError(
+                f"position {ticket} does not belong to the desk (magic {int(position.magic)}); refusing"
+            )
+        if self.service.market_snapshot(position.symbol).get("analysis_allowed") is not True:
+            raise OrderRejectedError("invalid market snapshot for position management")
+        return mt5, position
+
+    @serialized
+    def modify_position(
+        self, *, ticket: int, stop_loss: float, take_profit: float | None = None
+    ) -> dict[str, Any]:
+        """Modify SL/TP of a desk-owned position. The stop may only tighten, never widen the loss."""
+        mt5, position = self._desk_position(ticket)
+        if not positive(stop_loss):
+            raise OrderRejectedError("a positive stop-loss price is mandatory")
+        is_buy = position.type == mt5.POSITION_TYPE_BUY
+        current_sl = float(position.sl) if position.sl else None
+        if current_sl:
+            # A buy's protective stop sits below the price: raising it tightens protection.
+            # A sell's protective stop sits above: lowering it tightens protection.
+            tighter = stop_loss > current_sl if is_buy else stop_loss < current_sl
+            if not tighter:
+                raise OrderRejectedError(
+                    f"refusing to widen the stop: current {current_sl}, proposed {stop_loss}"
+                )
+        price_now = float(position.price_current)
+        # The new stop must sit on the protective side of the current price.
+        if not positive(price_now) or not positive(current_sl):
+            raise OrderRejectedError("missing price or existing protective stop")
+        if take_profit is not None and (not positive(take_profit) or not (
+                take_profit > price_now if is_buy else take_profit < price_now)):
+            raise OrderRejectedError("invalid target for current market")
+        if is_buy and stop_loss >= price_now:
+            raise OrderRejectedError(f"buy stop-loss {stop_loss} must be below the price {price_now}")
+        if not is_buy and stop_loss <= price_now:
+            raise OrderRejectedError(f"sell stop-loss {stop_loss} must be above the price {price_now}")
+        request = {
+            "action": mt5.TRADE_ACTION_SLTP,
+            "position": ticket,
+            "symbol": position.symbol,
+            "sl": float(stop_loss),
+            "tp": float(take_profit) if take_profit else float(position.tp or 0.0),
+        }
+        result = self._submit(request)
+        if result is None:
+            raise OrderRejectedError(f"order_send returned None: {mt5.last_error()}")
+        retcode = int(result.retcode)
+        if retcode != mt5.TRADE_RETCODE_DONE:
+            raise OrderRejectedError(f"modify rejected by MT5: retcode {retcode} ({_retcode_name(mt5, retcode)})")
+        return {
+            "modified": True, "ticket": ticket, "symbol": position.symbol,
+            "stop_loss": float(stop_loss),
+            "take_profit": float(request["tp"]) if request["tp"] else None,
+            "previous_stop_loss": current_sl, "retcode": retcode,
+        }
+
+    @serialized
+    def close_position(self, *, ticket: int, volume: float | None = None) -> dict[str, Any]:
+        """Close a desk-owned position fully, or partially by a positive volume below the open volume."""
+        mt5, position = self._desk_position(ticket)
+        is_buy = position.type == mt5.POSITION_TYPE_BUY
+        info = mt5.symbol_info(position.symbol)
+        if info is None:
+            raise OrderRejectedError(f"symbol {position.symbol} specs unavailable")
+        open_volume = float(position.volume)
+        close_volume = open_volume
+        if volume is not None:
+            if not valid_volume(info, volume) or volume * 2 != open_volume:
+                raise OrderRejectedError("partial close must be exactly half, valid for broker step and minimum")
+            identifier = int(getattr(position, "identifier", ticket))
+            deals = self.service.conn.ensure().history_deals_get(position=identifier)
+            if (identifier in self._partial_attempts or not deals
+                    or any(getattr(d, "entry", None) != mt5.DEAL_ENTRY_IN for d in deals)):
+                raise OrderRejectedError("partial exit already attempted, or entry history unverified")
+            net = position.profit + position.swap + sum(d.commission + d.fee for d in deals)
+            if not positive(net):
+                raise OrderRejectedError("partial profit-taking requires a positive net floating result")
+            close_volume = volume
+        tick = mt5.symbol_info_tick(position.symbol)
+        if tick is None:
+            raise OrderRejectedError(f"no tick for {position.symbol}")
+        price = float(tick.bid if is_buy else tick.ask)
+        if not positive(price):
+            raise OrderRejectedError("invalid close price")
+        if volume is not None:
+            self._partial_attempts.add(identifier)
+        for filling in FALLBACK_FILLING:
+            request = {
+                "action": mt5.TRADE_ACTION_DEAL,
+                "symbol": position.symbol,
+                "volume": close_volume,
+                "type": mt5.ORDER_TYPE_SELL if is_buy else mt5.ORDER_TYPE_BUY,
+                "position": ticket,
+                "price": price,
+                "magic": DESK_MAGIC,
+                "comment": "forex-desk-close",
+                "type_time": mt5.ORDER_TIME_GTC,
+                "type_filling": getattr(mt5, f"ORDER_FILLING_{filling}"),
+            }
+            result = self._submit(request)
+            if result is None:
+                raise OrderRejectedError(f"order_send returned None: {mt5.last_error()}")
+            retcode = int(result.retcode)
+            if retcode == mt5.TRADE_RETCODE_INVALID_FILL:
+                continue
+            break
+        else:
+            raise OrderRejectedError("no filling mode accepted by the broker")
+        if retcode != mt5.TRADE_RETCODE_DONE:
+            raise OrderRejectedError(f"close rejected by MT5: retcode {retcode} ({_retcode_name(mt5, retcode)})")
+        return {
+            "closed": True, "ticket": ticket, "symbol": position.symbol,
+            "volume_closed": close_volume,
+            "volume_remaining": round(open_volume - close_volume, 8),
+            "price": price, "retcode": retcode,
+            "deal_ticket": int(result.deal) if result.deal else None,
+        }
+
+
+def _retcode_name(mt5: Any, retcode: int) -> str:
+    for name in dir(mt5):
+        if name.startswith("TRADE_RETCODE_") and getattr(mt5, name) == retcode:
+            return name.removeprefix("TRADE_RETCODE_")
+    return "UNKNOWN"
