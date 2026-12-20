@@ -18,6 +18,7 @@ import { AuditLog, auditPath } from "./audit-log.js";
 import { AutoTradingController } from "./auto-controller.js";
 import { BALANCED_POLICY_DEFAULTS } from "./balanced-policy.js";
 import { FOREX_AGENT_NAMES } from "./catalog.js";
+import { DeskReview } from "./desk-review.js";
 import { type DeskDeps, type DeskEvent, ForexDeskRunner } from "./desk-runner.js";
 import { createForexMt5Engine } from "./engine.js";
 import { ExecutionGateway } from "./execution-gateway.js";
@@ -167,48 +168,24 @@ async function buildAnalyzer(): Promise<DeskDeps["analyze"]> {
       { mt5, ...(marketTools ? { marketTools } : {}), routing },
     );
     const turn = engine.ask(prompt, { signal });
-    const agents = new Set<string>();
-    /** Run id -> agent name, so completion events (which carry no name) resolve back. */
-    const runs = new Map<string, string>();
-    let traderReport: string | undefined;
-    let challenger: { run: string; report: string } | undefined;
-    let eligibleChallenger: string | undefined;
-    let traderStarts = 0;
+    const review = new DeskReview();
     for await (const envelope of turn.events) {
+      review.observe(envelope);
       const event = envelope.event;
       if (event.type === "agent.started" && event.agent !== "main") {
-        if (envelope.run) runs.set(envelope.run, event.agent);
-        if (event.agent === "fx-trader-agent") {
-          traderStarts++;
-          traderReport = undefined;
-          eligibleChallenger = undefined;
-          challenger = undefined;
-        } else if (event.agent === "fx-risk-challenger") {
-          eligibleChallenger = traderReport ? envelope.run : undefined;
-          challenger = undefined;
-        }
         out(`  - agent started: ${event.label ?? event.agent} [model ${event.model}]`);
       }
-      // Only a finished agent counts as consulted: a started one may have failed before reporting.
-      const runAgent = envelope.run ? runs.get(envelope.run) : undefined;
-      if (event.type === "agent.completed" && runAgent) {
-        if (runAgent === "fx-trader-agent" && traderStarts === 1) traderReport = event.report;
-        if (runAgent === "fx-risk-challenger" && envelope.run && envelope.run === eligibleChallenger)
-          challenger = { run: envelope.run, report: event.report };
-        agents.add(runAgent);
-        progress?.([...agents]);
+      if (event.type === "agent.completed" || event.type === "agent.capped" || event.type === "agent.failed") {
+        progress?.(review.summary().agents);
       }
-      if (event.type === "agent.capped" && runAgent && agents.delete(runAgent)) progress?.([...agents]);
-      if (event.type === "agent.failed") {
-        if (runAgent && agents.delete(runAgent)) progress?.([...agents]);
-        out(`  - agent FAILED: ${runAgent ?? "unknown"}: ${event.error?.message ?? ""}`);
-      }
+      if (event.type === "agent.failed") out(`  - agent FAILED: ${envelope.run ?? "unknown"}: ${event.error?.message ?? ""}`);
     }
     const outcome = await turn.outcome;
     if (outcome.status !== "completed" && outcome.error)
       out(`  [AI ERROR] ${outcome.error.message ?? JSON.stringify(outcome.error)}`);
-    return { ...(traderReport ? { traderReport } : {}), ...(challenger ? { challenger } : {}),
-      answer: outcome.answer, usage: outcome.usage, agents: [...agents], status: outcome.status,
+    const { valid, ...evidence } = review.summary();
+    return { ...evidence, answer: outcome.answer, usage: outcome.usage,
+      status: valid ? outcome.status : "failed",
       modelDenied: /please subscribe to model/i.test(outcome.error?.message ?? "") };
   };
 }

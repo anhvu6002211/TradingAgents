@@ -92,6 +92,18 @@ test("BUY and SELL require two independent calls with unchanged prices, includin
   }
 });
 
+test("even unanimous approval cannot place stops or targets on the wrong side of entry", async () => {
+  for (const [plan, wrong, valid] of [[buy, 9, 12], [sell, 11, 8]]) {
+    for (const patch of [{stop_loss: plan.entry}, {stop_loss: valid}, {take_profit: [plan.entry]},
+      {take_profit: [valid, wrong]}]) {
+      const result = await run({...plan, ...patch});
+      blocked(result);
+      assert.equal(result.signal.displayStatus, "BLOCKED");
+      assert.match(result.signal.reasons.join(), /dừng lỗ hoặc chốt lời/);
+    }
+  }
+});
+
 test("unverified, forming, older and equality-only M15 triggers fail closed", async () => {
   for (const opts of [{close: 10}, {close: 9}, {open: utc(-60000)}, {open: utc(-1860000)}]) {
     blocked(await run({ ...buy, trigger }, opts));

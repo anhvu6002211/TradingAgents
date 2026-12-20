@@ -21,10 +21,12 @@ const approval = { decision: "RISK_APPROVED", approved: true, volume: 0.1 };
 async function simulate({
   answer = decision, risk = approval, during, reports = agents,
   contextAge = 0, analysisMs = 0, sizingMs = 0, snapshot = (s) => s,
+  progressReports = false,
 } = {}) {
   let now = start;
   const events = [];
   const calls = [];
+  const statuses = [];
   let revision = 0;
   let analyses = 0;
   let reads = 0;
@@ -70,7 +72,16 @@ async function simulate({
         return { ...echo, ...risk };
       },
     },
-    async analyze(_prompt, signal, _progress, tools) {
+    async analyze(_prompt, signal, progress, tools) {
+      if (progressReports) {
+        const snapshotStatus = () => {
+          const status = runner.analysisStatus()[0];
+          return { completedAgents: [...status.completedAgents], completed: status.completed };
+        };
+        const initial = snapshotStatus();
+        progress?.([agents[2], agents[2], "unknown", agents[0]]);
+        statuses.push({ initial, updated: snapshotStatus() });
+      }
       preflight = true;
       await tools.callTool("mt5_calculate_position_size", sizeArgs(plan), signal, riskRun, plan.proposal_id);
       preflight = false;
@@ -90,7 +101,7 @@ async function simulate({
   assert.equal(signals.length, 1);
   assert.equal(analyses, 1, "never rerun the agents to refresh the quote");
   assert.ok(calls.every((name) => sizedCalls.includes(name)));
-  return { signal: signals[0].signal, calls };
+  return { signal: signals[0].signal, calls, statuses };
 }
 
 test("a complete, unchanged simulated run retains its approved signal", async () => {
@@ -100,9 +111,26 @@ test("a complete, unchanged simulated run retains its approved signal", async ()
   assert.deepEqual(calls, sizedCalls);
 });
 
+test("quality is advisory, uses the independent sizing proof and needs no additional reads", async () => {
+  const { signal, calls } = await simulate({ risk: {
+    ...approval, account_currency: "USC", config: { costs_per_lot: 180, costs_currency: "USC" },
+    loss_per_lot: 125, buffer_points: 25, stop_distance_points: 100, stressed_stop_price: 8.75,
+  } });
+  assert.deepEqual(calls, sizedCalls);
+  assert.equal(signal.quality.netR, -5 / 305);
+  assert.equal(signal.quality.regimes.H4, "RANGING");
+  assert.equal(signal.quality.breaks.H1, "UNAVAILABLE");
+  assert.equal(signal.final, "BUY");
+  assert.equal(signal.volume, 0.1);
+  assert.deepEqual(signal.reasons, []);
+});
+
 test("M15 rollover and expired initial quote do not veto a fresh H4/H1 setup", async () => {
   // 12:14:59 -> 12:15:01; context expires after 1s, poll remains fresh.
   const { signal, calls } = await simulate({ contextAge: 28_000, analysisMs: 2_000 });
+  assert.equal(signal.quality.regimes.M15, "UNAVAILABLE");
+  assert.equal(signal.quality.asOf.M15, "2026-01-05T12:15:00.000Z");
+  assert.equal(signal.quality.netR, null);
   assert.deepEqual(calls, sizedCalls);
   assert.equal(signal.final, "BUY");
   assert.equal(signal.volume, 0.1);
@@ -236,6 +264,32 @@ test("ambiguous decisions, missing symbol and missing reports never reach sizing
     assert.equal(signal.final, "HOLD");
     assert.deepEqual(calls, ["mt5_poll_state"]);
   }
+});
+
+test("duplicate, unknown or missing agent rosters are blocked; a reordered complete roster keeps BUY", async () => {
+  for (const [label, reports] of [
+    ["duplicate appended", [...agents, agents[0]]],
+    ["unknown appended", [...agents, "specialist-8"]],
+    ["missing replaced with duplicate", [...agents.slice(0, 7), agents[0]]],
+  ]) {
+    const { signal, calls } = await simulate({ reports });
+    assert.equal(signal.displayStatus, "BLOCKED", label);
+    assert.equal(signal.final, "HOLD", label);
+    assert.equal(signal.volume, null, label);
+    assert.deepEqual(calls, ["mt5_poll_state"], label);
+  }
+  const { signal, calls } = await simulate({ reports: [...agents].reverse() });
+  assert.equal(signal.final, "BUY");
+  assert.equal(signal.volume, 0.1);
+  assert.deepEqual(calls, sizedCalls);
+});
+
+test("analysis progress reports known roster agents once each in roster order", async () => {
+  const { statuses: [status] = [] } = await simulate({ progressReports: true });
+  assert.ok(status, "analysis progress should have been reported");
+  assert.deepEqual(status.initial.completedAgents, []);
+  assert.deepEqual(status.updated.completedAgents, [agents[0], agents[2]]);
+  assert.equal(status.updated.completed, 2);
 });
 
 test("a state persistence failure never leaves either switch armed", (t) => {

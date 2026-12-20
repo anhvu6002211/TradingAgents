@@ -3,16 +3,19 @@ import { once } from 'node:events';
 import { appendFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
-import { formatDeskEvent, liveAnalysis, tradingSymbols } from './deepseek-profile.mjs';
+import { createDeskEventFormatter, liveAnalysis, tradingSymbols } from './deepseek-profile.mjs';
 import { AiBudgetGuard, budgetLimitsFromEnv, dailyCountLimit } from '../.forex-desk/deepseek-live-build/forex/ai-budget.js';
 import { AutoTradingController } from '../.forex-desk/deepseek-live-build/forex/auto-controller.js';
 import { Mt5McpClient } from '../.forex-desk/deepseek-live-build/forex/mt5-mcp-client.js';
 import { startWebServer } from '../.forex-desk/deepseek-live-build/forex/web.js';
 import { openAICompatibleClient } from '../.forex-desk/deepseek-live-build/models/openai-compatible.js';
 import { fullDesk, livePort, deskAnalyzer } from './deepseek-live.mjs';
+import { fullModelGate, fullModelPool, modelPositionGuard, vilaoModelIds } from './desk-full-model.mjs';
 import { management, positionJournal } from './deepseek-management.mjs';
 import { limitPort } from './deepseek-limit-port.mjs';
 import { limitReviewer } from './deepseek-limits.mjs';
+import { capitalDisplay } from './desk-capital.mjs';
+const capital = capitalDisplay();
 
 
 const env = process.env;
@@ -40,21 +43,36 @@ if (liveLimits && (!limitOrders || contract.limitMinutes !== 60 ||
   throw Error('LIMIT build missing or outdated. Desk not started.');
 }
 if (!liveLimits && existsSync(limitFile)) throw Error('Pending LIMIT journal present. Verify broker state before changing profile.');
-const client = openAICompatibleClient({baseURL,model,apiKey:env.TRADINGAGENTS_MODEL_API_KEY,fetch(input, init) {
+const providerKey = env.TRADINGAGENTS_MODEL_API_KEY.trim();
+const modelPositions = modelPositionGuard();
+const fullModel = fullModelPool(model, env.DESK_FULL_MODELS, id => openAICompatibleClient({
+  baseURL,model:id,apiKey:providerKey,fetch(input, init) {
   const url = new URL(input instanceof Request ? input.url : input);
   if (url.href !== baseURL+'/chat/completions') throw new Error('Unexpected provider URL');
   return fetch(input,{...init,redirect:'error'});
-}});
+}}), () => fullModelGate({
+  ...controller.snapshot(), paused:runner.paused, analyzing:runner.analyzing,
+  uncertain, stopping, writing, reviewTask, managing:manager.idle, locked:()=>existsSync(lock),
+  pending:()=>limits?.pending(), limitFile:()=>existsSync(limitFile), positions, checked:modelPositions.checked(checked),
+}), () => vilaoModelIds(providerKey));
 // No key in the read bridge or one-shot worker environment.
 delete env.TRADINGAGENTS_MODEL_API_KEY;
 mkdirSync(dir,{recursive:true});
 const events = [];
+const formatDeskEvent = createDeskEventFormatter();
 const stamp = () => new Date().toISOString();
 function log(text) {
   const line = `${stamp()} ${text}`;
   events.unshift(line); events.length = Math.min(events.length,30);
   console.log(line);
   appendFileSync(join(dir,'live.log'),line+'\n');
+}
+// Opt in separately from trading permissions. Use the same validators as this Desk build.
+let learning;
+if (env.DESK_SIGNAL_JOURNAL === '1') {
+  const { signalJournal } = await import('./forex-signal-journal.mjs');
+  const { estimatedNetR } = await import('../.forex-desk/deepseek-live-build/forex/signal-quality.js');
+  learning = signalJournal({dir, validators:{readDecision:contract.readDecision, estimatedNetR}, warn:log});
 }
 const budget = new AiBudgetGuard(budgetLimitsFromEnv(),join(dir,'ai-budget.json'));
 const mt5 = new Mt5McpClient({readOnlyAccount:'real'});
@@ -76,7 +94,7 @@ async function send(order, authorized, plan, port=transport) {
   if (!tradingSymbols.includes(order.symbol) || writing || blocked() || existsSync(limitFile) || !authorized()) return 'REFUSED';
   writing = true;
   try { return await port(order,()=>!blocked() && !existsSync(limitFile) && authorized(),plan); }
-  finally { writing = false; }
+  finally { modelPositions.invalidate(); writing = false; }
 }
 function limitStatus() {
   if (!limits) return limitOrders ? 'LIMIT: chỉ đề xuất · không đặt/hủy lệnh trên MT5' : 'LIMIT: chưa hỗ trợ';
@@ -84,6 +102,7 @@ function limitStatus() {
   return p ? `${p.symbol} ${p.side.toUpperCase()} LIMIT ${p.price} · hạn ${new Date(p.expires).toLocaleTimeString('vi-VN')} · Tắt Auto không hủy lệnh trên MT5`
     : 'LIMIT thật 60 phút · Đặt: Auto Trading · Hủy sớm: quản lý vị thế';
 }
+const client = fullModel.client; // Each analysis captures one concrete client before its first await.
 const desk = fullDesk({client, controller, ...profile, mt5, budget, limitOrders,
   submitLimit:limits ? (order,authorized,plan)=>send(order,()=>positions.length===0 && authorized(),plan,limits.place) : undefined,
   submit(order,authorized,plan) {
@@ -101,6 +120,7 @@ const desk = fullDesk({client, controller, ...profile, mt5, budget, limitOrders,
   emit(event) {
     const line = formatDeskEvent(event);
     if (line !== null) log(line);
+    learning?.record(event);
   },
 });
 const {runner} = desk;
@@ -118,7 +138,7 @@ const reviewer = limits && limitReviewer({mode:'LIVE',controller,mt5,budget,bloc
     writing=true;
     try { return await limits.cancel(cycle,allowed); }
     catch { freezeLimits(); return false; }
-    finally { writing=false; }
+    finally { modelPositions.invalidate(); writing=false; }
   }},
 });
 async function syncLimit() {
@@ -126,7 +146,7 @@ async function syncLimit() {
   writing=true;
   try { await limits.inspect(); }
   catch { freezeLimits(); }
-  finally { writing=false; }
+  finally { modelPositions.invalidate(); writing=false; }
   if (limits.pending() && !reviewTask && !reviewBlocked() && controller.canAutoManage()) {
     reviewTask=reviewer.poll().catch(()=>log('LIMIT: giữ lệnh, không đủ dữ liệu.')).finally(()=>{reviewTask=undefined;});
   }
@@ -137,7 +157,7 @@ function disarm() {
   controller.setAutoEntry(false);
 }
 const web = startWebServer({port:8795,runner,controller,
-  live:{session:randomUUID(),blocked,limitStatus,liveLimits,managementStatus:manager.status,status:()=>uncertain ? 'KHÓA: kết quả lệnh chưa rõ. Kiểm tra MT5 và nhật ký trước khi khởi động lại.' :
+  live:{session:randomUUID(),fullModel,blocked,limitStatus,liveLimits,capital:()=>capital.view(checked,positions,journal),managementStatus:manager.status,status:()=>uncertain ? 'KHÓA: kết quả lệnh chưa rõ. Kiểm tra MT5 và nhật ký trước khi khởi động lại.' :
     `${Date.now()-checked > 25_000 ? 'Không xác minh được tài khoản / vị thế' : algo ? 'MT5 Algo: BẬT' : 'MT5 Algo: TẮT'} · ${last}`},
   worker:()=>({lastPollAt,pollSeconds:10,usage:budget.snapshot(),events}),
   positions:()=>positions, signals:()=>runner.recentSignals(),
@@ -159,9 +179,11 @@ try {
       const h = await mt5.callTool('mt5_health_check',{});
       if (h?.connected !== true || h.bridge_mode !== 'read-only' || h.account?.account_type !== 'real' ||
           h.account.server !== env.MT5_SERVER || h.account.currency !== 'VNC') throw new Error('Account mismatch');
+      const positionRead = modelPositions.begin();
       const p = await mt5.callTool('mt5_get_open_positions',{});
       if (p?.account_currency !== 'VNC' || !Array.isArray(p.positions) || p.positions.length !== p.count) throw new Error('Exposure unknown');
       positions = p.positions;
+      modelPositions.confirm(positionRead);
       algo = h.terminal?.algo_trading_enabled_in_terminal === true;
       if (!algo) disarm();
       checked = Date.now();
@@ -170,6 +192,7 @@ try {
         if (stopping) break;
         if (!limits?.pending() && !writing) manager.poll(positions);
         await runner.pollOnce();
+        if (!stopping) void capital.refresh(mt5);
       }
       lastPollAt = stamp();
     } catch {
@@ -180,4 +203,5 @@ try {
   }
 } finally {
   stop(); await Promise.allSettled([runner.idle(),manager.idle()]); mt5.close();
+  await learning?.drain();
 }

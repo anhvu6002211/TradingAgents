@@ -112,6 +112,30 @@ test("single then batch: concurrent, no double start, independent progress, fail
   assert.equal(runner.recentSignals().length, 3);
 });
 
+test("per-turn timing and usage stay with their market and reset before another analysis", async () => {
+  const {runner, jobs, clock} = fixture();
+  await runner.pollOnce();
+  const symbol = symbols[0];
+  runner.analyzeNow({symbol});
+  await flush();
+  const start = clock.now;
+  clock.now += 1250;
+  await jobs.get(symbol).finish();
+  await runner.idle();
+  const [row, untouched] = runner.analysisStatus();
+  assert.equal(Date.parse(row.startedAt),start);
+  assert.equal(Date.parse(row.result.at)-start,1250);
+  assert.deepEqual(row.usage,{inputTokens:2,outputTokens:1});
+  assert.equal(untouched.startedAt,null);
+  assert.equal(untouched.usage,null);
+  runner.analyzeNow({symbol});
+  await flush();
+  assert.equal(runner.analysisStatus()[0].usage,null);
+  jobs.get(symbol).fail();
+  await runner.idle();
+  assert.equal(runner.analysisStatus()[0].usage,null);
+});
+
 test("no stale reuse after a bad poll, missing symbol, timeout, pause or disconnect", async () => {
   const { runner, feed, clock } = fixture();
   assert.equal(runner.analyzeNow(all).started, false);

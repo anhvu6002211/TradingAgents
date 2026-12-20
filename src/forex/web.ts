@@ -42,6 +42,13 @@ const PAGE = `<!doctype html>
   .placed { color: #7fd6a4; } .rejected, .failed { color: #f2a3a3; }
   .live { color: #7fd6a4; } .dead { color: #f2a3a3; }
   pre { white-space: pre-wrap; font-size: 12px; color: #9fb3c8; max-height: 220px; overflow: auto; }
+  #full-title { margin: 0; }
+  #full-panel .row + .row, #full-panel p { margin: 10px 0 0; }
+  #full-panel p:empty { display: none; }
+  #full-panel button, #full-choice { background:#354659; color:#e6e9ee; min-height:40px; }
+  #full-choice { flex:1 1 240px; min-width:0; max-width:100%; font:inherit; border:1px solid #829ab4; border-radius:6px; padding:6px; }
+  #full-panel #full-save:enabled { background:#2867a7; color:white; }
+  #full-panel :disabled { opacity:.6; cursor:not-allowed; }
   #markets h2 { margin: 0; color: inherit; }
   #markets button { background: #2a405a; color: #e6e9ee; font-weight: 600; font-size: 14px; min-height: 40px; }
   #markets button:disabled { opacity: .55; cursor: not-allowed; }
@@ -51,6 +58,27 @@ const PAGE = `<!doctype html>
   .market small { display: block; margin-top: 4px; }
   #markets, .market > * { min-width: 0; overflow-wrap: anywhere; }
   #analysis-feedback:not(:empty) { border-top: 1px solid #334050; padding-top: 10px; }
+  main { max-width: 1160px; grid-template-columns: minmax(0,1fr); }
+  section { min-width: 0; overflow-wrap: anywhere; }
+  .stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,190px),1fr)); gap:12px; font-variant-numeric:tabular-nums; }
+  .stats b { display:block; font-size:17px; color:#e6e9ee; margin:4px 0; }
+  .scroll { overflow:auto; max-width:100%; margin-top:10px; }
+  table { width:100%; border-collapse:collapse; font-size:13px; font-variant-numeric:tabular-nums; }
+  th,td { white-space:nowrap; padding:9px 10px; text-align:right; border-bottom:1px solid #334050; }
+  th { color:#bfddfc; font-weight:600; }
+  th:first-child,td:first-child { position:sticky; left:0; text-align:left; background:#1a212b; }
+  tbody tr:hover td { background:#233142; }
+  summary { cursor:pointer; padding:6px 0; font-weight:600; }
+  #research { border:1px dashed #829ab4; }
+  #research input { min-width:0; max-width:100%; box-sizing:border-box; }
+  #research h3 { font-size:14px; margin:20px 0 4px; }
+  #research button, #research select { background:#354659; color:#e6e9ee; }
+  #research select { font:inherit; border:1px solid #829ab4; border-radius:6px; padding:6px; max-width:100%; }
+  #research button:disabled { opacity:.55; cursor:not-allowed; }
+  #report-detail label:not([hidden]) { display:grid; gap:4px; max-width:100%; }
+  #report-page { margin-right:auto; }
+  #report-rows { margin-bottom:12px; }
+  #mc-models { grid-template-columns:repeat(auto-fill,minmax(min(100%,300px),1fr)) !important; }
   @media(max-width: 650px) {
     main { grid-template-columns: minmax(0,1fr); }
     .market { grid-template-columns: minmax(0,1fr) auto; gap: 6px 12px; }
@@ -63,15 +91,29 @@ const PAGE = `<!doctype html>
 </head>
 <body>
 <header>
-  <h1>Bàn giao dịch Forex <span id="conn" class="muted"></span></h1>
+  <h1>Bàn giao dịch Forex <span id="conn" class="muted" role="status">Đang kết nối…</span></h1>
   <div id="mode" class="muted"></div>
-  <div id="worker" class="muted">Chỉ phân tích · Chờ nhịp đầu tiên</div>
-  <button id="toggle">Tạm dừng</button>
-  <button id="auto" style="background:#45505f;color:#e6e9ee">Tự động đặt lệnh: TẮT</button>
-  <button id="auto-pm" style="background:#45505f;color:#e6e9ee">AI tự quản vị thế: TẮT</button>
+  <div id="worker" class="muted">Chờ trạng thái từ Desk</div>
+  <button id="toggle" disabled>Tạm dừng</button>
+  <button id="auto" disabled style="background:#45505f;color:#e6e9ee">Tự động đặt lệnh: —</button>
+  <button id="auto-pm" disabled style="background:#45505f;color:#e6e9ee">AI tự quản vị thế: —</button>
   <button id="estop" style="background:#b03a3a;color:#fff">■ EMERGENCY STOP</button>
 </header>
 <main>
+  <section id="full-panel" aria-labelledby="full-title" hidden>
+    <div class="row">
+      <h2 id="full-title">Full 8/8 · Main và 8 chuyên gia</h2>
+      <span>Đang dùng: <strong id="full-current"></strong></span>
+    </div>
+    <div class="row">
+      <button id="full-refresh" type="button" disabled>Tải model từ ViLao</button>
+      <label for="full-choice">Model chung</label>
+      <select id="full-choice" disabled aria-describedby="full-note"></select>
+      <button id="full-save" type="button" disabled aria-describedby="full-note">Áp dụng cho cả nhóm</button>
+    </div>
+    <p id="full-note" class="muted" role="status"></p>
+    <p id="full-result" role="status"></p>
+  </section>
   <section id="markets" aria-labelledby="markets-title">
     <div class="row">
       <h2 id="markets-title">Phân tích thị trường</h2>
@@ -81,6 +123,15 @@ const PAGE = `<!doctype html>
     <p class="muted" id="analysis-note">Desk kiểm tra đủ H4/H1/M15 trước khi gọi AI cho từng mã.</p>
     <div id="market-list">Đang lấy danh sách mã…</div>
     <div id="analysis-feedback" class="muted" role="status"></div>
+    <details open>
+      <summary>Main và 8 chuyên gia · lượt gần nhất từng mã</summary>
+      <div id="team" class="scroll" tabindex="0" role="region" aria-label="Tiến độ chuyên gia">Chờ dữ liệu.</div>
+      <small class="muted">Thời gian từ lúc bắt đầu phân tích đến khi có kết quả, hoặc đến lần cập nhật gần nhất nếu đang chạy. Token theo từng lượt, không phải tổng ngày. Dấu — là chưa có số liệu. Xong = đã báo cáo, không đồng nghĩa với phê duyệt.</small>
+    </details>
+  </section>
+  <section aria-labelledby="usage-title">
+    <h2 id="usage-title">Ngân sách AI · ngày UTC</h2>
+    <div id="usage" class="stats muted">Chờ dữ liệu.</div>
   </section>
   <section class="row" aria-label="Mô phỏng giao dịch">
     <a href="/simulator" target="_blank" rel="noopener noreferrer" style="color:#bfddfc;font-weight:600">Mở mô phỏng BTCUSDc ↗</a>
@@ -88,24 +139,64 @@ const PAGE = `<!doctype html>
   </section>
   <section id="positions">
     <h2>Vị thế đang mở (của desk)</h2>
-    <p class="muted">Chỉ theo dõi tài khoản demo. Mọi thay đổi vị thế đều bị khóa.</p>
-    <div id="positions-list" class="muted">Không có vị thế nào.</div>
+    <p class="muted">Đang chờ xác nhận chế độ hoạt động.</p>
+    <div id="positions-list" class="muted">Chưa có dữ liệu vị thế.</div>
   </section>
   <section>
-    <h2>So sánh mục tiêu / rủi ro · chỉ tham khảo</h2>
-    <p class="muted">Mỗi mã lấy tín hiệu mới nhất trong 10 tín hiệu gần đây, tối đa 60 phút. Tính theo TP gần nhất và SL đã cộng đệm. Thứ hạng không quyết định lệnh.</p>
+    <div id="capital-panel" hidden>
+      <h2>Quản lý vốn · chỉ cảnh báo</h2>
+      <div id="capital-status" style="white-space:pre-line;line-height:1.55;overflow-wrap:anywhere;font-variant-numeric:tabular-nums">Chưa đủ dữ liệu</div>
+      <p class="muted">Lãi/lỗ đã ghi nhận so với số dư đầu kỳ UTC, tuần từ thứ Hai. Chuỗi lệnh đã đóng trong 30 ngày. Đỉnh equity tính từ lúc mở Desk, có thể chịu ảnh hưởng nạp/rút. R theo khoảng cách từ giá khớp đến SL ban đầu, chưa trừ chi phí.</p>
+      <p class="muted">Mốc tham khảo: lỗ ngày 3% · tuần 6% · giảm từ đỉnh 10% · thua 2 lệnh: nghỉ 2 giờ, 3 lệnh: nghỉ hết ngày. Không tự khóa, đóng lệnh hay dời SL theo các mốc này.</p>
+    </div>
+    <h2>R/R ròng ước tính · chỉ tham khảo</h2>
+    <p class="muted">Mỗi mã lấy tín hiệu mới nhất trong 10 tín hiệu gần đây, tối đa 60 phút. Chỉ xếp hạng R/R dương. Ước tính tuyến tính theo TP gần nhất và SL, tính cả spread, trượt giá và phí hai chiều, chưa tính swap. Thứ hạng không quyết định lệnh.</p>
     <div id="comparison" class="muted"></div>
+    <div id="frames" class="scroll" tabindex="0" role="region" aria-label="Nến đã đóng và phá vỡ theo tín hiệu"></div>
   </section>
   <section>
     <h2>Tín hiệu gần nhất</h2>
     <div id="signals" class="muted">Chưa có tín hiệu.</div>
   </section>
+  <section id="research" aria-labelledby="research-title">
+    <h2 id="research-title">MÔ PHỎNG · Backtest và kiểm chứng ngoài mẫu</h2>
+    <p class="muted">Không phải kết quả khớp lệnh thật. Tệp chỉ đọc trong trình duyệt, không thay đổi Desk.</p>
+    <div class="row"><label for="report-file">Mở report.json</label>
+      <input id="report-file" type="file" accept=".json,application/json">
+      <button id="report-reset" type="button">Đóng báo cáo</button></div>
+    <p id="report-note" class="muted" role="status">Chưa chọn báo cáo.</p>
+    <div id="report-view"></div>
+    <div id="report-detail" hidden>
+      <h3>Tra cứu từng tín hiệu</h3>
+      <p class="muted">Kết quả tính riêng cho từng tín hiệu. Tín hiệu trùng thời gian không được tính vào danh mục gốc.</p>
+      <div class="row">
+        <label>Mã<select id="report-symbol"></select></label>
+        <label>Kết quả<select id="report-result"></select></label>
+        <label>Danh mục gốc<select id="report-selection">
+          <option value="">Tất cả</option><option value="selected">Được chọn</option><option value="overlap">Trùng thời gian</option>
+        </select></label>
+        <label id="report-score-label" hidden>Điểm tín hiệu<select id="report-score"></select></label>
+        <label id="report-model-label" hidden>Model lịch sử<select id="report-model"></select></label>
+        <button id="report-unfilter" type="button">Xóa bộ lọc</button>
+      </div>
+      <div id="report-rows" class="scroll" tabindex="0" role="region" aria-label="Chi tiết tín hiệu mô phỏng"></div>
+      <div class="row">
+        <span id="report-page" class="muted" role="status"></span>
+        <button id="report-prev" type="button">Trang trước</button>
+        <button id="report-next" type="button">Trang sau</button>
+      </div>
+    </div>
+  </section>
   <section>
     <h2>Nhật ký</h2>
     <pre id="log"></pre>
   </section>
-  <section>
+  <section id="mc-panel" hidden>
     <h2>Model &amp; API cho 8 agents</h2>
+    <div class="row"><label for="mc-full">Full 8/8 + Main</label>
+      <input id="mc-full" placeholder="provider/model" maxlength="120">
+      <button type="button" id="mc-fill">Điền cho tất cả</button>
+    </div>
     <div class="muted" style="margin-bottom:8px">Model riêng cho từng agent trên cùng endpoint. Key chỉ lưu trong bộ nhớ, không hiện lại. Áp dụng từ lần phân tích kế tiếp.</div>
     <div class="row" style="margin-bottom:8px">
       <input id="mc-baseurl" placeholder="Base URL (để trống = giữ nguyên)" style="flex:1;min-width:260px">
@@ -122,22 +213,91 @@ const PAGE = `<!doctype html>
 <script>
 const state = { paused: false, analyzing: false, pending: [], outcomes: [], signals: [], bridgeOk: null, auto: false, autoPm: false, managementAvailable: false, managementStatus: "", estop: false, tradingEnabled: false, positions: [], proposals: [] };
 const $ = (id) => document.getElementById(id);
+let connected = false;
+let activePoll = null;
+let lastUpdate = null;
+let lastSignalRows = null;
 
-async function api(path, body) {
-  const res = await fetch(path, body ? { method: "POST", body: JSON.stringify(body),
-    headers: { "content-type": "application/json", ...(state.session ? {"X-Desk-Session":state.session} : {}) } } : undefined);
+async function api(path, body, signal) {
+  const res = await fetch(path, body ? { method: "POST", signal, body: JSON.stringify(body),
+    headers: { "content-type": "application/json", ...(state.session ? {"X-Desk-Session":state.session} : {}) } } : { signal, cache: "no-store" });
   if (!res.ok) throw new Error(await res.text());
   return res.json();
 }
 
+function renderCapital(c) {
+  const node = $('capital-status');
+  $('capital-panel').hidden = !state.session;
+  if (!c) { node.textContent = 'Chưa đủ dữ liệu'; return; }
+  const unknown = 'Chưa đủ dữ liệu';
+  const pct = n => Number.isFinite(n) ? n.toFixed(2) + '%' : unknown;
+  const losses = Number.isSafeInteger(c.losses) && c.losses >= 0 ? c.losses : null;
+  const rows = [
+    'Ngày UTC: ' + pct(c.dayPct) + '   ·   Tuần UTC: ' + pct(c.weekPct),
+    'Giảm từ đỉnh phiên: ' + pct(c.drawdownPct) + '   ·   Rủi ro đến SL: ' + pct(c.riskPct),
+    'Chuỗi thua: ' + (losses ?? unknown) + (Number.isFinite(c.asOf) ? '   ·   Cập nhật vốn: ' + new Date(c.asOf).toLocaleTimeString('vi-VN') : ''),
+  ];
+  const alerts = [];
+  if (c.dayPct <= -3) alerts.push('lỗ ngày ≥ 3%');
+  if (c.weekPct <= -6) alerts.push('lỗ tuần ≥ 6%');
+  if (c.drawdownPct >= 10) alerts.push('giảm từ đỉnh ≥ 10%');
+  if (c.riskPct >= 1) alerts.push('rủi ro đến SL ≥ 1%');
+  if (losses >= 2) {
+    const last = c.lastLossMs;
+    const until = losses >= 3 ? (Math.floor(last/86400000)+1)*86400000 : last+7200000;
+    alerts.push(losses + ' lệnh thua liên tiếp' + (Number.isFinite(last) && until > Date.now() ? ' · cân nhắc nghỉ đến ' + new Date(until).toLocaleString('vi-VN') : ''));
+  }
+  if (alerts.length) rows.unshift('⚠ Cảnh báo: ' + alerts.join(' · '));
+  const m = c.milestone;
+  if (m && [m.r,m.one,m.two].every(Number.isFinite)) {
+    rows.push(m.symbol + ' · ' + m.r.toFixed(2) + 'R · +1R: ' + Number(m.one.toPrecision(10)) + ' · +2R: ' + Number(m.two.toPrecision(10)));
+  } else rows.push('Mốc +1R / +2R: chưa có vị thế khớp kế hoạch Desk.');
+  node.textContent = rows.join('\\n');
+}
+function disconnected() {
+  renderCapital(null);
+  connected = false;
+  renderFullModel(null);
+  $('mc-panel').hidden = true;
+  state.markets = [];
+  state.signals = [];
+  lastSignalRows = null;
+  state.positions = [];
+  $("conn").textContent = "⚠ Mất kết nối với Desk" + (lastUpdate ? " · Cập nhật cuối: " + lastUpdate : "");
+  $("mode").textContent = "Đang thử kết nối lại. Mất kết nối không dừng giao dịch.";
+  $("worker").textContent = "Chưa xác nhận được trạng thái worker.";
+  renderTeam([]);
+  renderUsage(null);
+  $("toggle").textContent = "Tạm dừng / Tiếp tục";
+  $("auto").textContent = "Tự động đặt lệnh: —";
+  $("auto-pm").textContent = "AI tự quản vị thế: —";
+  for (const id of ["toggle", "auto", "auto-pm"]) $(id).disabled = true;
+  $("estop").textContent = "■ Gửi yêu cầu dừng khẩn cấp";
+  $("positions").querySelector("p").textContent = "Không thể xác minh lệnh và vị thế hiện tại.";
+  for (const id of ["positions-list", "comparison", "frames", "signals", "log"]) $(id).textContent = "Chưa có dữ liệu mới.";
+  renderMarkets();
+}
+
 async function poll() {
+  // An explicit refresh after a user action supersedes any pre-action snapshot.
+  activePoll?.abort();
+  const request = new AbortController();
+  activePoll = request;
+  const timeout = setTimeout(() => request.abort(), 8000);
   try {
-    const s = await api("/api/state");
-    if (s.uiOnlyRoutes) { renderUiOnly(s.uiOnlyRoutes); return; }
+    const s = await api("/api/state", undefined, request.signal);
+    if (request !== activePoll) return;
+    if (request.signal.aborted) throw new Error("Timeout");
+    if (s.uiOnlyRoutes) { connected = false; renderUiOnly(s.uiOnlyRoutes); return; }
+    if (!Array.isArray(s.markets) || !Array.isArray(s.positions) || !Array.isArray(s.signals) ||
+        ![s.paused, s.tradingEnabled, s.autoTrade, s.autoPositionManagement, s.emergencyStop].every(v => typeof v === 'boolean')) {
+      throw new Error("Incomplete desk state");
+    }
     state.paused = s.paused; state.analyzing = s.analyzing; state.pending = s.pending; state.outcomes = s.outcomes;
     state.signals = s.signals ?? state.signals; state.bridgeOk = s.mt5Ok;
     if (state.session && state.session !== s.liveSession) { location.reload(); return; }
     state.session = s.liveSession;
+    renderCapital(state.session ? s.capital : null);
     state.auto = s.autoTrade === true; state.tradingEnabled = s.tradingEnabled === true;
     state.liveLimits = s.liveLimits === true;
     state.managementAvailable = !!state.session && s.managementAvailable === true;
@@ -152,24 +312,34 @@ async function poll() {
       mgmtStatus.className = "muted";
       mgmtStatus.textContent = state.managementStatus;
       liveP.append(document.createTextNode(" · "), mgmtStatus);
+    } else {
+      $('positions').querySelector('p').textContent = 'Chỉ theo dõi. Mọi thay đổi vị thế đều bị khóa.';
     }
     state.autoPm = s.autoPositionManagement === true; state.estop = s.emergencyStop === true;
     state.positions = s.positions ?? [];
     const w = s.worker;
     state.budgetBlocked = w?.usage?.limits?.maxRunsPerDay === 0;
-    $('log').textContent = (w?.events ?? []).join('\\n');
+    const logLines = (w?.events ?? []).join('\\n');
+    if ($('log').textContent !== logLines) $('log').textContent = logLines;
     const age = Date.now() - Date.parse(w?.lastPollAt);
     const heartbeat = !Number.isFinite(age) ? 'Đang chờ' : age > (w.pollSeconds * 2 + 10) * 1000 ? 'Trễ nhịp' : 'Đang chạy';
     const spend = w?.usage?.cost;
     $('worker').textContent = (state.session ? 'LIVE · Tiền thật · tối đa 1% / 1 vị thế · ' : 'Chỉ phân tích · Worker: ') + heartbeat + (w?.lastPollAt ? ' · ' + new Date(w.lastPollAt).toLocaleTimeString('vi-VN') : '')
       + ' · API hôm nay (ước tính): ' + (Number.isFinite(spend) ? spend.toFixed(4) + ' ' + w.usage.limits.currency : 'chưa có giá');
-    state.markets = s.markets ?? [];
+    state.markets = s.markets;
+    renderTeam(s.markets);
+    renderUsage(w?.usage);
+    connected = true;
+    $('mc-panel').hidden = !!state.session;
+    if (!state.session && !modelFormReady) initModelForm();
+    renderFullModel(state.session ? s.fullModel : null);
     render();
+    lastUpdate = new Date().toLocaleTimeString('vi-VN');
   } catch {
-    $("conn").textContent = "(mất kết nối với desk)";
-    state.markets = [];
-    $("comparison").textContent = "Mất kết nối với Desk";
-    renderMarkets();
+    if (request === activePoll) disconnected();
+  } finally {
+    clearTimeout(timeout);
+    if (request === activePoll) activePoll = null;
   }
 }
 
@@ -177,42 +347,410 @@ function esc(x) {
   return String(x).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
+function table(headers, rows) {
+  const head = headers.map(h => '<th scope="col">'+esc(h)+'</th>').join('');
+  const body = rows.map(([first,...rest]) => '<tr><th scope="row">'+esc(first)+'</th>' +
+    rest.map(x => '<td>'+esc(x)+'</td>').join('')+'</tr>').join('');
+  return '<table><thead><tr>'+head+'</tr></thead><tbody>'+body+'</tbody></table>';
+}
+const roles = [
+  ['fx-trend-analyst','Xu hướng'],['fx-technical-analyst','Kỹ thuật'],['fx-macro-analyst','Vĩ mô'],
+  ['fx-sentiment-analyst','Tâm lý'],['fx-bull-researcher','Phe mua'],['fx-bear-researcher','Phe bán'],
+  ['fx-trader-agent','Trader'],['fx-risk-challenger','Rủi ro']
+];
+const tokenCount = n => Number.isSafeInteger(n) && n >= 0 ? n.toLocaleString('vi-VN') : '—';
+let lastTeam;
+function renderTeam(rows) {
+  const now = Date.now();
+  const data = rows.map(m => {
+    const main = m.failed ? 'Lỗi' : m.result ? m.result.displayStatus
+      : m.running ? (m.completed === m.total ? 'Tổng hợp' : 'Đang xử lý') : 'Chưa chạy';
+    const end = m.result ? Date.parse(m.result.at) : m.running && !m.failed ? now : NaN;
+    const ms = end - Date.parse(m.startedAt);
+    const duration = ms >= 0 ? (ms / 1000).toFixed(1)+' s' : '—';
+    const tokens = tokenCount(m.usage?.inputTokens)+' / '+tokenCount(m.usage?.outputTokens);
+    return [m.symbol,main,duration,tokens,...roles.map(([id]) => !Array.isArray(m.completedAgents) ? '—'
+      : m.completedAgents.includes(id) ? '✓ Xong' : m.running ? 'Chờ' : m.failed || m.result ? 'Thiếu' : '—')];
+  });
+  const key = JSON.stringify(data);
+  if (lastTeam === key) return;
+  $('team').innerHTML = rows.length ? table(['Mã','Main','Thời gian','Token vào / ra',...roles.map(r => r[1])],data) : 'Chưa có dữ liệu.';
+  lastTeam = key;
+}
+let lastUsage;
+function renderUsage(u) {
+  const key = JSON.stringify(u ?? null);
+  if (lastUsage === key) return;
+  lastUsage = key;
+  const out = $('usage');
+  if (!u?.limits) { out.textContent = 'Chưa có dữ liệu ngân sách.'; return; }
+  const n = x => Number.isFinite(x) ? x.toLocaleString('vi-VN',{maximumFractionDigits:6}) : '—';
+  const cap = x => x === null ? 'Không giới hạn' : x === undefined ? 'Chưa đặt hạn mức' : 'Hạn mức: '+n(x);
+  const tile = (label,value,note) => '<div>'+esc(label)+'<b>'+esc(value)+'</b>'+esc(note)+'</div>';
+  const l = u.limits;
+  out.innerHTML = tile('Lượt AI · '+(u.day || 'UTC'),n(u.runs),cap(l.maxRunsPerDay))
+    + tile('Token vào / ra',n(u.inputTokens)+' / '+n(u.outputTokens),'Theo bộ đếm của Desk')
+    + tile('Tổng token',n(u.inputTokens+u.outputTokens),cap(l.maxTokensPerDay))
+    + tile('Chi phí ước tính '+(l.currency || ''),Number.isFinite(u.cost) ? n(u.cost) : 'Chưa có giá',cap(l.maxCostPerDay));
+}
+
+// Local replay only. Never feed these rows into Desk state or execution.
+const outcomes = new Map([['win','Thắng'],['loss','Thua'],['flat','Hòa'],['missed','Bỏ lỡ'],['unknown','Chưa rõ']]);
+const reasons = new Map([
+  ['target','Chạm TP'],['stop','Chạm SL'],['ambiguousStop','Cùng nến TP và SL, tính SL'],
+  ['timeout','Hết thời gian giữ'],['unfilled','Hết hạn chưa khớp'],['openOutsidePlan','Giá mở ngoài kế hoạch'],
+  ['pending','Đang chờ dữ liệu'],['missingBars','Thiếu nến']
+]);
+const scoreBands = new Map([['high','75–100'],['mid','50–74'],['low','0–49'],['missing','Thiếu dữ liệu']]);
+const scoreBand = s => !s ? 'missing' : s.total >= 75 ? 'high' : s.total >= 50 ? 'mid' : 'low';
+const detailFilters = ['report-symbol','report-result','report-selection','report-score','report-model'].map($);
+const pageSize = 20;
+let observations = [], matches = [], page = 0;
+function showPage(index) {
+  page = Math.max(0, Math.min(index, Math.ceil(matches.length/pageSize)-1));
+  const start = page * pageSize;
+  const utc = value => value ? new Date(value).toISOString().slice(0,19).replace('T',' ') : '—';
+  const showModel = !$('report-model-label').hidden;
+  const rows = matches.slice(start,start+pageSize).map(r => [r.symbol,utc(r.at),r.decision+' '+r.order_type,
+    ...(showModel ? [r.model ?? 'Không rõ'] : []),
+    ...(r.score === undefined ? [] : [r.score ? r.score.total+'/100' : 'Thiếu dữ liệu',
+      r.score ? [r.score.reward,r.score.trend,r.score.confirmation].join(' + ') : '—']),
+    r.selection === 'selected' ? 'Được chọn' : 'Trùng thời gian',outcomes.get(r.classification),reasons.get(r.reason),
+    r.plannedNetR.toFixed(2),r.r === null ? '—' : r.r.toFixed(2),utc(r.resolvedAt)]);
+  $('report-rows').innerHTML = rows.length ? table(['Mã','Tín hiệu (UTC)','Lệnh',...(showModel ? ['Model'] : []),
+    ...(matches[0]?.score === undefined ? [] : ['Điểm','R/R + xu hướng + phá vỡ']),'Danh mục gốc','Kết quả','Lý do',
+    'R dự kiến','R mô phỏng','Kết thúc (UTC)'], rows) : '';
+  $('report-page').textContent = rows.length ? (start+1)+'–'+(start+rows.length)+' / '+matches.length+' tín hiệu' : 'Không có tín hiệu phù hợp.';
+  $('report-prev').disabled = page === 0;
+  $('report-next').disabled = start+pageSize >= matches.length;
+}
+function filterDetails() {
+  const [symbol,result,selection,band,model] = detailFilters.map(el => el.value);
+  matches = observations.filter(r => (!symbol || r.symbol === symbol) && (!result || r.classification === result) &&
+    (!selection || r.selection === selection) && (!band || scoreBand(r.score) === band) &&
+    (!model || (r.model ?? ':unlabeled') === model));
+  showPage(0);
+}
+function resetFilters() {
+  for (const el of detailFilters) el.value = '';
+  filterDetails();
+}
+for (const el of detailFilters) el.onchange = filterDetails;
+$('report-prev').onclick = () => showPage(page-1);
+$('report-next').onclick = () => showPage(page+1);
+$('report-unfilter').onclick = resetFilters;
+// Check the local report against its own evidence, not just component ranges.
+function verifyScore(r, check) {
+  const {regimes:q,breaks:b,score:s,plannedNetR:rr} = r;
+  const states = ['TRENDING_UP','TRENDING_DOWN','RANGING','VOLATILE','UNCLEAR'];
+  const patterns = ['UP','DOWN','NONE','FAILED_UP','FAILED_DOWN','WHIPSAW','UNAVAILABLE'];
+  check(states.includes(q.H4) && states.includes(q.H1) && (states.includes(q.M15) || q.M15==='UNAVAILABLE'));
+  const pair = [b.H1,b.M15];
+  check(pair.every(x=>patterns.includes(x)));
+  const direction = r.decision === 'BUY' ? 'UP' : 'DOWN';
+  const trap = pair.some(x=>x==='WHIPSAW' || x==='FAILED_'+direction);
+  check(r.breakout === (trap ? 'rejected' : pair.includes('UNAVAILABLE') ? 'unknown' : 'clear'));
+  if (q.M15==='UNAVAILABLE' || pair.includes('UNAVAILABLE')) return check(s===null);
+  const trend = ['H4','H1','M15'].reduce((n,k)=>n+(q[k]==='TRENDING_'+direction ? (k==='M15'?10:15) : 0),0);
+  const reward = rr >= 2-1e-10 ? 40 : rr >= 1.5-1e-10 ? 30 : rr >= 1-1e-10 ? 20 : 0;
+  const confirmation = trap ? 0 : pair.reduce((n,x)=>n+(x===direction ? 10 : x==='NONE' ? 5 : 0),0);
+  check(s?.version===1 && s.reward===reward && s.trend===trend && s.confirmation===confirmation && s.total===reward+trend+confirmation);
+}
+function setDetails(rows, symbols, check, modelCounts) {
+  if (rows === undefined) return; // Older aggregate reports have no observations.
+  check(Array.isArray(rows));
+  if (!rows.length) return;
+  const hasScores = rows[0].score !== undefined;
+  const groups = new Map(Array.from(scoreBands.keys(), k => [k,{count:0, closed:0, wins:0, sum:0, missed:0, unknown:0}]));
+  const validTime = t => typeof t === 'string' && Number.isFinite(Date.parse(t)) && new Date(t).toISOString() === t;
+  for (const r of rows) {
+    check(symbols.has(r.symbol) && validTime(r.at) && ['BUY','SELL'].includes(r.decision) &&
+      ['MARKET','LIMIT'].includes(r.order_type) && ['selected','overlap'].includes(r.selection) &&
+      Number.isFinite(r.plannedNetR) && reasons.has(r.reason));
+    const unknown = ['pending','missingBars'].includes(r.reason);
+    const missed = ['openOutsidePlan','unfilled'].includes(r.reason);
+    check(unknown ? r.resolvedAt === null : validTime(r.resolvedAt) && r.resolvedAt >= r.at);
+    check(unknown || missed ? r.r === null : Number.isFinite(r.r));
+    check(r.classification === (unknown ? 'unknown' : missed ? 'missed' : r.r > 0 ? 'win' : r.r < 0 ? 'loss' : 'flat'));
+    if (r.model !== undefined) {
+      check(modelCounts.get(r.model) > 0);
+      modelCounts.set(r.model,modelCounts.get(r.model)-1);
+    }
+    const s = r.score;
+    check(hasScores === (s !== undefined));
+    if (!hasScores) continue;
+    verifyScore(r,check);
+    const g = groups.get(scoreBand(s));
+    g.count++;
+    if (unknown) g.unknown++;
+    else if (missed) g.missed++;
+    else {
+      g.closed++;
+      if (r.r > 0) g.wins++;
+      g.sum += r.r;
+      check(Number.isFinite(g.sum));
+    }
+  }
+  const options = entries => '<option value="">Tất cả</option>'+Array.from(entries, ([k,v]) =>
+    '<option value="'+esc(k)+'">'+esc(v)+'</option>').join('');
+  $('report-symbol').innerHTML = options(symbols.entries());
+  $('report-result').innerHTML = options(outcomes);
+  $('report-score-label').hidden = !hasScores;
+  $('report-score').innerHTML = hasScores ? options(scoreBands) : '';
+  check([...modelCounts.values()].every(n=>n===0));
+  $('report-model-label').hidden = !modelCounts.size;
+  $('report-model').innerHTML = modelCounts.size ? options([...Array.from(modelCounts.keys(),id=>[id,id]),[':unlabeled','Không rõ']]) : '';
+  observations = rows;
+  resetFilters();
+  $('report-detail').hidden = false;
+  if (hasScores) return Array.from(groups, ([key,g]) => [scoreBands.get(key),g.count,g.closed,
+    g.closed ? (100*g.wins/g.closed).toFixed(1)+'%' : '—',g.closed ? (g.sum/g.closed).toFixed(2) : '—',g.missed,g.unknown]);
+}
+// Reconcile derived performance against the detail rows before displaying any model.
+function verifyComparison({models,common}, rows, check) {
+  const groups = new Map(models.map(m=>[m.model,{closed:[],missed:0,unknown:0,shared:0}]));
+  const slots = new Map();
+  for (const r of rows) {
+    if (r.model === undefined) continue;
+    const group = groups.get(r.model);
+    if (r.r === null) group[r.classification]++;
+    else group.closed.push(r);
+    if (groups.size < 2) continue;
+    const key = r.symbol+':'+r.at;
+    if (!slots.has(key)) slots.set(key,new Map());
+    const peers = slots.get(key);
+    peers.set(r.model,peers.has(r.model) ? null : r.r);
+  }
+  let shared = 0;
+  for (const peers of slots.values()) {
+    if (peers.size !== groups.size || [...peers.values()].includes(null)) continue;
+    shared++;
+    for (const [id,r] of peers) groups.get(id).shared += r;
+  }
+  check(shared === common);
+  for (const m of models) {
+    const g = groups.get(m.model);
+    let wins=0, losses=0, sum=0, gain=0, loss=0, peak=0, drawdown=0;
+    for (const {r} of g.closed.sort((a,b)=>a.resolvedAt.localeCompare(b.resolvedAt))) {
+      if (r>0) { wins++; gain+=r; }
+      if (r<0) { losses++; loss-=r; }
+      sum+=r; peak=Math.max(peak,sum); drawdown=Math.max(drawdown,peak-sum);
+    }
+    const n=g.closed.length;
+    check(m.missed===g.missed && m.unknown===g.unknown && m.count===n && m.wins===wins && m.losses===losses &&
+      m.flat===n-wins-losses && m.netR===sum && m.meanR===(n ? sum/n : null) && m.winRate===(n ? wins/n : null) &&
+      m.profitFactor===(loss ? gain/loss : null) && m.maxDrawdownR===drawdown && m.commonMeanR===(shared ? g.shared/shared : null));
+  }
+}
+function verifyStudy(m,check) {
+  const study=m.scoreStudy;
+  const enough=(x,n)=>x.count>=n && !x.reasons.missingBars && !x.reasons.pending;
+  const better=(x,y)=>y.netR>0 && y.netR>x.netR && y.meanR>x.meanR && y.maxDrawdownR<=x.maxDrawdownR;
+  const candidates=study.candidates;
+  check(Array.isArray(candidates) && candidates.length===2 && candidates[0].minScore===50 && candidates[1].minScore===75);
+  const train=m.train.baseline, test=m.test.baseline;
+  for (const x of [train,test,...candidates,...(study.selected===null ? [] : [study.selected])]) {
+    check(Number.isSafeInteger(x.count) && x.count>=0 && Number.isFinite(x.netR) && x.meanR===(x.count ? x.netR/x.count : null) &&
+      Number.isFinite(x.maxDrawdownR) && x.maxDrawdownR>=0 && x.reasons && Object.values(x.reasons).every(n=>Number.isSafeInteger(n) && n>=0));
+  }
+  const eligible=candidates.filter(x=>enough(x,30));
+  const ready=enough(train,30) && eligible.length>0;
+  const best=ready ? eligible.filter(x=>better(train,x)).sort((a,b)=>b.netR-a.netR || a.minScore-b.minScore)[0] : null;
+  check(study.frozenMinScore===(best?.minScore ?? null) && !!best===(study.selected!==null));
+  const expected=!ready ? 'INSUFFICIENT_TRAIN' : !best ? 'NO_TRAIN_IMPROVEMENT'
+    : !enough(test,15) || !enough(study.selected,15) ? 'INSUFFICIENT_TEST'
+    : better(test,study.selected) ? 'REVIEW_ONLY' : 'NOT_CONFIRMED';
+  check(study.status===expected);
+}
+function renderReport(report) {
+  const validCount = x => Number.isSafeInteger(x) && x >= 0;
+  const check = ok => { if (!ok) throw Error('Invalid report'); };
+  const entries = obj => {
+    check(obj && typeof obj === 'object' && !Array.isArray(obj));
+    const rows = Object.entries(obj);
+    check(rows.length <= 100 && rows.every(([s])=>/^[A-Za-z0-9._#-]{3,32}$/.test(s)));
+    return rows;
+  };
+  const fmt = n => Number.isFinite(n) ? n.toFixed(2) : '—';
+  function stats(name,m) {
+    check(validCount(m.count) && Number.isFinite(m.netR) && Number.isFinite(m.maxDrawdownR) && m.maxDrawdownR >= 0 &&
+      (m.profitFactor === null || (Number.isFinite(m.profitFactor) && m.profitFactor >= 0)) &&
+      (m.count ? Number.isFinite(m.winRate) && m.winRate >= 0 && m.winRate <= 1 : m.winRate === null));
+    return [name,m.count,m.count ? (m.winRate*100).toFixed(1)+'%' : '—',m.count ? fmt(m.netR) : '—',
+      m.count ? fmt(m.profitFactor) : '—',m.count ? fmt(m.maxDrawdownR) : '—'];
+  }
+  function block(title,columns,rows) {
+    return '<h3>'+esc(title)+'</h3>'+(rows.length ? '<div class="scroll" tabindex="0">'+table(columns,rows)+'</div>' : '<p>Chưa đủ mẫu.</p>');
+  }
+  check(report.scope === 'OFFLINE_SIGNAL_REPLAY_NOT_EXECUTIONS' && report.learning?.scope === 'INDEPENDENT_SIGNALS_INCLUDING_OVERLAP');
+  const columns = ['Mẫu','Thắng','R ròng','Profit Factor','Sụt giảm (R)'];
+  const scenarios = [stats('Gốc',report.baseline),stats('Lọc phá vỡ',report.clearBreakout),stats('Đồng hướng',report.aligned)];
+  check(Array.isArray(report.thresholds) && report.thresholds.length === 3);
+  report.thresholds.forEach((m,i)=>{
+    check(m.minNetR === [1,1.5,2][i]);
+    scenarios.push(stats('Lọc + R/R ≥ '+m.minNetR,m));
+  });
+  const perSymbol = entries(report.learning.bySymbol).map(([s,m])=>{
+    check([m.missed,m.unknown,m.overlap].every(validCount));
+    return [...stats(s,m),m.missed,m.unknown,m.overlap];
+  });
+  let html = block('Danh mục · tối đa một vị thế', ['Kịch bản',...columns],scenarios)
+    + block('Từng mã · tính độc lập, kể cả trùng thời gian',['Mã',...columns,'Bỏ lỡ','Chưa rõ','Trùng'],perSymbol);
+  const st = report.strategy;
+  check(st?.scope === 'OFFLINE_REVIEW_ONLY');
+  if (st.excludedTies !== undefined) {
+    check(validCount(st.excludedTies));
+    if (st.excludedTies) html += '<p>Loại '+st.excludedTies+' tín hiệu trùng mã và thời điểm khỏi phần học. Vẫn giữ để so sánh model.</p>';
+  }
+  if (st.status === 'INSUFFICIENT_DAYS') html += '<p>Chưa đủ ngày để kiểm chứng ngoài mẫu.</p>';
+  else {
+    const labels = new Map([['REVIEW_ONLY','Chỉ xem xét'],['NOT_CONFIRMED','Không xác nhận'],['INSUFFICIENT_TRAIN','Thiếu mẫu lựa chọn'],
+      ['INSUFFICIENT_TEST','Thiếu mẫu kiểm tra'],['NO_TRAIN_IMPROVEMENT','Không cải thiện']]);
+    check(typeof st.splitUtc === 'string' && Number.isFinite(Date.parse(st.splitUtc)));
+    const scoreRows = [];
+    const rows = entries(st.bySymbol).map(([s,m])=>{
+      const study = m.scoreStudy;
+      if (study !== undefined) {
+        verifyStudy(m,check);
+        const selected = study.selected === null ? null : stats(s,study.selected);
+        check((study.frozenMinScore !== null) === !!selected);
+        scoreRows.push([s,study.frozenMinScore ?? '—',m.test.baseline.count,
+          m.test.baseline.count ? fmt(m.test.baseline.netR) : '—', selected?.[1] ?? '—',selected?.[3] ?? '—',labels.get(study.status)]);
+      }
+      check(labels.has(m.status) && [null,1,1.5,2].includes(m.frozenMinNetR));
+      const base = stats(s,m.test.baseline), selected = m.test.selected ? stats(s,m.test.selected) : null;
+      check((m.frozenMinNetR !== null) === !!selected);
+      return [s,m.frozenMinNetR ?? '—',base[1],base[3],selected?.[1] ?? '—',selected?.[3] ?? '—',labels.get(m.status)];
+    });
+    html += block('Ngoài mẫu từ '+new Date(st.splitUtc).toISOString(),['Mã','R/R đã chọn','Mẫu gốc','R gốc','Mẫu lọc','R sau lọc','Kết luận'],rows);
+    if (scoreRows.length) html += block('Học từ lịch sử · kiểm tra ngưỡng điểm trên kỳ sau',
+      ['Mã','Điểm tối thiểu','Mẫu gốc','R gốc','Mẫu lọc','R sau lọc','Kết luận'],scoreRows)
+      + '<p>Chọn giữa 50 và 75 điểm trên kỳ đầu, giữ nguyên khi kiểm tra. Cần ít nhất 30 kết quả kỳ đầu và 15 kỳ sau cho mỗi phương án. Không tự áp dụng.</p>';
+  }
+  const comparison = report.learning.comparison, modelCounts = new Map();
+  if (comparison !== undefined) {
+    const {scope,models,common,unlabeled,unmatchedLabels} = comparison;
+    check(scope === 'OFFLINE_LABELED_SIGNALS_V1' && Array.isArray(models) && models.length <= 100 &&
+      [common,unlabeled,unmatchedLabels].every(validCount) && (models.length >= 2 || common === 0));
+    let total = unlabeled;
+    const rows = models.map(m => {
+      check(typeof m.model === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.@:/+-]{0,199}$/.test(m.model)
+        && !modelCounts.has(m.model) && [m.signals,m.missed,m.unknown].every(validCount) && m.signals > 0);
+      const base = stats(m.model,m);
+      check(m.signals === m.count+m.missed+m.unknown && common <= m.count &&
+        (common ? Number.isFinite(m.commonMeanR) : m.commonMeanR === null) && (m.count ? Number.isFinite(m.meanR) : m.meanR === null));
+      modelCounts.set(m.model,m.signals);
+      total += m.signals;
+      function average(x) {
+        check(validCount(x.count) && x.count <= m.signals && (x.count ? Number.isFinite(x.mean) && x.mean >= 0 : x.mean === null));
+        return x.count ? fmt(x.mean)+' ('+x.count+')' : '—';
+      }
+      check(m.inputTokens.count === m.outputTokens.count);
+      return [m.model,m.count,base[2],fmt(m.meanR),fmt(m.commonMeanR),m.missed,m.unknown,
+        average(m.elapsedMs),average(m.inputTokens),average(m.outputTokens)];
+    });
+    check(Array.isArray(report.learning.observations) && total === report.learning.observations.length);
+    html += block('So sánh model · tín hiệu độc lập, kể cả trùng thời gian',
+      ['Model','Đã đóng','Thắng','R TB','R TB mẫu chung','Bỏ lỡ','Chưa rõ','ms TB (n)','Token vào TB (n)','Token ra TB (n)'], rows)
+      + '<p>'+unlabeled+' tín hiệu không rõ model · '+unmatchedLabels+' nhãn không khớp · '+common+' mẫu chung (cùng mã, cùng thời điểm, mỗi model có đúng một kết quả đã đóng). '
+      + 'Số trong ngoặc là số lượt có số liệu. Không xếp hạng từ các tập tín hiệu khác nhau.</p>';
+  }
+  const bands = setDetails(report.learning.observations, new Set(perSymbol.map(row => row[0])), check, modelCounts);
+  if (comparison) verifyComparison(comparison,report.learning.observations,check);
+  if (bands) {
+    html += block('Điểm tín hiệu v1 · từng tín hiệu độc lập, kể cả trùng thời gian',
+      ['Điểm / 100','Tín hiệu','Đã đóng','Tỷ lệ thắng','R trung bình','Bỏ lỡ','Chưa rõ'],bands)
+      + '<p>Điểm lúc phát tín hiệu = R/R sau chi phí (40) + xu hướng (40) + phá vỡ (20). Không phải xác suất thắng. Tỷ lệ thắng và R trung bình chỉ tính trên mẫu đã đóng.</p>';
+  }
+  $('report-view').innerHTML = html;
+  $('report-note').textContent = 'Mô phỏng từ tệp cục bộ · Dấu — là không có số liệu. Không tự áp dụng ngưỡng.';
+}
+let reportVersion = 0;
+function clearReport(message) {
+  reportVersion++;
+  observations = [];
+  matches = [];
+  page = 0;
+  $('report-detail').hidden = true;
+  $('report-symbol').replaceChildren();
+  $('report-rows').textContent = '';
+  $('report-page').textContent = '';
+  $('report-view').textContent = '';
+  $('report-note').textContent = message;
+  $('report-file').value = '';
+}
+$('report-reset').onclick = () => clearReport('Chưa chọn báo cáo.');
+$('report-file').onchange = async () => {
+  const file = $('report-file').files?.[0];
+  if (!file) return;
+  clearReport('Đang đọc báo cáo…');
+  const version = reportVersion;
+  try {
+    if (file.size > 16*1024*1024) return clearReport('Tệp vượt giới hạn 16 MiB.');
+    const text = await file.text();
+    if (version === reportVersion) renderReport(JSON.parse(text));
+  } catch {
+    if (version === reportVersion) clearReport('Báo cáo không hợp lệ. Chọn report.json từ Backtest 6.3.');
+  }
+};
+
 // Display only. Never sort or modify the original signal or order arrays.
-function compareSignals(signals, now) {
+function latestDirectional(signals, now) {
   const seen = new Set();
-  const ranked = [];
-  for (const s of signals) {
-    if (seen.has(s.symbol)) continue;
+  return signals.filter(s => {
+    if (seen.has(s.symbol)) return false;
     seen.add(s.symbol);
     const age = now - Date.parse(s.at);
-    const stop = s.riskEngine?.stressed_stop_price;
-    const entry = s.ai?.entry;
-    const targets = s.ai?.take_profit;
-    if (!(age >= 0 && age < 3600000) || !["BUY","SELL"].includes(s.final) || s.riskEngine?.approved !== true ||
-        !Number.isFinite(entry) || entry <= 0 || !Number.isFinite(stop) || stop <= 0 || !Array.isArray(targets) || !targets.length) continue;
-    const sign = s.final === "BUY" ? 1 : -1;
-    const loss = sign * (entry - stop);
-    if (!(loss > 0) || !targets.every(t => Number.isFinite(t) && t > 0)) continue;
-    const ratio = targets.reduce((min, tp) => Math.min(min, sign * (tp - entry)), Infinity) / loss;
+    return age >= 0 && age < 3600000 && ['BUY','SELL'].includes(s.final);
+  });
+}
+function compareSignals(signals) {
+  const ranked = [];
+  for (const s of signals) {
+    if (s.riskEngine?.approved !== true) continue;
+    const ratio = s.quality?.netR;
     if (Number.isFinite(ratio) && ratio > 0) ranked.push({symbol:s.symbol, final:s.final + (s.ai?.order_type === 'LIMIT' ? ' LIMIT (đề xuất)' : ''), at:s.at, ratio});
   }
   return ranked.sort((a,b) => b.ratio - a.ratio || a.symbol.localeCompare(b.symbol));
 }
 
+const frameLabels = { TRENDING_UP:'tăng', TRENDING_DOWN:'giảm', RANGING:'đi ngang', VOLATILE:'biến động mạnh',
+  UNCLEAR:'chưa rõ', UNAVAILABLE:'thiếu dữ liệu', UP:'vượt đỉnh', DOWN:'thủng đáy', FAILED_UP:'phá đỉnh giả',
+  FAILED_DOWN:'phá đáy giả', WHIPSAW:'quét hai biên', NONE:'trong biên' };
+function renderFrames(signals) {
+  const rows = [];
+  for (const s of signals) {
+    const q = s.quality;
+    if (!q) continue;
+    rows.push([s.symbol, s.final, new Date(s.at).toLocaleTimeString('vi-VN'),
+      ...['H4','H1','M15'].map(tf => frameLabels[q.regimes[tf]] || '—'),
+      ...['H1','M15'].map(tf => frameLabels[q.breaks[tf]] || '—'),
+      Number.isFinite(q.netR) ? q.netR.toFixed(2) : '—']);
+  }
+  $('frames').innerHTML = rows.length ? table(['Mã','Hướng','Giờ','H4','H1','M15','Phá vỡ H1','Phá vỡ M15','R/R'],rows) : '';
+}
 function fmtSignal(s) {
   const kv = (k, v) => '<span class="kv">' + k + ' <b>' + esc(v ?? "—") + '</b></span>';
   const tp = s.ai && s.ai.take_profit && s.ai.take_profit.length ? s.ai.take_profit.join(", ") : null;
-  const rr = compareSignals([s], Date.parse(s.at))[0]?.ratio;
+  const q = s.quality;
+  const rr = Number.isFinite(q?.netR) ? q.netR : null;
   let html = '<div class="signal"><div class="row">'
     + '<span class="badge ' + esc(s.displayStatus || s.final) + '">' + esc(s.displayStatus || s.final) + '</span>'
     + '<b>' + esc(s.symbol) + (s.watchOnly ? ' · Chỉ phân tích' : '') + '</b>'
     + (s.ai?.order_type === 'LIMIT' ? kv('Đề xuất', s.ai.decision + ' LIMIT · xem trạng thái thực thi tại mục vị thế') : '')
     + kv("Entry", s.ai && s.ai.entry) + kv("SL", s.ai && s.ai.stop_loss) + kv("TP", tp)
-    + kv("Volume (Risk Engine)", s.volume) + kv("R/R", rr?.toFixed(2)) + kv("ID", s.proposal_id)
+    + kv("Volume (Risk Engine)", s.volume) + kv("R/R ròng ước tính", rr?.toFixed(2)) + kv("ID", s.proposal_id)
     + kv("Chu kỳ", s.cycle_id)
     + kv("Luc", new Date(s.at).toLocaleTimeString("vi-VN"))
     + '<span class="actions">';
   html += '</span></div>';
+  if (q) {
+    const labels = frameLabels;
+    html += '<div class="muted">' + ['H4','H1','M15'].map(tf => esc(tf + ': ' + (labels[q.regimes[tf]] || '—')
+      + (tf === 'H4' ? '' : ', ' + (labels[q.breaks[tf]] || '—')))).join(' · ')
+      + (q.trendAligned ? ' · Cả ba khung cùng hướng đề xuất' : '') + '</div>';
+    if (q.flags.length) html += '<div class="muted">Lưu ý: ' + esc(q.flags.join(' • ')) + '</div>';
+  }
   if (s.agentsConsulted?.length || s.missingAgents?.length) {
     html += '<details><summary>Chuyên gia hoàn thành: ' + esc(s.agentsConsulted?.length || 0) + '/8</summary>'
       + '<div>' + esc((s.agentsConsulted || []).join(' · ')) + '</div>'
@@ -226,6 +764,11 @@ function fmtSignal(s) {
 }
 
 function renderUiOnly(routes) {
+  renderFullModel(null);
+  lastSignalRows = null;
+  $('frames').textContent = '';
+  renderTeam([]);
+  renderUsage(null);
   $("mode").textContent = "UI ONLY · Astra BLOCKED · MT5 NOT CONNECTED · Trading OFF";
   $("conn").textContent = "MT5: NOT CONNECTED";
   $("worker").textContent = "Worker: NOT STARTED · API: BLOCKED · 0 VND · Risk Engine: chưa chạy";
@@ -244,6 +787,7 @@ function renderUiOnly(routes) {
 
 function render() {
   const t = $("toggle");
+  t.disabled = false;
   t.textContent = state.paused ? "Tiếp tục (phân tích khi nến H1 mới đóng, ~mỗi tiếng)" : "Tạm dừng";
   t.classList.toggle("paused", state.paused);
   $("mode").textContent = state.analyzing ? "đang phân tích..." : state.paused ? "ĐANG TẠM DỪNG" : "tự động chạy";
@@ -283,11 +827,19 @@ function render() {
           + '</div>';
       }).join("")
     : "Không có vị thế nào.";
-  const ranked = compareSignals(state.signals, Date.now());
+  // Recheck the 60-minute window even when no new signal arrived.
+  const latest = latestDirectional(state.signals, Date.now());
+  renderFrames(latest);
+  const ranked = compareSignals(latest);
   $("comparison").textContent = ranked.length
     ? ranked.map((r,i) => (i+1) + ". " + r.symbol + " · " + r.final + " · " + r.ratio.toFixed(2) + "R · " + new Date(r.at).toLocaleTimeString("vi-VN")).join("   |   ")
     : "Chưa có tín hiệu đủ dữ liệu để so sánh.";
-  $("signals").innerHTML = state.signals.length ? state.signals.map(fmtSignal).join("") : "Chưa có tín hiệu.";
+  // Published cycles are immutable; keep open specialist details across polls.
+  const key = state.signals.every(s => s.cycle_id) ? JSON.stringify(state.signals.map(s => s.cycle_id)) : null;
+  if (!key || key !== lastSignalRows) {
+    $("signals").innerHTML = state.signals.length ? state.signals.map(fmtSignal).join("") : "Chưa có tín hiệu.";
+    lastSignalRows = key;
+  }
 }
 
 $("toggle").onclick = async () => {
@@ -300,6 +852,15 @@ function renderMarkets() {
   const rows = state.markets;
   const active = rows.filter((m) => m.running).length;
   const ready = rows.filter((m) => !m.running && !m.dataIssue).length;
+  if (!connected) {
+    $("market-count").textContent = "";
+    $("analyze-now").disabled = true;
+    $("analyze-now").textContent = "Phân tích tất cả";
+    $("analysis-note").textContent = "Chờ xác nhận lại trạng thái trước khi phân tích.";
+    $("market-list").textContent = "Chưa lấy được danh sách mã.";
+    $("analysis-feedback").textContent = "";
+    return;
+  }
   const locked = requesting || state.paused || state.budgetBlocked;
   $("market-count").textContent = active + " đang chạy · " + ready + " có thể kiểm tra";
   $("analyze-now").disabled = locked || !ready;
@@ -324,8 +885,9 @@ function renderMarkets() {
     name.textContent = m.symbol + (m.watchOnly ? ' · Chỉ phân tích' : '');
     const staleHold = !m.running && !m.failed && !m.dataIssue && m.result?.displayStatus === "DATA_HOLD";
     const count = m.completed + "/" + m.total + " agent";
-    const label = m.running ? (m.completed === m.total ? "Đang tổng hợp" : "Đang phân tích")
-      : m.failed ? (m.failureReason || "Phân tích lỗi") : m.result ? (m.result.displayStatus === "DATA_HOLD" ? "Dữ liệu bị chặn" : "Đã xong") : m.dataIssue || "Sẵn sàng";
+    const label = m.failed ? (m.failureReason || "Phân tích lỗi")
+      : m.result ? (m.result.displayStatus === "DATA_HOLD" ? "Dữ liệu bị chặn" : "Đã xong")
+      : m.running ? (m.completed === m.total ? "Đang tổng hợp" : "Đang phân tích") : m.dataIssue || "Sẵn sàng";
     status.textContent = staleHold ? "Báo giá hiện tại hợp lệ · Lượt trước: " + count
       : label + (m.running || m.result || m.failed ? " · " + count : "");
     if (m.dataIssue && m.dataIssue !== label) status.appendChild(document.createElement("small")).textContent = m.dataIssue;
@@ -333,6 +895,17 @@ function renderMarkets() {
     if (lastReason && m.dataIssue !== "DATA_HOLD: " + lastReason)
       status.appendChild(document.createElement("small")).textContent = "Lần phân tích trước: " + lastReason;
     if (m.feeIssue) status.appendChild(document.createElement("small")).textContent = m.feeIssue;
+    const h1 = [];
+    const clock = t => new Date(t).toLocaleTimeString('vi-VN', {hour12:false});
+    const close = Date.parse(m.analyzedH1Close);
+    if (Number.isFinite(close) && Number.isFinite(Date.parse(m.startedAt))) {
+      h1.push('H1 ' + clock(close - 3600000) + '–' + clock(close) + ' · Bắt đầu ' + clock(m.startedAt));
+    }
+    const next = Date.parse(m.nextH1Close);
+    if (!m.dataIssue && Number.isFinite(next)) {
+      h1.push(next > Date.now() ? 'H1 dự kiến đóng ' + clock(next) : 'Chờ MT5 xác nhận nến H1 mới');
+    }
+    if (h1.length) status.appendChild(document.createElement('small')).textContent = h1.join(' · ');
     result.textContent = "—";
     if (m.dataIssue || m.failed) {
       result.textContent = m.failed ? 'AI_ERROR' : m.dataIssue && !m.dataIssue.startsWith('BLOCKED:') ? 'DATA_HOLD' : 'BLOCKED';
@@ -351,7 +924,7 @@ function renderMarkets() {
 }
 
 async function requestAnalysis(target) {
-  if (requesting || state.paused) return;
+  if (!connected || requesting || state.paused || state.budgetBlocked) return;
   if (state.tradingEnabled && state.auto && !state.estop &&
       !confirm("Tự động đặt lệnh đang bật. Phân tích " + (target.symbol || "tất cả mã sẵn sàng") + " có thể tạo lệnh thật. Tiếp tục?")) return;
   requesting = true;
@@ -381,7 +954,8 @@ $("auto").onclick = async () => {
 };
 
 $("estop").onclick = async () => {
-  const next = !state.estop;
+  // Never unlock based on a snapshot from before a disconnect.
+  const next = !connected || !state.estop;
   const msg = next
     ? "KÍCH HOẠT EMERGENCY STOP? Mọi đường đặt/sửa/đóng lệnh sẽ bị khóa ngay lập tức (cả backend)."
     : "MỞ KHÓA emergency stop? Cho phép giao dịch trở lại (các công tắc tự động vẫn đang TẮT).";
@@ -401,12 +975,113 @@ $("auto-pm").onclick = async () => {
 };
 
 poll();
-setInterval(poll, 3000);
+setInterval(() => { if (!activePoll) void poll(); }, 3000);
 
-// Model config form: agent list arrives from the server in the page's own script tag below.
+// The browser never supplies a provider URL or key to the 8795 profile.
+let fullState = null, switchingModel = false, refreshingModels = false;
+const choice = $('full-choice'), saveFull = $('full-save'), refreshFull = $('full-refresh');
+const catalogNotes = {
+  unloaded:'Bấm Tải model từ ViLao để xem danh sách.', loading:'Đang tải danh sách ViLao…',
+  expired:'Danh sách đã hết hạn. Hãy tải lại.', failed:'Không tải được danh sách ViLao. Kiểm tra kết nối và quyền của key.'
+};
+const modelLocks = {
+  pause:'Desk chưa tạm dừng', analysis:'đang phân tích', auto:'đang bật tự động đặt lệnh',
+  management:'đang bật AI tự quản vị thế', emergency:'đang dừng khẩn cấp', positions:'còn vị thế mở',
+  uncertain:'chưa rõ kết quả lệnh', stopping:'Desk đang dừng', writing:'đang xử lý lệnh',
+  review:'đang đánh giá LIMIT', managing:'đang đánh giá vị thế', orderLock:'còn khóa xác minh lệnh',
+  limit:'còn LIMIT hoặc nhật ký LIMIT cần xác minh', stale:'chưa xác minh được vị thế trong 25 giây qua'
+};
+let fullIds = new Set();
+function updateFullButton() {
+  const info = fullState;
+  if (!connected || !info) {
+    choice.disabled = saveFull.disabled = refreshFull.disabled = true;
+    return;
+  }
+  const loading = refreshingModels || info.catalog === 'loading';
+  refreshFull.disabled = loading || switchingModel || !info.catalog || info.catalog === 'fixed';
+  const catalogNote = loading ? catalogNotes.loading : catalogNotes[info.catalog];
+  choice.disabled = !!catalogNote || !fullIds.size;
+  const reasons = [];
+  if (switchingModel) reasons.push('đang xác nhận thay đổi');
+  if (catalogNote) reasons.push(catalogNote);
+  else if (fullIds.size <= Number(fullIds.has(info.current))) reasons.push('không có model thay thế');
+  if (!state.paused) reasons.push(modelLocks.pause);
+  if (state.analyzing !== false) reasons.push(state.analyzing ? modelLocks.analysis : 'chưa rõ trạng thái phân tích');
+  if (state.auto) reasons.push(modelLocks.auto);
+  if (state.autoPm) reasons.push(modelLocks.management);
+  if (state.estop) reasons.push(modelLocks.emergency);
+  if (state.positions.length) reasons.push(modelLocks.positions);
+  const serverReason = modelLocks[info.lockReason];
+  if (serverReason && !reasons.includes(serverReason)) reasons.push(serverReason);
+  if (info.ready !== true && !reasons.length) reasons.push('Desk chưa xác nhận an toàn (lệnh, LIMIT hoặc dữ liệu vị thế)');
+  if (!reasons.length && (!fullIds.has(choice.value) || choice.value === info.current)) reasons.push('chọn model khác để áp dụng');
+  saveFull.disabled = reasons.length > 0;
+  const note = (choice.disabled ? '' : fullIds.size+' model · ') + (saveFull.disabled
+    ? 'Khóa áp dụng: '+reasons.join(' · ') : 'Chỉ đổi trong phiên này. Kiểm tra hỗ trợ công cụ và chi phí trước khi đổi.');
+  if ($('full-note').textContent !== note) $('full-note').textContent = note;
+}
+function renderFullModel(info) {
+  if (info && fullState && info.revision < fullState.revision) { updateFullButton(); return; }
+  $('full-panel').hidden = !info;
+  if (!info || !fullState || info.revision !== fullState.revision) {
+    fullIds = new Set(info?.choices);
+    choice.innerHTML = info ? '<option value="">Chọn model…</option>'+info.choices.map(id => '<option>'+esc(id)+'</option>').join('') : '';
+    choice.value = info && fullIds.has(info.current) ? info.current : '';
+    $('full-current').textContent = info?.current ?? '';
+    $('full-result').textContent = $('full-note').textContent = '';
+  }
+  fullState = info;
+  updateFullButton();
+}
+async function fullRequest(path, body) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    return await api(path, body, controller.signal);
+  } catch (error) {
+    // A timed-out POST may have succeeded. Supersede any pre-action poll;
+    // never replay the POST or unlock against a cached snapshot.
+    await poll();
+    throw error;
+  } finally { clearTimeout(timer); }
+}
+refreshFull.onclick = async () => {
+  if (refreshFull.disabled || !fullState || !connected) return;
+  refreshingModels = true;
+  updateFullButton();
+  $('full-result').textContent = 'Đang tải…';
+  try {
+    const info = await fullRequest('/api/full-model/refresh',{revision:fullState.revision});
+    if (connected && fullState) renderFullModel(info);
+    $('full-result').textContent = '';
+  } catch { $('full-result').textContent = 'Chưa nhận được danh sách. Vui lòng tải lại.'; }
+  finally { refreshingModels = false; updateFullButton(); }
+};
+choice.onchange = updateFullButton;
+saveFull.onclick = async () => {
+  updateFullButton();
+  if (saveFull.disabled) return;
+  const model = choice.value, revision = fullState.revision;
+  if (!confirm('Đổi Main và cả 8 chuyên gia sang '+model+' cho phiên này? Chi phí có thể thay đổi.')) return;
+  switchingModel = true;
+  updateFullButton();
+  try {
+    const info = await fullRequest('/api/full-model',{model,revision});
+    if (connected && fullState && info.current === model && info.revision === revision+1 && info.revision >= fullState.revision) {
+      renderFullModel(info);
+      $('full-result').textContent = 'Đã đổi cho Main + 8. Desk không tự bật Auto.';
+    }
+  } catch { $('full-result').textContent = 'Chưa xác nhận thay đổi. Kiểm tra model đang dùng trước khi thử lại.'; }
+  finally { switchingModel = false; updateFullButton(); }
+};
+
+// Standard Desk supports both bulk fill and individual overrides.
 const AGENTS = ["main","fx-trend-analyst","fx-technical-analyst","fx-macro-analyst","fx-sentiment-analyst","fx-bull-researcher","fx-bear-researcher","fx-trader-agent","fx-risk-challenger"];
 const wrap = $("mc-models");
-(function initModelForm() {
+let modelFormReady = false;
+function initModelForm() {
+  modelFormReady = true;
   wrap.innerHTML = AGENTS.map((a) =>
     '<label class="muted" style="display:flex;flex-direction:column;gap:4px;font-size:13px">' + esc(a)
     + '<input data-agent="' + esc(a) + '" placeholder="model id (vd occ/, mx/)"></label>'
@@ -414,9 +1089,17 @@ const wrap = $("mc-models");
   fetch("/api/model-config").then((r) => r.json()).then((c) => {
     $("mc-keystate").textContent = c.hasApiKey ? "(key đã đặt)" : "(chưa có key riêng)";
   }).catch(() => {});
-})();
+}
 
+$('mc-fill').onclick = () => {
+  if (!connected || state.session) return;
+  const model = $('mc-full').value.trim();
+  if (!model) { $('mc-result').textContent = 'Nhập ID model chung trước.'; return; }
+  for (const input of wrap.querySelectorAll('input[data-agent]')) input.value = model;
+  $('mc-result').textContent = 'Đã điền Main và 8 chuyên gia. Bấm Lưu cấu hình model để áp dụng.';
+};
 $("mc-save").onclick = async () => {
+  if (!connected || state.session) return;
   const models = {};
   for (const input of wrap.querySelectorAll("input[data-agent]")) {
     if (input.value.trim()) models[input.getAttribute("data-agent")] = input.value.trim();
@@ -447,7 +1130,14 @@ export type WebDeps = {
   runner: ForexDeskRunner;
   worker?: () => { lastPollAt: string | null; pollSeconds: number; usage: unknown; events: string[] };
   queue: Pick<OrderQueue, "snapshot" | "dismiss" | "clear">;
-  live?: { session: string; status(): string; blocked(): boolean; managementStatus?(): string; limitStatus?(): string; liveLimits?: boolean };
+  live?: { session: string; status(): string; blocked(): boolean; managementStatus?(): string; limitStatus?(): string; liveLimits?: boolean;
+    capital?(): Record<string, unknown> | null;
+    fullModel?: {
+      status(): { current: string; choices: string[]; revision: number; ready: boolean; catalog?: string; lockReason?: string };
+      refresh?(revision: number): Promise<boolean>;
+      select(model: string, revision: number): boolean;
+    };
+  };
   controller: {
     snapshot(): { autoEntry: boolean; autoPositionManagement: boolean; emergencyStop: boolean };
     setAutoEntry(on: boolean): boolean;
@@ -501,7 +1191,7 @@ async function handle(
     const host = req.headers.host;
     if (!host || !["127.0.0.1:8795", "localhost:8795"].includes(host) || (req.method === "POST" &&
         (req.headers.origin !== `http://${host}` || req.headers["x-desk-session"] !== deps.live.session ||
-         !["/api/auto-trade", "/api/emergency-stop", "/api/toggle", "/api/analyze-now", "/api/position-mgmt"].includes(url.pathname)))) {
+         !["/api/auto-trade", "/api/emergency-stop", "/api/toggle", "/api/analyze-now", "/api/position-mgmt", "/api/full-model", "/api/full-model/refresh"].includes(url.pathname)))) {
       res.writeHead(403).end("Local live Desk session required");
       return;
     }
@@ -536,8 +1226,10 @@ async function handle(
       uiOnlyRoutes: deps.uiOnlyRoutes,
       liveSession: deps.live?.session, liveStatus: deps.live?.status(), limitStatus: deps.live?.limitStatus?.(),
       liveLimits: deps.live?.liveLimits === true,
+      fullModel: deps.live?.fullModel?.status(),
       managementAvailable: !!deps.live?.managementStatus,
       managementStatus: deps.live?.managementStatus?.(),
+      capital: deps.live?.capital?.() ?? null,
       worker: deps.worker?.(),
       paused: deps.runner.paused,
       analyzing: deps.runner.analyzing,
@@ -635,6 +1327,34 @@ async function handle(
     const body = (await readBody(req)) as { id?: string };
     const removed = deps.queue.dismiss(String(body.id ?? ""));
     res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ removed }));
+    return;
+  }
+  if (req.method === "POST" && url.pathname === "/api/full-model/refresh") {
+    const pool = deps.live?.fullModel;
+    if (!pool?.refresh) { res.writeHead(403).end(); return; }
+    const body = await readBody(req) as { revision?: number };
+    if (typeof body?.revision !== 'number' || !Number.isSafeInteger(body.revision) || Object.keys(body).length !== 1) {
+      res.writeHead(400).end(); return;
+    }
+    if (!await pool.refresh(body.revision)) { res.writeHead(409).end(); return; }
+    res.writeHead(200, { 'content-type':'application/json' }).end(JSON.stringify(pool.status()));
+    return;
+  }
+  if (req.method === "POST" && url.pathname === "/api/full-model") {
+    const pool = deps.live?.fullModel;
+    if (!pool) { res.writeHead(403).end(); return; }
+    const body = await readBody(req) as { model?: string; revision?: number };
+    if (!body || typeof body.model !== 'string' || typeof body.revision !== 'number' ||
+        !Number.isSafeInteger(body.revision) || Object.keys(body).length !== 2) {
+      res.writeHead(400).end(); return;
+    }
+    const flags = deps.controller.snapshot();
+    if (!deps.runner.paused || deps.runner.analyzing || flags.autoEntry || flags.autoPositionManagement ||
+        flags.emergencyStop || !pool.select(body.model, body.revision)) {
+      res.writeHead(409).end('Không thể đổi model. Kiểm tra trạng thái Desk và tải lại.'); return;
+    }
+    log('web: changed model for Main + 8');
+    res.writeHead(200, { 'content-type':'application/json' }).end(JSON.stringify(pool.status()));
     return;
   }
   if (req.method === "POST" && url.pathname === "/api/model-config") {

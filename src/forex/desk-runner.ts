@@ -13,11 +13,12 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type { AiBudgetGuard, AiUsage } from "./ai-budget.js";
-import { BalancedAnalysisGate } from "./balanced-policy.js";
+import { BalancedAnalysisGate, type AnalysisGateOptions } from "./balanced-policy.js";
 import { limitInstructions, matchesTrader, proposalInstructions, readDecision, triggerConfirmed, type AiDecision } from "./entry-contract.js";
 export type { AiDecision } from "./entry-contract.js";
 import { approvedSizing, freshTick, checkFinalQuote, contextSession, entryDistanceReason, validContext, type MarketContext } from "./market-context.js";
 import type { Mt5Caller } from "./mt5-tools.js";
+import { signalQuality } from "./signal-quality.js";
 
 type FeeCheck = { status: "OK" | "BLOCKED"; reason?: string; setting?: string; unit_confirmed?: boolean };
 type DisplayStatus = Decision | "DATA_HOLD" | "BLOCKED" | "WATCHLIST" | "CONDITIONAL";
@@ -61,6 +62,7 @@ export type DeskSignal = {
   ai: AiDecision | null;
   volume: number | null;
   riskEngine: unknown;
+  quality?: ReturnType<typeof signalQuality>;
   agentsConsulted: string[];
   missingAgents: string[];
   usage: AiUsage;
@@ -84,7 +86,10 @@ export type DeskEvent =
 
 type ReadyPoll = Extract<PollSymbolState, { ok: true }>;
 type AnalysisProgress = {
-  completed: number;
+  completedAgents: string[];
+  startedAt?: string;
+  analyzedH1Close?: string;
+  usage?: AiUsage;
   result?: { at: string; final: Decision; displayStatus: DisplayStatus; duplicate: boolean; dataReason?: string };
   failed?: boolean;
   failureReason?: string;
@@ -109,7 +114,7 @@ export type DeskDeps = {
   now?: () => number;
   /** Duplicate-signal window; defaults to the gate cooldown (60 min). */
   dedupMs?: number;
-  gate?: { cooldownMs?: number; maxCallsPerUtcDay?: number };
+  gate?: AnalysisGateOptions;
   /** Symbols that may be analyzed but must never reach an execution port. */
   watchOnly?: readonly string[];
   /** Continuous feeds can wait up to three minutes for a fresh poll, still one retry. */
@@ -283,6 +288,12 @@ export class ForexDeskRunner {
       if (s.h1_stale) reasons.push("H1 data stale (market closed or feed stalled)");
       if (!s.tick_fresh || !freshTick(s.tick_time_utc, this.now())) reasons.push("tick not fresh");
       if (!s.last_closed_h1_open_utc) reasons.push("no closed H1 candle");
+      else if (this.deps.gate?.syncToH1) {
+        const open = Date.parse(s.last_closed_h1_open_utc);
+        const baseline = this.baseline.get(symbol);
+        if (open % 3_600_000 !== 0 || open + 3_600_000 > this.now() ||
+            (baseline && open < Date.parse(baseline))) reasons.push("invalid closed H1 time");
+      }
       if (reasons.length) {
         this.dataHold(symbol, [...new Set(reasons)], at);
         continue;
@@ -296,7 +307,8 @@ export class ForexDeskRunner {
       this.ready.set(symbol, { at: Date.parse(at), state: s });
       if (this.running.has(symbol) || this.paused || this.controller.signal.aborted || this.feeIssue(s)) continue;
 
-      const h1 = s.last_closed_h1_open_utc as string;
+      const h1 = this.deps.gate?.syncToH1 ? new Date(s.last_closed_h1_open_utc!).toISOString()
+        : s.last_closed_h1_open_utc as string;
       const start = this.baseline.get(symbol);
       if (start === undefined && !this.deps.analyzeOnStart) {
         // The candle that is already closed at start-up is not new information. The gate is not
@@ -389,13 +401,22 @@ export class ForexDeskRunner {
   analysisStatus() {
     return this.symbols.map((symbol) => {
       const p = this.progress.get(symbol);
+      const dataIssue = this.dataIssue(symbol);
+      const open = this.ready.get(symbol)?.state.last_closed_h1_open_utc;
       return {
         symbol,
         ...(this.deps.watchOnly?.includes(symbol) ? { watchOnly: true } : {}),
-        dataIssue: this.dataIssue(symbol),
+        dataIssue,
+        ...(this.deps.gate?.syncToH1 ? {
+          analyzedH1Close: p?.analyzedH1Close ?? null,
+          nextH1Close: !dataIssue && open ? new Date(Date.parse(open) + 2 * 3_600_000).toISOString() : null,
+        } : {}),
         feeIssue: this.ready.has(symbol) ? this.feeIssue(this.ready.get(symbol)?.state) : null,
         running: this.running.has(symbol),
-        completed: p?.completed ?? 0,
+        completed: p?.completedAgents.length ?? 0,
+        completedAgents: [...(p?.completedAgents ?? [])],
+        startedAt: p?.startedAt ?? null,
+        usage: p?.usage ? { inputTokens: p.usage.inputTokens, outputTokens: p.usage.outputTokens } : null,
         total: this.deps.requiredAgents.length,
         failed: p?.failed ?? false,
         failureReason: p?.failureReason ?? null,
@@ -437,7 +458,7 @@ export class ForexDeskRunner {
 
   private launch(symbol: string, trigger: string, state: ReadyPoll, recovering = false): void {
     this.recovery.delete(symbol); // a manual run also supersedes any queued recovery
-    const progress: AnalysisProgress = { completed: 0 };
+    const progress: AnalysisProgress = { completedAgents: [] };
     this.progress.set(symbol, progress);
     this.pendingUsage++;
     const run = this.analyze(symbol, trigger, state, progress, recovering)
@@ -475,7 +496,7 @@ export class ForexDeskRunner {
     recovering: boolean,
   ): Promise<void> {
     const update = (agents: string[]) => {
-      progress.completed = this.deps.requiredAgents.filter((name) => agents.includes(name)).length;
+      progress.completedAgents = this.deps.requiredAgents.filter((name) => agents.includes(name));
     };
     const cycle_id = randomUUID();
     const permissions = this.deps.permissionVersion?.();
@@ -518,7 +539,15 @@ export class ForexDeskRunner {
         this.dataHold(symbol, [reason], at, "context");
         return;
       }
+      if (this.deps.gate?.syncToH1) {
+        const close = initial.regime.H1.as_of_utc;
+        if (Date.parse(close) !== Date.parse(state.last_closed_h1_open_utc!) + 3_600_000) {
+          return held("H1 changed between poll and analysis");
+        }
+        progress.analyzedH1Close = close;
+      }
       const at = this.iso();
+      progress.startedAt = at;
       this.deps.emit({ type: "analysis-started", at, symbol, trigger, cycle_id });
       result = await this.deps.analyze(
         deskPrompt(symbol, trigger, state, at) + (this.deps.limitOrders ? `\n${limitInstructions}` : ""),
@@ -538,6 +567,7 @@ export class ForexDeskRunner {
     }
     update(result.agents);
     this.deps.budget.record(result.usage);
+    progress.usage = result.usage;
     if (turn.signal.aborted) return held();
     progress.failed = result.status !== "completed";
     if (progress.failed) {
@@ -548,26 +578,42 @@ export class ForexDeskRunner {
       return;
     }
     const ai = parseFinalDecision(result.answer, symbol);
+    // Progress is a count, not proof: reject extra, repeated or substituted roles too.
+    const roster = this.deps.requiredAgents;
+    const completeTeam = roster.length === 8 && new Set(roster).size === 8 &&
+      result.agents.length === 8 && roster.every(name => result.agents.includes(name));
     let issue = session.issue(ai, result.challenger);
     const feeIssue = this.feeIssue(state) ?? this.feeIssue(this.ready.get(symbol)?.state);
     let issueReason = issue === "DATA_HOLD"
       ? session.dataReason() ?? "Dữ liệu MT5 bắt buộc không hợp lệ trong lúc phân tích."
       : session.rejectionReason(ai);
-    if (ai && ai.decision !== "HOLD" && ai.status === "READY_TO_EXECUTE" && issue !== "DATA_HOLD") {
+    if (!completeTeam && issue !== "DATA_HOLD") {
+      issue = "BLOCKED";
+      issueReason = "Cần đúng 8 chuyên gia, mỗi vai trò chỉ báo cáo một lần.";
+    } else if (ai && ai.decision !== "HOLD" && ai.status === "READY_TO_EXECUTE" && issue !== "DATA_HOLD") {
       if ((this.deps.limitOrders && !ai.order_type) || (!this.deps.limitOrders && ai.order_type === "LIMIT")) {
         issue = "BLOCKED";
         issueReason = "Thiếu loại lệnh hoặc Desk chưa cho phép LIMIT.";
       } else if (!matchesTrader(ai, result.traderReport)) {
         issue = "BLOCKED";
         issueReason = "Đề xuất không khớp báo cáo Trader.";
-      } else if (issue) issueReason ??= "Thiếu phê duyệt sizing hợp lệ của Risk Challenger cho đúng đề xuất.";
+      } else if (issue) {
+        issueReason ??= "Thiếu phê duyệt sizing hợp lệ của Risk Challenger cho đúng đề xuất.";
+      } else {
+        // Agreement alone is insufficient if the proposed prices contradict the direction.
+        const sign = ai.decision === "BUY" ? 1 : -1;
+        if (sign * (ai.entry - ai.stop_loss) <= 0 || ai.take_profit.some(tp => sign * (tp - ai.entry) <= 0)) {
+          issue = "BLOCKED";
+          issueReason = "Mức dừng lỗ hoặc chốt lời không phù hợp với hướng giao dịch.";
+        }
+      }
     }
     const interrupted = () =>
       permissions !== this.deps.permissionVersion?.() || this.paused || this.controller.signal.aborted;
     let quote: { asOf: number; expiresAt: number } | null = null;
+    let finalSnapshot: unknown;
     if (
-      !issue && !feeIssue && ai && ai.decision !== "HOLD" && ai.status === "READY_TO_EXECUTE" &&
-      progress.completed === this.deps.requiredAgents.length
+      !issue && !feeIssue && ai && ai.decision !== "HOLD" && ai.status === "READY_TO_EXECUTE" && completeTeam
     ) {
       // Retry only the read, never the agents, sizing, or an order. No cached fallback.
       let failure = "Không đọc được báo giá cuối từ bridge.";
@@ -591,6 +637,7 @@ export class ForexDeskRunner {
             issueReason = "Chưa xác nhận được điều kiện vào lệnh trên nến M15 đã đóng.";
             break;
           }
+          finalSnapshot = snapshot;
           quote = checked;
           break;
         }
@@ -631,6 +678,10 @@ export class ForexDeskRunner {
       signal.volume = null;
       signal.displayStatus = "BLOCKED";
       signal.reasons.push("Permissions changed or desk stopped during analysis; a fresh run is required");
+    }
+    // Attach diagnostics only after all vetoes. They cannot change approval, sizing or deduplication.
+    if (signal.final !== "HOLD" && ai && ai.decision !== "HOLD") {
+      signal.quality = signalQuality(initial, finalSnapshot, ai, signal.riskEngine, now);
     }
     const key = [
       signal.displayStatus,

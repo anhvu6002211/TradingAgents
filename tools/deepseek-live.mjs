@@ -2,7 +2,8 @@
 import { Engine } from '../.forex-desk/historical-smoke-hj1Cr2/snapshot/dist/engine/engine.js';
 import { ToolRegistry } from '../.forex-desk/historical-smoke-hj1Cr2/snapshot/dist/tools/index.js';
 import { DeskReports, deskResearch } from '../.forex-desk/historical-smoke-hj1Cr2/snapshot/dist/forex/desk-research.js';
-import { createForexCatalog, FOREX_AGENT_NAMES } from '../.forex-desk/deepseek-live-build/forex/catalog.js';
+import { createForexCatalog } from '../.forex-desk/deepseek-live-build/forex/catalog.js';
+import { DeskReview } from '../.forex-desk/deepseek-live-build/forex/desk-review.js';
 import { createMt5Tools } from '../.forex-desk/deepseek-live-build/forex/mt5-tools.js';
 import { createFxIndicatorTool } from '../.forex-desk/deepseek-live-build/forex/fx-indicators.js';
 import { createFxCalendarTool, createFxCotTool } from '../.forex-desk/deepseek-live-build/forex/fx-external-data.js';
@@ -33,8 +34,9 @@ function recoverSplitHold(answer, symbol) {
   return readDecision(candidate, symbol, 'FINAL_DECISION')?.decision === 'HOLD' ? candidate : answer;
 }
 
-export function deskAnalyzer(client, symbols, limits = false) {
+export function deskAnalyzer(sourceClient, symbols, limits = false) {
   return async function analyze(prompt, signal, progress, tools, review) {
+    const client = typeof sourceClient === 'function' ? sourceClient() : sourceClient;
     const symbol = review?.symbol ?? /^Read-only Forex desk run for ([A-Za-z0-9]+)\./.exec(prompt)?.[1];
     if (!symbol || !symbols.includes(symbol) || !tools) throw new Error('Invalid Desk symbol');
     const source = { async callTool(name, args, abort, run, id) {
@@ -81,22 +83,17 @@ export function deskAnalyzer(client, symbols, limits = false) {
       main:{name:'main',system:review?.main ?? 'Synthesize the eight reports. Follow the FINAL_DECISION contract exactly. Never place orders.',
         tools:['mt5_get_market_snapshot'],caps:{steps:30},researchPlan:deskResearch(symbol,reports)}});
     const turn = engine.ask(prompt,{signal});
-    const runs = new Map();
-    let traderReport, challenger;
+    const team = new DeskReview();
     for await (const envelope of turn.events) {
       reports.observe(envelope);
-      const {event,run} = envelope;
-      if (event.type === 'agent.started' && run) runs.set(run,event.agent);
-      if (event.type !== 'agent.completed' || !run) continue;
-      if (runs.get(run) === 'fx-trader-agent') traderReport = event.report;
-      if (runs.get(run) === 'fx-risk-challenger' && traderReport) challenger = {run,report:event.report};
-      progress?.(reports.summary().agents);
+      team.observe(envelope);
+      if (envelope.event.type === 'agent.completed') progress?.(team.summary().agents);
     }
     const outcome = await turn.outcome;
-    const {agents:completed, diagnostics} = reports.summary();
-    const status = diagnostics.length || completed.length !== FOREX_AGENT_NAMES.length ? 'failed' : outcome.status;
+    const {valid, ...evidence} = team.summary();
+    const status = reports.summary().diagnostics.length || !valid ? 'failed' : outcome.status;
     const answer = !review && status === 'completed' ? recoverSplitHold(outcome.answer, symbol) : outcome.answer;
-    return {agents:completed, traderReport, challenger, usage:outcome.usage, answer, status};
+    return {...evidence, usage:outcome.usage, answer, status};
   };
 
 }

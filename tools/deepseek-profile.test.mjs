@@ -8,19 +8,27 @@ import {Mt5McpClient} from '../.forex-desk/eth-check-build/forex/mt5-mcp-client.
 import {FOREX_AGENT_NAMES} from '../.forex-desk/eth-check-build/forex/catalog.js';
 import {contextFixture, snapshotFixture, ready, reportsFor, riskRun, sizeArgs, sized} from './forex-context-fixture.mjs';
 
+import {BalancedAnalysisGate} from '../.forex-desk/eth-check-build/forex/balanced-policy.js';
+
 const eth='ETHUSDc';
 const profile=liveAnalysis(dailyCountLimit('unlimited'));
-function setup({delay=false,missing=false,buy=false,auto=true,risk=10,exposed=false}={}) {
+function setup({delay=false,missing=false,buy=false,auto=true,risk=10,exposed=false,holdFirst,breakout=false,lagOnce=false}={}) {
   let now=Date.UTC(2026,0,6,1),armed=false,reads=0;
   const events=[],audit=[],orders=[];
   const mt5={async callTool(name,args){
     const iso=t=>new Date(t).toISOString();
     if(name==='mt5_poll_state') return {symbols:Object.fromEntries(args.symbols.map(s=>[s,
       missing && s===eth ? {ok:false,error:'unknown symbol'} : {ok:true,tick_fresh:true,tick_time_utc:iso(now),problems:[],h1_valid:true,h1_stale:false,
+        ...(breakout ? {bid:12,last_closed_h1_high:11,last_closed_h1_low:9} : {}),
         last_closed_h1_open_utc:iso(now-now%3600000-3600000),fee_check:{status:'OK',unit_confirmed:true}}]))};
     if(name==='mt5_get_market_context') {
       if(delay && args.symbol===eth && ++reads===1) now+=31_000;
-      return contextFixture(args.symbol,now);
+      const context=contextFixture(args.symbol,now);
+      if(lagOnce && args.symbol===eth){
+        lagOnce=false;
+        context.regime.H1.as_of_utc=iso(now-3600000);
+      }
+      return context;
     }
     if (buy && name==='mt5_get_market_snapshot') return snapshotFixture(args.symbol,now);
     if (buy && name==='mt5_get_open_positions') return {count:exposed?1:0,positions:exposed?[{}]:[],account_currency:'VNC',unknown_risk_count:0};
@@ -35,6 +43,7 @@ function setup({delay=false,missing=false,buy=false,auto=true,risk=10,exposed=fa
     emit:e=>events.push(e),budget:new AiBudgetGuard({maxRunsPerDay:Infinity,maxTokensPerDay:Infinity}),
     async analyze(prompt,signal,progress,tools){
       const symbol=/desk run for (\w+)\./.exec(prompt)[1];
+      if(holdFirst && symbol===eth){const first=holdFirst;holdFirst=null;await first();}
       if(buy && symbol===eth){
         const p={...ready(symbol),order_type:buy,take_profit:[12]};
         await tools.callTool('mt5_calculate_position_size',sizeArgs(p),signal,riskRun,p.proposal_id);
@@ -45,8 +54,70 @@ function setup({delay=false,missing=false,buy=false,auto=true,risk=10,exposed=fa
         answer:`FINAL_DECISION: ${JSON.stringify({symbol,decision:'HOLD'})}`};
     }},controller,e=>audit.push(e),port('MARKET'),port('LIMIT'));
   armed=auto;
-  return {events,audit,runner,orders,async poll(ms=0){now+=ms;await runner.pollOnce();await runner.idle();}};
+  const step = async (ms=0) => {now+=ms;await runner.pollOnce();};
+  return {events,audit,runner,orders,step,async poll(ms=0){await step(ms);await runner.idle();}};
 }
+
+test('H1 synchronization preserves setup cooldown, valid bar order, UTC cap and default policy',()=>{
+  const gate=new BalancedAnalysisGate(liveAnalysis(2).gate);
+  const legacy=new BalancedAnalysisGate();
+  const input=(hour,minute,setupFingerprint='')=>({
+    closedH1CandleTime:new Date(Date.UTC(2026,0,6,hour)).toISOString(),
+    nowMs:Date.UTC(2026,0,6,18,minute),setupFingerprint,
+  });
+  for(const g of [gate,legacy])assert.equal(g.shouldAnalyze(input(17,30)).analyze,true);
+  assert.equal(gate.shouldAnalyze(input(17,31,'above')).reason,'cooldown');
+  assert.equal(gate.shouldAnalyze(input(18,59)).reason,'invalid-candle-time');
+  assert.equal(gate.shouldAnalyze(input(16,59,'below')).reason,'invalid-candle-time');
+  assert.equal(legacy.shouldAnalyze(input(18,60)).reason,'cooldown');
+  assert.equal(gate.shouldAnalyze(input(18,60)).reason,'new-h1-candle');
+  const same=input(18,61);
+  same.closedH1CandleTime=same.closedH1CandleTime.replace('.000Z','Z');
+  assert.equal(gate.shouldAnalyze(same).reason,'no-new-information');
+  assert.equal(gate.shouldAnalyze(input(19,120)).reason,'daily-call-limit');
+  assert.equal(gate.shouldAnalyze(input(23,360)).callsToday,1);
+});
+const startsFor=(f,s)=>f.events.filter(e=>e.type==='analysis-started'&&e.symbol===s);
+test('all five: mid-hour breakout and manual request do not move the next H1 close',async()=>{
+  const f=setup({breakout:true,auto:false});
+  await f.poll(); // first valid poll sets the baseline
+  await f.poll(30*60000);
+  await f.poll(15*60000);
+  assert.equal(f.runner.analyzeNow({symbol:eth}).started,true);
+  await f.runner.idle();
+  await f.poll(15*60000+7000); // first valid poll after 02:00, not 02:30
+  await f.poll(10000);
+  for(const s of tradingSymbols){
+    const starts=startsFor(f,s);
+    assert.equal(starts.length,s===eth?3:2,s);
+    assert.equal(starts[0].at,'2026-01-06T01:30:00.000Z');
+    assert.equal(starts.at(-1).at,'2026-01-06T02:00:07.000Z');
+    assert.match(starts.at(-1).trigger,/new closed H1 candle/);
+    const m=f.runner.analysisStatus().find(m=>m.symbol===s);
+    assert.equal(m.analyzedH1Close,'2026-01-06T02:00:00.000Z');
+    assert.equal(m.nextH1Close,'2026-01-06T03:00:00.000Z');
+  }
+  assert.equal(f.orders.length,0);
+});
+test('poll and context must agree on H1 before AI; recovery runs only once',async()=>{
+  const f=setup({auto:false,lagOnce:true});
+  await f.poll();await f.poll(3600000);
+  assert.equal(startsFor(f,eth).length,0);
+  assert.ok(f.events.some(e=>e.symbol===eth && e.type==='recovery' && e.reason==='queued'));
+  await f.poll(10000);await f.poll(10000);
+  assert.equal(startsFor(f,eth).length,1);
+  assert.match(startsFor(f,eth)[0].trigger,/fresh analysis after data recovery/);
+});
+test('a busy symbol picks up the newest close once on the next poll, without overlap',async()=>{
+  const entered=Promise.withResolvers(),release=Promise.withResolvers();
+  const f=setup({auto:false,holdFirst:()=>{entered.resolve();return release.promise;}});
+  await f.poll();await f.step(90*60000);await entered.promise;
+  await f.step(30*60000);
+  assert.equal(startsFor(f,eth).length,1);
+  release.resolve();await f.runner.idle();await f.poll(10000);await f.poll(10000);
+  assert.equal(startsFor(f,eth).length,2);
+  assert.equal(startsFor(f,eth)[1].at,'2026-01-06T03:00:10.000Z');
+});
 
 test('all five symbols run on eight consecutive H1 closes in one UTC day; no sixth-run cap',async()=>{
   const f=setup();await f.poll();

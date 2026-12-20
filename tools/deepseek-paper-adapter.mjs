@@ -3,6 +3,7 @@ import { Engine } from '../.forex-desk/historical-smoke-hj1Cr2/snapshot/dist/eng
 import { ToolRegistry } from '../.forex-desk/historical-smoke-hj1Cr2/snapshot/dist/tools/index.js';
 import { DeskReports, deskResearch } from '../.forex-desk/historical-smoke-hj1Cr2/snapshot/dist/forex/desk-research.js';
 import { createForexCatalog } from '../.forex-desk/auto-entry-offline-build/forex/catalog.js';
+import { DeskReview } from '../.forex-desk/auto-entry-offline-build/forex/desk-review.js';
 import { createMt5Tools } from '../.forex-desk/auto-entry-offline-build/forex/mt5-tools.js';
 import { createPaperAutoDesk } from '../.forex-desk/auto-entry-offline-build/forex/auto-entry.js';
 
@@ -33,18 +34,15 @@ export function createDeepSeekRehearsal({ client, controller, audit, ...deps }) 
       main: { name: 'main', system: 'Synthesize the eight reports. Never place orders.',
         tools: ['mt5_get_market_snapshot'], caps: { steps: 30 }, researchPlan: deskResearch(symbol, reports) } });
     const turn = engine.ask(prompt, { signal });
-    const runs = new Map();
-    let traderReport, challenger;
+    const team = new DeskReview();
     for await (const envelope of turn.events) {
       reports.observe(envelope);
-      const { event, run } = envelope;
-      if (event.type === 'agent.started' && run) runs.set(run, event.agent);
-      if (event.type !== 'agent.completed' || !run) continue;
-      if (runs.get(run) === 'fx-trader-agent') traderReport = event.report;
-      if (runs.get(run) === 'fx-risk-challenger' && traderReport) challenger = { run, report: event.report };
-      progress?.(reports.summary().agents);
+      team.observe(envelope);
+      if (envelope.event.type === 'agent.completed') progress?.(team.summary().agents);
     }
     const { status, usage, answer } = await turn.outcome;
-    return { ...reports.summary(), traderReport, challenger, status, usage, answer };
+    const { valid, ...evidence } = team.summary();
+    const { diagnostics } = reports.summary();
+    return { ...evidence, diagnostics, status: valid && !diagnostics.length ? status : 'failed', usage, answer };
   }}, controller, 'VNC', audit);
 }

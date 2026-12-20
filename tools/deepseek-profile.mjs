@@ -2,7 +2,7 @@
 export const tradingSymbols = Object.freeze(['EURUSDc','GBPUSDc','XAUUSDc','BTCUSDc','ETHUSDc']);
 export function liveAnalysis(maxCallsPerUtcDay) {
   return {symbols:[...tradingSymbols], recoveryWindowMs:180_000,
-    gate:{maxCallsPerUtcDay}};
+    gate:{maxCallsPerUtcDay, syncToH1:true}};
 }
 
 // Diagnostics go to both the log and the UI. Never copy a broker/API exception or request text.
@@ -17,6 +17,27 @@ function dataCategory(reason) {
   if (/analysis interrupted/.test(reason)) return 'INTERRUPTED';
   return 'DATA_UNAVAILABLE';
 }
+// Throttle only the log sink. Tick age changes on every poll; the underlying
+// data hold, diagnostics, journal and recovery logic must still see each event.
+export function createDeskEventFormatter(now = Date.now) {
+  const stale = new Map();
+  return event => {
+    const line = formatDeskEvent(event);
+    const symbol = event.symbol;
+    if (event.type === 'data-ok') stale.delete(symbol);
+    if (event.type !== 'data-hold') return line;
+    const codes = event.reasons.map(dataCategory);
+    if (!codes.length || !codes.every(code => code === 'STALE_TICK' || code === 'H1_STALE')) {
+      stale.delete(symbol);
+      return line;
+    }
+    const previous = stale.get(symbol), at = now();
+    if (previous?.line === line && at >= previous.at && at - previous.at < 300_000) return null;
+    stale.set(symbol, {line, at});
+    return line;
+  };
+}
+
 export function formatDeskEvent(event) {
   const symbol = event.symbol ?? '';
   switch (event.type) {

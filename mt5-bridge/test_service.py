@@ -133,6 +133,27 @@ class ServiceTests(unittest.TestCase):
         snap = self.svc.market_snapshot("EURUSD")
         self.assertFalse(snap["analysis_allowed"])
 
+    @mock.patch.dict(os.environ, {"MT5_MAX_SPREAD_POINTS_EURUSD": "22"})
+    def test_poll_and_snapshot_agree_on_symbol_spread_limit_and_recovery(self):
+        for spread in (23, 22, 12):
+            with self.subTest(spread=spread):
+                self.fake.ticks["EURUSD"] = self.fake.make_tick(1.1, spread, age_s=1)
+                poll = self.svc.poll_state(["EURUSD"])["symbols"]["EURUSD"]
+                snap = self.svc.market_snapshot("EURUSD")
+                self.assertTrue(poll["tick_fresh"])
+                self.assertEqual(poll["problems"], snap["hold_reasons"])
+                self.assertEqual(not poll["problems"], spread <= 22)
+
+    def test_bad_quote_is_isolated_from_other_symbols(self):
+        for field, value in (("bid", float("nan")), ("ask", float("inf")), ("point", float("inf"))):
+            with self.subTest(field=field):
+                target = self.fake.symbols if field == "point" else self.fake.ticks
+                with mock.patch.object(target["EURUSD"], field, value):
+                    state = self.svc.poll_state(["EURUSD", "GBPUSD"])["symbols"]
+                    self.assertFalse(state["EURUSD"]["ok"])
+                    self.assertTrue(state["GBPUSD"]["ok"])
+                    self.assertFalse(state["GBPUSD"]["problems"])
+
     def test_poll_state(self):
         state = self.svc.poll_state(["EURUSD", "GBPUSD"])
         self.assertTrue(state["symbols"]["EURUSD"]["ok"])
@@ -237,6 +258,16 @@ class MetalCryptoTests(unittest.TestCase):
         self.assertEqual(self.svc.market_snapshot(symbol)['asset_class'], 'crypto')
         self.assertEqual(self.svc.poll_state()['symbols'][symbol]['fee_check']['status'], 'OK')
         self.assertFalse(self.fake.forbidden_calls)
+
+    def test_bitcoin_weekend_outage_is_not_an_fx_weekly_close(self):
+        # The fixture ends on Wednesday. Remove a full Sunday inside the H4 snapshot.
+        for symbol in ("BTCUSD", "EURUSD"):
+            rows = self.fake.rates[(symbol, self.fake.TIMEFRAME_H4)]
+            rows[:] = [row for row in rows if (row["time"] // 86400 + 3) % 7 != 6]
+            snap = self.svc.market_snapshot(symbol)
+            quality = snap["timeframes"]["H4"]["quality"]
+            self.assertEqual(quality["valid"], symbol == "EURUSD", quality)
+            self.assertEqual(snap["analysis_allowed"], symbol == "EURUSD", snap["hold_reasons"])
 
     def test_gold_and_bitcoin_snapshots_use_their_own_spread_limits(self):
         for symbol, limit in (("XAUUSD", 50), ("BTCUSD", 5000)):

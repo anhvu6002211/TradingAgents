@@ -1,6 +1,12 @@
 # Historical read-only by default. -Live selects the separate, initially OFF entry path.
 [CmdletBinding()]
-param([switch]$Live, [decimal]$CostsPerLotVnc, [switch]$LiveLimits)
+param([switch]$Live, [decimal]$CostsPerLotVnc, [switch]$LiveLimits, [string[]]$FullModels = @())
+# Optional filter on ViLao discovery. Omit to show all IDs returned for the configured key.
+if ($FullModels.Count -gt 0 -and -not $Live) { throw 'The historical read-only profile has a fixed model.' }
+if ($FullModels.Count -gt 11) { throw 'At most 11 additional models.' }
+foreach ($id in $FullModels) {
+    if ($id.Length -gt 120 -or $id -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.@-]*\z') { throw 'Expected provider/model IDs.' }
+}
 if ($LiveLimits -and -not $Live) { throw 'LiveLimits requires the explicit Live profile.' }
 if ($Live -and (-not $PSBoundParameters.ContainsKey('CostsPerLotVnc') -or $CostsPerLotVnc -lt 0)) {
     throw 'Specify -CostsPerLotVnc: conservative round-trip commission and fees per lot in VNC for all five trading symbols including ETHUSDc. Use 0 only if verified.'
@@ -47,6 +53,7 @@ $vars['TRADINGAGENTS_HOME'] = Join-Path $profile 'home'
 $vars['TRADINGAGENTS_SYNC'] = 'off'
 $vars['TRADINGAGENTS_BASE_URL'] = 'https://api.vilao.ai/v1'
 $vars['TRADINGAGENTS_MODEL'] = 'chib/deepseek-v4.1-flash'
+if ($FullModels.Count -gt 0) { $vars['DESK_FULL_MODELS'] = $FullModels -join ',' }
 $vars['FOREX_WEB_PORT'] = '8795'
 $vars['FOREX_AI_MAX_RUNS_PER_DAY'] = 'unlimited'
 $vars['FOREX_AI_MAX_TOKENS_PER_DAY'] = 'unlimited'
@@ -66,9 +73,11 @@ $vars['MT5_ALLOWED_SYMBOLS'] = $symbols -join ','
 foreach ($symbol in $symbols) { $vars['MT5_ESTIMATED_COSTS_PER_LOT_' + $symbol.ToUpperInvariant()] = '0' }
 if ($Live) {
     $entry = Join-Path $PSScriptRoot 'tools\deepseek-live-main.mjs'
-    $build = Join-Path $PSScriptRoot '.forex-desk\deepseek-live-build\forex\auto-entry.js'
-    if (-not (Test-Path -LiteralPath $build -PathType Leaf)) {
-        throw 'Missing live build. Run: .\node_modules\.bin\tsc.cmd -p tsconfig.build.json --outDir .forex-desk/deepseek-live-build --noEmitOnError'
+    $build = Join-Path $PSScriptRoot '.forex-desk\deepseek-live-build\forex'
+    foreach ($module in @('auto-entry.js', 'desk-review.js')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $build $module) -PathType Leaf)) {
+            throw "Missing live build module: $module. Rebuild before starting: .\node_modules\.bin\tsc.cmd -p tsconfig.build.json --outDir .forex-desk/deepseek-live-build --noEmitOnError"
+        }
     }
     $start.Arguments = '"' + $entry + '" --live'
     if ($LiveLimits) {

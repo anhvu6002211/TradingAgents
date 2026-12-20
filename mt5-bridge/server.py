@@ -36,8 +36,11 @@ def mt5_health_check() -> dict:
 
 
 @mcp.tool()
-def mt5_get_account_snapshot() -> dict:
-    """Balance, equity, margin, free margin, margin level and account currency. Read-only."""
+def mt5_get_account_snapshot(capital_only: bool = False) -> dict:
+    """Read-only snapshot. Optional Desk summary returns aggregates only, never individual deals."""
+    if capital_only:
+        from capital_summary import capital_snapshot
+        return capital_snapshot(service) or {}
     return service.account_snapshot()
 
 

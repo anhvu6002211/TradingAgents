@@ -15,6 +15,13 @@ export type BalancedAnalysisDecision =
       callsToday: number;
     };
 
+export type AnalysisGateOptions = {
+  cooldownMs?: number;
+  maxCallsPerUtcDay?: number;
+  /** Prioritize a strictly newer, closed H1 over the rolling setup cooldown. */
+  syncToH1?: boolean;
+};
+
 export const BALANCED_POLICY_DEFAULTS = {
   pollIntervalMs: 10_000,
   cooldownMs: 60 * 60 * 1000,
@@ -34,12 +41,7 @@ export class BalancedAnalysisGate {
   private currentUtcDay: string | undefined;
   private callsToday = 0;
 
-  constructor(
-    private readonly options: {
-      cooldownMs?: number;
-      maxCallsPerUtcDay?: number;
-    } = {},
-  ) {}
+  constructor(private readonly options: AnalysisGateOptions = {}) {}
 
   shouldAnalyze(input: BalancedAnalysisInput, recovery = false): BalancedAnalysisDecision {
     const now = input.nowMs ?? Date.now();
@@ -55,7 +57,15 @@ export class BalancedAnalysisGate {
     }
 
     const setup = input.setupFingerprint?.trim() ?? "";
-    const newCandle = input.closedH1CandleTime !== this.lastH1CandleTime;
+    const previous = this.lastH1CandleTime === undefined ? undefined : Date.parse(this.lastH1CandleTime);
+    // MT5 identifies each closed bar by its OPEN time. Never advance on an
+    // unfinished bar, a backwards feed or a different spelling of the same instant.
+    if (this.options.syncToH1 && (candleTime + 3_600_000 > now || candleTime % 3_600_000 !== 0 ||
+        (previous !== undefined && candleTime < previous))) {
+      return { analyze: false, reason: "invalid-candle-time", callsToday: this.callsToday };
+    }
+    const newCandle = this.options.syncToH1 ? previous === undefined || candleTime > previous
+      : input.closedH1CandleTime !== this.lastH1CandleTime;
     const changedSetup = setup.length > 0 && setup !== this.lastSetupFingerprint;
     if (!recovery && !newCandle && !changedSetup) {
       return { analyze: false, reason: "no-new-information", callsToday: this.callsToday };
@@ -69,7 +79,8 @@ export class BalancedAnalysisGate {
     // A one-use recovery reservation replaces the normal cooldown, never the daily cap.
     const cooldown = recovery ? BALANCED_POLICY_DEFAULTS.pollIntervalMs
       : this.options.cooldownMs ?? BALANCED_POLICY_DEFAULTS.cooldownMs;
-    if (this.lastAnalysisAt !== undefined && now - this.lastAnalysisAt < cooldown) {
+    const freshClose = this.options.syncToH1 && newCandle && !recovery;
+    if (!freshClose && this.lastAnalysisAt !== undefined && now - this.lastAnalysisAt < cooldown) {
       return { analyze: false, reason: "cooldown", callsToday: this.callsToday };
     }
 

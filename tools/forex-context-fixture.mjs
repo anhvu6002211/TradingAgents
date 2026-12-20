@@ -52,3 +52,15 @@ export const sized = (args, now) => ({
   ...args, decision: "RISK_APPROVED", approved: true, volume: 0.1, reasons: [], checks: [{ passed: true }],
   as_of_utc: new Date(now).toISOString(), tick: { fresh: true, time_utc: new Date(now).toISOString(), age_seconds: 0 },
 });
+
+// Include fields the journal must discard, alongside the evidence needed for replay.
+export function replaySignal(symbol, time, cycle_id) {
+  const at = new Date(time).toISOString();
+  const ai = {...ready(symbol), order_type:'MARKET', take_profit:[12]};
+  const riskEngine = {...sized(sizeArgs(ai),time), account_currency:'USC', config:{costs_per_lot:5,costs_currency:'USC',other:'omit'},
+    loss_per_lot:125, stressed_stop_price:8.75, buffer_points:25, stop_distance_points:100,
+    balance:123456, checks:[{passed:true,detail:'omit'}]};
+  const quality = {asOf:{H4:at,H1:at,M15:at}, regimes:{H4:'TRENDING_UP',H1:'TRENDING_UP',M15:'TRENDING_UP'},
+    breaks:{H1:'NONE',M15:'NONE'}, flags:['omit']};
+  return {symbol, cycle_id, at, final:'BUY', displayStatus:'BUY', proposal_id:ai.proposal_id, ai, riskEngine, quality, answer:'omit'};
+}

@@ -74,6 +74,30 @@ class CandleTests(unittest.TestCase):
         self.assertEqual(q["weekend_gaps"], 1)
         self.assertTrue(q["valid"], q)
 
+    def test_weekend_gap_is_missing_when_not_allowed(self):
+        friday_close = int(datetime(2026, 12, 4, 21, 0, tzinfo=timezone.utc).timestamp())
+        monday = int(datetime(2026, 12, 6, 22, 0, tzinfo=timezone.utc).timestamp())  # Sunday 22:00 UTC open
+        before = make_rates(last_closed_open_utc=friday_close - 3600, timeframe_s=3600, count=10, include_forming=False)
+        after = make_rates(last_closed_open_utc=monday + 5 * 3600, timeframe_s=3600, count=6, include_forming=False)
+        _, q = build_candles(before + after, timeframe="H1", offset_seconds=SERVER_OFFSET,
+                             now_utc=monday + 6 * 3600 + 30, allow_weekend_gap=False,
+                             max_session_break_seconds=7200)
+        self.assertEqual(q["weekend_gaps"], 0)
+        self.assertGreater(q["missing_bars_intraweek"], 0)
+        self.assertFalse(q["valid"])
+
+    def test_bad_tick_volume_or_fractional_timestamp_is_invalid(self):
+        base = make_rates(last_closed_open_utc=last_open(NOW_UTC, 3600), timeframe_s=3600, count=12,
+                          include_forming=False)
+        cases = [("tick_volume", -1), ("tick_volume", 0.5), ("tick_volume", float("inf")),
+                 ("time", base[5]["time"] + 0.5)]
+        for key, value in cases:
+            with self.subTest(key=key, value=value):
+                rows = [dict(r) for r in base]
+                rows[5][key] = value
+                _, q = candles("H1", rows)
+                self.assertFalse(q["valid"], q)
+
     def test_short_daily_break_allowed_only_when_configured(self):
         rows = make_rates(last_closed_open_utc=last_open(NOW_UTC, 900), timeframe_s=900, count=40)
         del rows[20:24]  # one hour missing, like gold's daily close

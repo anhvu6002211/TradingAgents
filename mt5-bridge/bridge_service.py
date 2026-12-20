@@ -13,7 +13,7 @@ from typing import Any
 from analysis_clock import AnalysisClock, MAX_LEAD
 from market_analysis import InvalidData, build as build_market_context, compact_market_context, detect
 from market_analysis.quality import number, read_bars, timestamp, utc
-from market_data import FUTURE_TICK_PROBLEM, TIMEFRAME_SECONDS, build_candles, build_tick, iso_utc
+from market_data import FUTURE_TICK_PROBLEM, TIMEFRAME_SECONDS, build_candles, build_tick, iso_utc, quote_fields
 from mt5_connection import ACCOUNT_TRADE_MODES, Mt5Connection
 from risk_engine import RiskConfig, RiskConfigError, evaluate_trade_proposal
 from symbols import allowed_symbols, asset_class, describe_specs, require_allowed, validate_symbol_name
@@ -160,8 +160,7 @@ class Mt5Service:
         now = self.clock()
         if offset is None:
             return {"symbol": symbol, "source": SOURCE, "as_of_utc": iso_utc(now),
-                    "bid": float(tick.bid), "ask": float(tick.ask), "fresh": False,
-                    "spread_points": round((tick.ask - tick.bid) / info.point) if info.point else None,
+                    **quote_fields(tick, float(info.point)), "fresh": False,
                     "problems": [offset_source], "server_utc_offset_source": offset_source}
         config = self._risk_config(symbol, info.point)
         result = build_tick(tick, point=float(info.point), offset_seconds=offset, now_utc=now,
@@ -189,7 +188,7 @@ class Mt5Service:
                 return self.tick(symbol, retry_future=False)
         return {"symbol": symbol, "source": SOURCE, "as_of_utc": iso_utc(now),
                 "server_utc_offset_hours": offset / 3600, "server_utc_offset_source": offset_source,
-                **result}
+                "max_spread_points": config.max_spread_points, **result}
 
     def closed_candles(self, symbol: str, timeframe: str, count: int = 200) -> dict[str, Any]:
         if timeframe not in TIMEFRAME_SECONDS:
@@ -199,24 +198,25 @@ class Mt5Service:
         mt5, _ = self._symbol(symbol)
         offset, offset_source = self._offset(symbol)
         now = self.clock()
-        session_break = SESSION_BREAK_SECONDS.get(asset_class(symbol), 0)
+        market = asset_class(symbol)
+        session_break = SESSION_BREAK_SECONDS.get(market, 0)
         tf_const = {"H4": mt5.TIMEFRAME_H4, "H1": mt5.TIMEFRAME_H1, "M15": mt5.TIMEFRAME_M15}[timeframe]
         # Position 0 is the forming bar: request from position 1, then re-check closure by time.
         rates = mt5.copy_rates_from_pos(symbol, tf_const, 1, int(count))
         if rates is None:
             raise RuntimeError(f"MT5 returned no {timeframe} history for {symbol}: {mt5.last_error()}")
+        candles, quality = build_candles(
+            rates, timeframe=timeframe, offset_seconds=offset if offset is not None else 0,
+            now_utc=now if offset is not None else now + 14 * 3600,
+            max_session_break_seconds=session_break, allow_weekend_gap=market != "crypto",
+        )
         if offset is None:
             # Without a trustworthy clock the candles cannot be dated or checked for staleness.
-            candles, quality = build_candles(rates, timeframe=timeframe, offset_seconds=0, now_utc=now + 14 * 3600,
-                                             max_session_break_seconds=session_break)
             quality["valid"] = False
             quality["stale"] = True
             quality["errors"].append(f"server time offset unknown: {offset_source}")
             for c in candles:
                 c["time_server"] = c.pop("time_utc")
-        else:
-            candles, quality = build_candles(rates, timeframe=timeframe, offset_seconds=offset, now_utc=now,
-                                             max_session_break_seconds=session_break)
         return {"symbol": symbol, "timeframe": timeframe, "source": SOURCE,
                 "as_of_utc": iso_utc(now), "server_utc_offset_hours": None if offset is None else offset / 3600,
                 "server_utc_offset_source": offset_source, "quality": quality,
@@ -429,6 +429,12 @@ class Mt5Service:
                 h1 = self.closed_candles(symbol, "H1", 10)
                 tick = self.tick(symbol, retry_future=True, analysis_clock=analysis_clock)
                 last = h1["candles"][-1] if h1["candles"] else {}
+                problems = [*h1["quality"]["errors"], *(tick.get("problems") or [])]
+                # Freshness and cost are independent. Use the same symbol-specific limit as the snapshot.
+                if tick.get("fresh"):
+                    spread, limit = tick["spread_points"], tick["max_spread_points"]
+                    if spread > limit:
+                        problems.append(f"spread {spread} points exceeds limit {limit:g}")
                 out[symbol] = {
                     "ok": True, "fee_check": fee,
                     "last_closed_h1_open_utc": h1["quality"]["last_closed_open_utc"],
@@ -436,7 +442,7 @@ class Mt5Service:
                     "h1_valid": h1["quality"]["valid"], "h1_stale": h1["quality"]["stale"],
                     "tick_fresh": bool(tick.get("fresh")), "spread_points": tick.get("spread_points"),
                     "bid": tick.get("bid"), "ask": tick.get("ask"), "tick_time_utc": tick.get("time_utc"),
-                    "problems": [*h1["quality"]["errors"], *(tick.get("problems") or [])],
+                    "problems": problems,
                 }
             except Exception as exc:  # noqa: BLE001 - report, never fabricate
                 out[symbol] = {"ok": False, "error": str(exc)}

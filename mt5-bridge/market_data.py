@@ -3,7 +3,7 @@
 Rules:
 - Only candles whose period has fully elapsed (open_utc + timeframe <= now) are returned.
 - Duplicate, out-of-order, misaligned or non-finite/inconsistent OHLC rows are errors.
-- Missing bars inside the trading week are counted; weekend gaps are expected and only counted.
+- Missing bars are counted; only markets with a weekly close can exempt weekend gaps.
 - A series whose newest closed candle is older than one period (+ grace) is stale.
 """
 from __future__ import annotations
@@ -30,7 +30,17 @@ def _field(row: Any, name: str) -> Any:
 
 
 def _num(value: Any) -> float:
-    return float(value.item() if hasattr(value, "item") else value)
+    value = value.item() if hasattr(value, "item") else value
+    if type(value) not in (int, float):
+        raise ValueError("expected a numeric rate field")
+    return float(value)
+
+
+def _count(value: Any) -> int:
+    n = _num(value)
+    if not n.is_integer() or not 0 <= n <= 2**53 - 1:
+        raise ValueError("expected a non-negative safe integer")
+    return int(n)
 
 
 def _spans_weekend(start_server_ts: int, end_server_ts: int) -> bool:
@@ -51,6 +61,7 @@ def build_candles(
     offset_seconds: int,
     now_utc: float,
     max_session_break_seconds: int = 0,
+    allow_weekend_gap: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Normalise MT5 rates rows into closed UTC candles plus a quality report.
 
@@ -69,6 +80,8 @@ def build_candles(
     out_of_order = 0
     misaligned = 0
     bad_ohlc = 0
+    bad_volume = 0
+    bad_time = 0
     missing_intraweek = 0
     weekend_gaps = 0
     session_breaks = 0
@@ -77,16 +90,24 @@ def build_candles(
 
     for row in list(rows) if rows is not None else []:
         try:
-            server_ts = int(_num(_field(row, "time")))
+            server_ts = _count(_field(row, "time"))
+        except (TypeError, ValueError, AttributeError, OverflowError):
+            bad_time += 1
+            continue
+        try:
             o, h, l, c = (_num(_field(row, k)) for k in ("open", "high", "low", "close"))
-            tick_volume = int(_num(_field(row, "tick_volume")))
-        except (TypeError, ValueError, AttributeError):
+        except (TypeError, ValueError, AttributeError, OverflowError):
             bad_ohlc += 1
             continue
         try:
-            spread = int(_num(_field(row, "spread")))
-        except (TypeError, ValueError, AttributeError):
-            spread = None
+            tick_volume = _count(_field(row, "tick_volume"))
+        except (TypeError, ValueError, AttributeError, OverflowError):
+            bad_volume += 1
+            continue
+        try:
+            spread = _count(_field(row, "spread"))
+        except (TypeError, ValueError, AttributeError, OverflowError):
+            spread = None  # optional historical field, never substitute a zero spread
         utc_ts = server_ts - offset_seconds
         if server_ts <= 0 or utc_ts > now_utc + 60:
             errors.append(f"invalid timestamp {server_ts}")
@@ -109,7 +130,7 @@ def build_candles(
             gap = server_ts - previous_server_ts
             if gap > tf:
                 missing = gap // tf - 1
-                if _spans_weekend(previous_server_ts, server_ts):
+                if allow_weekend_gap and _spans_weekend(previous_server_ts, server_ts):
                     weekend_gaps += 1
                 elif gap - tf <= max_session_break_seconds:
                     session_breaks += 1
@@ -131,6 +152,10 @@ def build_candles(
         errors.append(f"{out_of_order} out-of-order candle(s)")
     if misaligned:
         errors.append(f"{misaligned} candle(s) not aligned to the {timeframe} grid")
+    if bad_time:
+        errors.append(f"{bad_time} candle(s) with invalid timestamp")
+    if bad_volume:
+        errors.append(f"{bad_volume} candle(s) with invalid tick volume")
     if bad_ohlc:
         errors.append(f"{bad_ohlc} candle(s) with invalid OHLC values")
     if not candles:
@@ -171,10 +196,23 @@ def build_candles(
     return candles, quality
 
 
+def quote_fields(tick: Any, point: float) -> dict[str, Any]:
+    """Validate numeric fields even when the broker clock cannot be resolved."""
+    bid, ask = _num(tick.bid), _num(tick.ask)
+    if not math.isfinite(bid) or not math.isfinite(ask):
+        raise ValueError("invalid bid/ask")
+    if not math.isfinite(point) or point <= 0:
+        raise ValueError("invalid symbol point")
+    points = (ask - bid) / point
+    if not math.isfinite(points):
+        raise ValueError("invalid spread")
+    return {"bid": bid, "ask": ask, "spread_points": round(points)}
+
+
 def build_tick(tick: Any, *, point: float, offset_seconds: int, now_utc: float, max_age_s: float) -> dict[str, Any]:
     """Normalise a symbol_info_tick() result and judge freshness."""
-    bid = float(tick.bid)
-    ask = float(tick.ask)
+    quote = quote_fields(tick, point)
+    bid, ask = quote["bid"], quote["ask"]
     # MT5 time_msc includes the fraction that integer time discards.
     millis = getattr(tick, "time_msc", None)
     utc_ts = (millis / 1000 if millis is not None else tick.time) - offset_seconds
@@ -192,9 +230,8 @@ def build_tick(tick: Any, *, point: float, offset_seconds: int, now_utc: float, 
     if age < 0:
         problems.append(FUTURE_TICK_PROBLEM)
     return {
-        "bid": bid, "ask": ask, "last": float(getattr(tick, "last", 0.0) or 0.0),
+        **quote, "last": float(getattr(tick, "last", 0.0) or 0.0),
         "spread_price": ask - bid,
-        "spread_points": round((ask - bid) / point) if point > 0 else None,
         "time_utc": iso_utc(utc_ts),
         "age_seconds": age,
         "fresh": not problems,
