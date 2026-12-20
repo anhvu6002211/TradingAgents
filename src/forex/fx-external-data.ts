@@ -40,11 +40,13 @@ async function fetchText(url: string, signal: AbortSignal): Promise<string> {
 
 /** Fresh copy when the TTL allows, else fetch; a failed fetch falls back to a copy under a day old. */
 async function cached<T>(
-  key: string,
+  key: string | null,
   ttlMs: number,
   load: () => Promise<T>,
   now = Date.now(),
 ): Promise<{ value: T; fetchedAt: number; stale: boolean; error?: string }> {
+  // Isolated transports must never share evidence or bypass their request ledger.
+  if (key === null) return { value: await load(), fetchedAt: now, stale: false };
   const hit = cache.get(key) as Cached<T> | undefined;
   if (hit && now - hit.at < ttlMs) return { value: hit.value, fetchedAt: hit.at, stale: false };
   try {
@@ -114,7 +116,7 @@ export function filterCalendar(
   return events.sort((a, b) => a.time_utc.localeCompare(b.time_utc));
 }
 
-export function createFxCalendarTool(): Tool {
+export function createFxCalendarTool(read: typeof fetchText = fetchText): Tool {
   return defineTool({
     name: "fx_economic_calendar",
     description:
@@ -137,8 +139,8 @@ export function createFxCalendarTool(): Tool {
     label: (input) => `${input.symbol} economic calendar`,
     run: async (input, context) => {
       const currencies = currenciesOf(input.symbol);
-      const feed = await cached("calendar", CALENDAR_TTL_MS, async () => {
-        const rows = JSON.parse(await fetchText(CALENDAR_URL, context.signal)) as unknown;
+      const feed = await cached(read === fetchText ? "calendar" : null, CALENDAR_TTL_MS, async () => {
+        const rows = JSON.parse(await read(CALENDAR_URL, context.signal)) as unknown;
         if (!Array.isArray(rows)) throw new Error("calendar feed is not a list");
         return rows as CalendarRow[];
       });
@@ -288,7 +290,7 @@ export function parseTff(text: string): Map<string, CotRow> {
   return rows;
 }
 
-export function createFxCotTool(): Tool {
+export function createFxCotTool(read: typeof fetchText = fetchText): Tool {
   return defineTool({
     name: "fx_cot_positioning",
     description:
@@ -300,8 +302,8 @@ export function createFxCotTool(): Tool {
     label: (input) => `${input.symbol} COT positioning`,
     run: async (input, context) => {
       const currencies = currenciesOf(input.symbol);
-      const feed = await cached("cot-tff", COT_TTL_MS, async () => {
-        const rows = parseTff(await fetchText(COT_URL, context.signal));
+      const feed = await cached(read === fetchText ? "cot-tff" : null, COT_TTL_MS, async () => {
+        const rows = parseTff(await read(COT_URL, context.signal));
         if (rows.size === 0) throw new Error("COT file had no readable rows");
         return [...rows.entries()];
       });

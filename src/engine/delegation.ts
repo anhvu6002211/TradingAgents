@@ -50,6 +50,13 @@ export type RunRecord = {
   messages: Message[];
 };
 
+export type AgentContext = {
+  contextWindow: number;
+  inputLimit: number;
+  maxOutputTokens: number;
+  finalOutputTokens: number;
+};
+
 type TurnRuntimeOptions = {
   session: string;
   turn: string;
@@ -58,6 +65,7 @@ type TurnRuntimeOptions = {
   client: ModelClient;
   /** A client per agent model: an agent whose file names a `model` runs on its own one. */
   agentClients?: ReadonlyMap<string, ModelClient>;
+  agentContexts?: ReadonlyMap<string, AgentContext>;
   /** The data tools; the turn wraps those that fetch (kind data) in its shared call limit. */
   data: readonly Tool[];
   /** Tools every agent has (compute and the evidence tool), outside the call limit. */
@@ -68,7 +76,7 @@ type TurnRuntimeOptions = {
   skills: readonly Skill[];
   /** The calendar lines of the turn, given to every sub-agent as they are given to the main agent. */
   calendar: string;
-  /** What every sub-agent's spec shares with the main agent's: its sampling and the model's window and input limit. */
+  /** Main sampling and defaults for agents without an independent route. */
   model: Pick<AgentSpec, "sampling" | "hurriedSampling" | "contextWindow" | "inputLimit">;
   /** Emit an event for a run (the engine wraps it in an envelope with that run and its parent). */
   emit: (run: string, parent: string | undefined, event: Event) => void;
@@ -219,6 +227,7 @@ export class TurnRuntime {
           maxOutputTokens: this.options.limits.output.stepTokens,
           finalOutputTokens: this.options.limits.output.finalTokens,
           ...this.options.model,
+          ...(agentFile.model ? this.options.agentContexts?.get(agentFile.model) : undefined),
         };
         const registry = new ToolRegistry([
           ...this.dataTools.filter((tool) => agentFile.tools.includes(tool.name)),

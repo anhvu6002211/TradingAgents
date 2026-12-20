@@ -8,7 +8,7 @@ export type BalancedAnalysisInput = {
 };
 
 export type BalancedAnalysisDecision =
-  | { analyze: true; reason: "new-h1-candle" | "setup-changed"; callsToday: number }
+  | { analyze: true; reason: "new-h1-candle" | "setup-changed" | "data-recovery"; callsToday: number }
   | {
       analyze: false;
       reason: "no-new-information" | "cooldown" | "daily-call-limit" | "invalid-candle-time";
@@ -41,7 +41,7 @@ export class BalancedAnalysisGate {
     } = {},
   ) {}
 
-  shouldAnalyze(input: BalancedAnalysisInput): BalancedAnalysisDecision {
+  shouldAnalyze(input: BalancedAnalysisInput, recovery = false): BalancedAnalysisDecision {
     const now = input.nowMs ?? Date.now();
     const candleTime = Date.parse(input.closedH1CandleTime);
     if (!Number.isFinite(now) || !Number.isFinite(candleTime)) {
@@ -57,7 +57,7 @@ export class BalancedAnalysisGate {
     const setup = input.setupFingerprint?.trim() ?? "";
     const newCandle = input.closedH1CandleTime !== this.lastH1CandleTime;
     const changedSetup = setup.length > 0 && setup !== this.lastSetupFingerprint;
-    if (!newCandle && !changedSetup) {
+    if (!recovery && !newCandle && !changedSetup) {
       return { analyze: false, reason: "no-new-information", callsToday: this.callsToday };
     }
 
@@ -66,7 +66,9 @@ export class BalancedAnalysisGate {
       return { analyze: false, reason: "daily-call-limit", callsToday: this.callsToday };
     }
 
-    const cooldown = this.options.cooldownMs ?? BALANCED_POLICY_DEFAULTS.cooldownMs;
+    // A one-use recovery reservation replaces the normal cooldown, never the daily cap.
+    const cooldown = recovery ? BALANCED_POLICY_DEFAULTS.pollIntervalMs
+      : this.options.cooldownMs ?? BALANCED_POLICY_DEFAULTS.cooldownMs;
     if (this.lastAnalysisAt !== undefined && now - this.lastAnalysisAt < cooldown) {
       return { analyze: false, reason: "cooldown", callsToday: this.callsToday };
     }
@@ -78,7 +80,7 @@ export class BalancedAnalysisGate {
 
     return {
       analyze: true,
-      reason: newCandle ? "new-h1-candle" : "setup-changed",
+      reason: recovery ? "data-recovery" : newCandle ? "new-h1-candle" : "setup-changed",
       callsToday: this.callsToday,
     };
   }

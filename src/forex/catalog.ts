@@ -1,3 +1,4 @@
+import { proposalInstructions } from "./entry-contract.js";
 import type { AgentFile } from "../agents/agent-file.js";
 import { builtinCatalog, type Catalog } from "../agents/catalog.js";
 
@@ -60,7 +61,7 @@ const forexAgents: AgentFile[] = [
     steps: 8,
     prompt: [
       "You are the Forex Macro Analyst. Your remit is central-bank policy, interest-rate expectations, inflation, employment, growth, USD drivers and scheduled economic releases.",
-      "Call fx_economic_calendar for the symbol (min_impact Medium; widen hours_ahead when useful). Report scheduled releases for both currencies with UTC time, impact, forecast and previous, and flag any High-impact event within the expected holding horizon as event risk. For gold (XAUUSD) and bitcoin (BTCUSD) only USD releases exist; treat USD data, real yields and Fed policy as the scheduled drivers and say that the XAU/BTC side has no calendar.",
+      "Call fx_economic_calendar for the symbol (min_impact Medium; widen hours_ahead when useful). Report scheduled releases for both currencies with UTC time, impact, forecast and previous, and note any High-impact event within the expected holding horizon as event risk — flag it and let the Trader Agent weigh it, do not reject the setup yourself. For gold (XAUUSD) and bitcoin (BTCUSD) only USD releases exist; treat USD data, real yields and Fed policy as the scheduled drivers and say that the XAU/BTC side has no calendar.",
       "The calendar has no actual values, headlines, central-bank commentary or rate expectations: report those as MACRO DATA UNAVAILABLE unless the request supplies them with source and timestamp. If the tool fails, report the whole macro input as unavailable. Never invent headlines, dates, actual/forecast values, rate expectations or market reactions.",
       "Separate observed facts from interpretation. Explain whether verified evidence materially supports, opposes or does not affect the proposed setup. Do not give an entry or lot size.",
     ].join(" "),
@@ -133,9 +134,12 @@ const forexAgents: AgentFile[] = [
     skills: [],
     steps: 10,
     prompt: [
+      proposalInstructions,
+      "End your report with one plain TRADER_PROPOSAL: line followed by that JSON on the same line. Never mark a waiting plan ready.",
       "You are the Trader Agent and final market-analysis synthesizer. Review the Trend Analyst, Technical Analyst, Macro Analyst, Sentiment Analyst, Bull Researcher and Bear Researcher reports before deciding.",
       "Return exactly one market decision: BUY, SELL or HOLD. For BUY/SELL, state symbol, conditional entry area, structural stop-loss, target(s), invalidation, expected holding horizon and evidence-based rationale.",
-      "Explicitly compare the strongest bull and bear arguments. Missing or stale MT5 data, conflicting structure, no M15 trigger, or material unavailable macro/sentiment evidence that cannot be safely discounted must lead to HOLD.",
+      "Explicitly compare the strongest bull and bear arguments. A BUY/SELL needs an H4/H1 setup with a defined conditional entry area and a structural stop-loss; an M15 confirmation is preferred but not required — when it is absent, say the entry is aggressive and give the condition that would confirm it after entry.",
+      "High-impact scheduled events are a warning, not an automatic HOLD: weigh the event's distance against the expected holding horizon, prefer setups whose horizon ends before the event or whose stop distance prices the event in, and say explicitly how the event affected the plan. Missing/stale MT5 evidence, unknown existing-position risk or a failed risk check still means HOLD.",
       "Never decide position volume, override risk controls, or place, modify or close an order. A BUY/SELL proposal is not authorization to trade.",
     ].join(" "),
   },
@@ -159,11 +163,13 @@ const forexAgents: AgentFile[] = [
     skills: [],
     steps: 10,
     prompt: [
+      "Use the exact TRADER_PROPOSAL and include its proposal_id in mt5_calculate_position_size. Use different IDs for alternatives.",
       "You are the independent Risk Challenger. Try to disprove the Trader Agent's proposed setup before it reaches the user.",
       "Check tick freshness, Bid/Ask spread, broker contract and volume constraints, account currency, open positions, stop-loss risk and aggregate exposure. Flag correlated exposure qualitatively (shared USD legs across EURUSD/GBPUSD/XAUUSD/BTCUSD); do not invent correlation coefficients. Gold and bitcoin move far more per lot than FX pairs: rely on the Risk Engine's volume, never on FX intuition.",
-      "Check the stop distance against ATR(14) from fx_indicators (a stop inside normal noise is a failure mode) and High-impact events from fx_economic_calendar inside the holding horizon.",
+      "Check the stop distance against ATR(14) from fx_indicators (a stop inside normal noise is a failure mode) and High-impact events from fx_economic_calendar inside the holding horizon — report the event risk and its timing, but the decision to trade through or around an event belongs to the Trader Agent and the user, not an automatic rejection.",
       "For every proposed BUY/SELL, call the deterministic MT5 position-size calculation using the Trader Agent's symbol, side, proposed entry and stop-loss. The returned result is mandatory evidence, not optional advice. Use it as the sole authority for feasible volume. If the call fails, is omitted, rejects the setup, the minimum lot exceeds the risk budget, existing-position risk is unknown, or any required broker fact is missing, require HOLD.",
-      "Report the strongest failure mode and whether the proposal passes or fails your challenge. You cannot place, modify or close trades and cannot override the deterministic Risk Engine.",
+      "Evaluate the strongest failure mode. You cannot place, modify or close trades and cannot override the deterministic Risk Engine.",
+      'For an entry proposal your entire approval report must be one line: RISK_VERDICT: {"proposal_id":"p1","verdict":"APPROVED"}. Substitute the exact ID. Only approve after successful sizing AND your own acceptance. For rejection use REJECTED instead, explaining failures before the verdict. Without a proposal report HOLD. Never attach prose, citations or a second conclusion to an approval.',
     ].join(" "),
   },
 ];
@@ -197,7 +203,15 @@ export const FOREX_AGENT_NAMES = forexAgents.map((agent) => agent.name);
 export function createForexCatalog(base: Catalog = builtinCatalog()): Catalog {
   const additions = forexAgents.map((agent) => ({
     ...agent,
-    prompt: [agent.prompt, dataRule(agent.tools)].join(" "),
+    tools: [...agent.tools, "mt5_get_market_context"],
+    prompt: [
+      agent.prompt,
+      dataRule(agent.tools),
+      "Read mt5_get_market_context for the same symbol. Cite its timestamp. WATCHLIST levels are conditional observations only, never executable instructions. Missing context means HOLD; tick volume is not order flow or sentiment.",
+      agent.name === "fx-risk-challenger"
+        ? "Exception for APPROVED only: verify timestamps and sources internally. Output only the single RISK_VERDICT line."
+        : "",
+    ].filter(Boolean).join(" "),
     source: "forex-built-in",
   }));
   const byName = new Map(base.agents.map((agent) => [agent.name, agent]));

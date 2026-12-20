@@ -1,0 +1,183 @@
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { appendFileSync, existsSync, mkdirSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { setTimeout as wait } from 'node:timers/promises';
+import { formatDeskEvent, liveAnalysis, tradingSymbols } from './deepseek-profile.mjs';
+import { AiBudgetGuard, budgetLimitsFromEnv, dailyCountLimit } from '../.forex-desk/deepseek-live-build/forex/ai-budget.js';
+import { AutoTradingController } from '../.forex-desk/deepseek-live-build/forex/auto-controller.js';
+import { Mt5McpClient } from '../.forex-desk/deepseek-live-build/forex/mt5-mcp-client.js';
+import { startWebServer } from '../.forex-desk/deepseek-live-build/forex/web.js';
+import { openAICompatibleClient } from '../.forex-desk/deepseek-live-build/models/openai-compatible.js';
+import { fullDesk, livePort, deskAnalyzer } from './deepseek-live.mjs';
+import { management, positionJournal } from './deepseek-management.mjs';
+import { limitPort } from './deepseek-limit-port.mjs';
+import { limitReviewer } from './deepseek-limits.mjs';
+
+
+const env = process.env;
+const dir = resolve('.forex-desk/profiles/deepseek-live');
+const lock = join(dir,'unconfirmed.json');
+const baseURL = 'https://api.vilao.ai/v1';
+const model = 'chib/deepseek-v4.1-flash';
+const profile = liveAnalysis(dailyCountLimit(env.FOREX_MAX_RUNS_PER_SYMBOL_PER_DAY));
+const symbols = tradingSymbols; // management, LIMIT review and execution only
+if (process.argv.slice(2).join(' ') !== '--live' || env.FOREX_WEB_PORT !== '8795' || env.MT5_TRADING_ENABLED !== '0' ||
+    env.MT5_READONLY_ACCOUNT !== 'real' || !/^\d+$/.test(env.MT5_LOGIN) || !/^Exness-MT5Real\d+$/.test(env.MT5_SERVER) ||
+    !env.MT5_TERMINAL_PATH || !env.MT5_PYTHON || env.MT5_PASSWORD || env.MT5_COSTS_CURRENCY !== 'VNC' ||
+    env.MT5_ALLOWED_SYMBOLS !== symbols.join(',') || env.MT5_PER_TRADE_RISK_PCT !== '0.01' || env.MT5_MAX_TOTAL_RISK_PCT !== '0.01' ||
+    env.TRADINGAGENTS_BASE_URL !== baseURL || env.TRADINGAGENTS_MODEL !== model || !env.TRADINGAGENTS_MODEL_API_KEY?.trim() ||
+    env.FOREX_AI_MAX_COST_PER_DAY || resolve(env.FOREX_DESK_DIR || '.') !== dir) throw new Error('Use the explicit 8795 -Live launcher');
+const limitFile = join(dir,'pending-limit.json');
+const liveLimits = env.DESK_LIVE_LIMITS === '1';
+const contract = await import('../.forex-desk/deepseek-live-build/forex/entry-contract.js');
+const limitOrders = typeof contract.limitInstructions === 'string';
+if ((await import('../.forex-desk/deepseek-live-build/forex/auto-entry.js')).watchOnlyProtocol !== 1) {
+  throw Error('Rebuild Desk before starting the five-symbol analysis profile.');
+}
+if (liveLimits && (!limitOrders || contract.limitMinutes !== 60 ||
+    (await import('../.forex-desk/deepseek-live-build/forex/auto-entry.js')).limitProtocol !== 1)) {
+  throw Error('LIMIT build missing or outdated. Desk not started.');
+}
+if (!liveLimits && existsSync(limitFile)) throw Error('Pending LIMIT journal present. Verify broker state before changing profile.');
+const client = openAICompatibleClient({baseURL,model,apiKey:env.TRADINGAGENTS_MODEL_API_KEY,fetch(input, init) {
+  const url = new URL(input instanceof Request ? input.url : input);
+  if (url.href !== baseURL+'/chat/completions') throw new Error('Unexpected provider URL');
+  return fetch(input,{...init,redirect:'error'});
+}});
+// No key in the read bridge or one-shot worker environment.
+delete env.TRADINGAGENTS_MODEL_API_KEY;
+mkdirSync(dir,{recursive:true});
+const events = [];
+const stamp = () => new Date().toISOString();
+function log(text) {
+  const line = `${stamp()} ${text}`;
+  events.unshift(line); events.length = Math.min(events.length,30);
+  console.log(line);
+  appendFileSync(join(dir,'live.log'),line+'\n');
+}
+const budget = new AiBudgetGuard(budgetLimitsFromEnv(),join(dir,'ai-budget.json'));
+const mt5 = new Mt5McpClient({readOnlyAccount:'real'});
+let lastPollAt = null, positions = [], checked = 0, algo = false, stopping = false;
+let uncertain = existsSync(lock), last = 'Chưa gửi lệnh.', broker = '';
+const controller = new AutoTradingController(join(dir,'auto-state.json'),e=>log(`${e.kind} ${JSON.stringify(e.detail)}`));
+if (uncertain) controller.setEmergencyStop(true);
+const blocked = () => stopping || uncertain || !algo || Date.now()-checked > 25_000 || existsSync(lock);
+const journal = positionJournal(join(dir,'position-plan.json'));
+const transport = livePort(lock, line => { broker = line; log(line); }, undefined, journal);
+const limits = liveLimits ? limitPort({file:limitFile,lock,journal,report:log}) : null;
+let writing = false;
+function freezeLimits() {
+  uncertain=true;
+  controller.setEmergencyStop(true);
+  log('LIMIT: không xác nhận được trạng thái. Kiểm tra MT5 trước khi tiếp tục.');
+}
+async function send(order, authorized, plan, port=transport) {
+  if (!tradingSymbols.includes(order.symbol) || writing || blocked() || existsSync(limitFile) || !authorized()) return 'REFUSED';
+  writing = true;
+  try { return await port(order,()=>!blocked() && !existsSync(limitFile) && authorized(),plan); }
+  finally { writing = false; }
+}
+function limitStatus() {
+  if (!limits) return limitOrders ? 'LIMIT: chỉ đề xuất · không đặt/hủy lệnh trên MT5' : 'LIMIT: chưa hỗ trợ';
+  const p=limits.pending();
+  return p ? `${p.symbol} ${p.side.toUpperCase()} LIMIT ${p.price} · hạn ${new Date(p.expires).toLocaleTimeString('vi-VN')} · Tắt Auto không hủy lệnh trên MT5`
+    : 'LIMIT thật 60 phút · Đặt: Auto Trading · Hủy sớm: quản lý vị thế';
+}
+const desk = fullDesk({client, controller, ...profile, mt5, budget, limitOrders,
+  submitLimit:limits ? (order,authorized,plan)=>send(order,()=>positions.length===0 && authorized(),plan,limits.place) : undefined,
+  submit(order,authorized,plan) {
+    broker = '';
+    log(`PREFLIGHT ${JSON.stringify(order)}`);
+    return send(order,()=>positions.length===0 && authorized(),plan);
+  },
+  audit({cycle,symbol,status}) {
+    if (status === 'LIVE_UNCERTAIN') uncertain = true;
+    if (status.startsWith('LIVE_') || ['EXPOSURE','STALE','RISK_REJECTED','PREFLIGHT_FAILED','BUSY'].includes(status)) {
+      last = `${symbol}: ${status}${status.startsWith('LIVE_') && broker ? ' · '+broker : ''}`;
+    }
+    log(`${symbol} ${cycle} ${status}`);
+  },
+  emit(event) {
+    const line = formatDeskEvent(event);
+    if (line !== null) log(line);
+  },
+});
+const {runner} = desk;
+const manager = management({controller,mt5,budget,journal,send,log,analyze:deskAnalyzer(client,symbols),
+  blocked:()=>blocked() || runner.paused, onUncertain:()=>{ uncertain=true; }});
+let reviewTask;
+const reviewBlocked = () => blocked() || runner.paused || positions.length !== 0;
+const reviewer = limits && limitReviewer({mode:'LIVE',controller,mt5,budget,blocked:reviewBlocked,
+  runtime:async()=>({...await import('../.forex-desk/deepseek-live-build/forex/market-context.js'),
+    ...await import('../.forex-desk/deepseek-live-build/forex/catalog.js')}),
+  analyze:deskAnalyzer(client,symbols),
+  desk:{pending:limits.pending,async pollOnce(){},async cancelLimit(cycle,version,valid) {
+    const allowed=()=>valid() && controller.version===version && controller.canAutoManage() && !reviewBlocked();
+    if (writing || !allowed()) return false;
+    writing=true;
+    try { return await limits.cancel(cycle,allowed); }
+    catch { freezeLimits(); return false; }
+    finally { writing=false; }
+  }},
+});
+async function syncLimit() {
+  if (!limits?.pending() || writing || uncertain || existsSync(lock)) return;
+  writing=true;
+  try { await limits.inspect(); }
+  catch { freezeLimits(); }
+  finally { writing=false; }
+  if (limits.pending() && !reviewTask && !reviewBlocked() && controller.canAutoManage()) {
+    reviewTask=reviewer.poll().catch(()=>log('LIMIT: giữ lệnh, không đủ dữ liệu.')).finally(()=>{reviewTask=undefined;});
+  }
+}
+function disarm() {
+  manager.stop();
+  controller.setAutoPositionManagement(false);
+  controller.setAutoEntry(false);
+}
+const web = startWebServer({port:8795,runner,controller,
+  live:{session:randomUUID(),blocked,limitStatus,liveLimits,managementStatus:manager.status,status:()=>uncertain ? 'KHÓA: kết quả lệnh chưa rõ. Kiểm tra MT5 và nhật ký trước khi khởi động lại.' :
+    `${Date.now()-checked > 25_000 ? 'Không xác minh được tài khoản / vị thế' : algo ? 'MT5 Algo: BẬT' : 'MT5 Algo: TẮT'} · ${last}`},
+  worker:()=>({lastPollAt,pollSeconds:10,usage:budget.snapshot(),events}),
+  positions:()=>positions, signals:()=>runner.recentSignals(),
+  queue:{snapshot:()=>({pending:[],outcomes:[],openOrders:positions.length,tradingEnabled:true,autoTrade:controller.canAutoEntry()}),
+    clear(){},dismiss:()=>false},
+  agentNames:[],hasApiKey:()=>false,setModelConfig:()=>({ok:false}),
+},log);
+function stop() {
+  if (stopping) return;
+  stopping = true;
+  disarm(); desk.stop(); web.close();
+}
+process.once('SIGINT',stop); process.once('SIGTERM',stop);
+try {
+  await once(web.server,'listening');
+  log(`Full DeepSeek LIVE · Auto OFF · ${model} · Main + 8 · 127.0.0.1:8795`);
+  while (!stopping) {
+    try {
+      const h = await mt5.callTool('mt5_health_check',{});
+      if (h?.connected !== true || h.bridge_mode !== 'read-only' || h.account?.account_type !== 'real' ||
+          h.account.server !== env.MT5_SERVER || h.account.currency !== 'VNC') throw new Error('Account mismatch');
+      const p = await mt5.callTool('mt5_get_open_positions',{});
+      if (p?.account_currency !== 'VNC' || !Array.isArray(p.positions) || p.positions.length !== p.count) throw new Error('Exposure unknown');
+      positions = p.positions;
+      algo = h.terminal?.algo_trading_enabled_in_terminal === true;
+      if (!algo) disarm();
+      checked = Date.now();
+      if (!stopping) {
+        await syncLimit();
+        if (stopping) break;
+        if (!limits?.pending() && !writing) manager.poll(positions);
+        await runner.pollOnce();
+      }
+      lastPollAt = stamp();
+    } catch {
+      checked = 0; algo = false; disarm();
+      log('MT5 check failed · Auto OFF');
+    }
+    if (!stopping) await wait(10_000);
+  }
+} finally {
+  stop(); await Promise.allSettled([runner.idle(),manager.idle()]); mt5.close();
+}

@@ -8,7 +8,11 @@ from dataclasses import asdict, dataclass, replace
 from decimal import Decimal, ROUND_DOWN
 from typing import Any
 
+from market_analysis.quality import timestamp
 from symbols import asset_class, env_suffix
+
+
+MAX_RISK = 0.01
 
 
 def _floor_to_step(value: float, step: float) -> float:
@@ -35,12 +39,12 @@ def calculate_position_size(
     """
     numbers = (balance, per_trade_risk_pct, max_total_risk_pct, loss_per_lot,
                costs_per_lot, volume_min, volume_max, volume_step)
-    if any(not isinstance(v, (int, float)) for v in numbers):
+    if any(type(v) not in (int, float) or not math.isfinite(v) for v in numbers):
         raise ValueError("All sizing inputs must be numeric")
-    if balance <= 0 or not 0 < per_trade_risk_pct <= 1:
+    if balance <= 0 or not 0 < per_trade_risk_pct <= MAX_RISK:
         raise ValueError("Balance and per-trade risk percentage are invalid")
-    if not 0 < max_total_risk_pct <= 1 or per_trade_risk_pct > max_total_risk_pct:
-        raise ValueError("Total risk percentage must be >= per-trade risk percentage")
+    if not 0 < max_total_risk_pct <= MAX_RISK or per_trade_risk_pct > max_total_risk_pct:
+        raise ValueError("Total risk must cover per-trade risk and cannot exceed 1%")
     if loss_per_lot <= 0 or costs_per_lot < 0:
         raise ValueError("Loss per lot must be positive and costs cannot be negative")
     if volume_min <= 0 or volume_max < volume_min or volume_step <= 0:
@@ -49,7 +53,9 @@ def calculate_position_size(
            for risk in existing_position_risks):
         return {"approved": False, "reason": "An existing position has unknown or invalid stop-loss risk."}
 
-    existing_risk = sum(float(risk) for risk in existing_position_risks)
+    if existing_position_risks:
+        return {"approved": False, "reason": "One-position limit: account already has an open position."}
+    existing_risk = 0.0
     per_trade_cap = balance * per_trade_risk_pct
     total_cap = balance * max_total_risk_pct
     remaining_total = total_cap - existing_risk
@@ -116,8 +122,8 @@ def _env_number(name: str, default: float | None) -> float | None:
 
 @dataclass(frozen=True)
 class RiskConfig:
-    per_trade_risk_pct: float = 0.01
-    max_total_risk_pct: float = 0.02
+    per_trade_risk_pct: float = MAX_RISK
+    max_total_risk_pct: float = MAX_RISK
     # Commission + fees per 1.0 lot round trip, in account currency. None = not configured -> HOLD.
     costs_per_lot: float | None = None
     slippage_points: float = 10.0
@@ -126,6 +132,19 @@ class RiskConfig:
     max_entry_deviation_points: float = 30.0
     # The setting that supplies costs_per_lot, named in the HOLD reason when it is missing.
     costs_setting: str = "MT5_ESTIMATED_COSTS_PER_LOT"
+    # Operator attestation: the configured round-trip amount is in this exact unit.
+    costs_currency: str = ""
+
+    def fee_issue(self, currency: Any) -> str | None:
+        if self.costs_per_lot is None:
+            return f"{self.costs_setting} is not set; commission/fees per lot are unknown"
+        if not isinstance(currency, str) or not currency.strip():
+            return "ACCOUNT_CURRENCY_UNKNOWN"
+        if not self.costs_currency:
+            return "MT5_COSTS_CURRENCY unconfirmed"
+        if self.costs_currency != currency.strip().upper():
+            return "MT5_COSTS_CURRENCY mismatch"
+        return None
 
     @classmethod
     def from_env(cls) -> "RiskConfig":
@@ -134,6 +153,7 @@ class RiskConfig:
             per_trade_risk_pct=_env_number("MT5_PER_TRADE_RISK_PCT", d.per_trade_risk_pct),
             max_total_risk_pct=_env_number("MT5_MAX_TOTAL_RISK_PCT", d.max_total_risk_pct),
             costs_per_lot=_env_number("MT5_ESTIMATED_COSTS_PER_LOT", None),
+            costs_currency=os.environ.get("MT5_COSTS_CURRENCY", "").strip().upper(),
             slippage_points=_env_number("MT5_SLIPPAGE_POINTS", d.slippage_points),
             max_spread_points=_env_number("MT5_MAX_SPREAD_POINTS", d.max_spread_points),
             max_tick_age_seconds=_env_number("MT5_MAX_TICK_AGE_SECONDS", d.max_tick_age_seconds),
@@ -156,12 +176,15 @@ class RiskConfig:
         defaults = CLASS_PRICE_LIMITS.get(klass)
         if defaults and isinstance(point, (int, float)) and point > 0:
             changes.update({field: float(round(price / point)) for field, price in defaults.items()})
+            # Opt-in for the 8795 cent symbol only. Never round the USD ceiling upward.
+            if symbol == 'BTCUSDc' and os.environ.get('MT5_MAX_ENTRY_DEVIATION_USD_BTCUSDC') == '250':
+                changes['max_entry_deviation_points'] = float(math.floor(250.0 / point))
         suffix = env_suffix(symbol)
         for field, setting in _SYMBOL_SETTINGS:
             value = _env_number(f"{setting}_{suffix}", None)
             if value is not None:
                 changes[field] = value
-        if klass != "fx":
+        if klass != "fx" or "costs_per_lot" in changes:
             changes.setdefault("costs_per_lot", None)
             changes["costs_setting"] = f"MT5_ESTIMATED_COSTS_PER_LOT_{suffix}"
         return replace(config, **changes)
@@ -196,6 +219,7 @@ def evaluate_trade_proposal(
     config: RiskConfig,
     profit_for: Callable[[float, float], float | None],
     margin_for: Callable[[float], float | None],
+    clock: Callable[[], float],
 ) -> dict[str, Any]:
     """Return RISK_APPROVED with a volume, or HOLD with every failed check listed.
 
@@ -234,17 +258,28 @@ def evaluate_trade_proposal(
     currency = account.get("currency")
     ok &= check("account_currency", bool(currency), f"account currency {currency}" if currency
                 else "account currency unknown")
-    if config.costs_per_lot is None:
-        ok &= check("costs_configured", False,
-                    f"{config.costs_setting} is not set; commission/fees per lot are unknown")
+    fee_issue = config.fee_issue(currency)
+    if fee_issue:
+        ok &= check("costs_configured", False, fee_issue)
     else:
         check("costs_configured", True, f"costs allowance {config.costs_per_lot} {currency} per lot")
     if not ok:
         return hold()
 
     point = float(specs["point"])
-    fresh = bool(tick.get("fresh")) and (tick.get("age_seconds") is not None
-                                          and tick["age_seconds"] <= config.max_tick_age_seconds)
+    def tick_current() -> bool:
+        age = tick.get("age_seconds")
+        try:
+            observed = timestamp(tick.get("time_utc"))
+            as_of = timestamp(tick.get("as_of_utc"))
+            limit = min(config.max_tick_age_seconds, 30)
+            return (tick.get("fresh") is True and not tick.get("problems")
+                    and type(age) in (float, int) and 0 <= age <= limit
+                    and observed <= as_of <= (now := clock()) and 0 <= now - observed <= limit)
+        except (ValueError, TypeError, OverflowError):
+            return False
+
+    fresh = tick_current()
     ok &= check("tick_fresh", fresh, f"tick age {tick.get('age_seconds')}s" if fresh
                 else "tick stale or invalid: " + "; ".join(tick.get("problems") or
                                                            [f"age {tick.get('age_seconds')}s"]))
@@ -271,7 +306,7 @@ def evaluate_trade_proposal(
     vmin, vmax, vstep = float(specs["volume_min"]), float(specs["volume_max"]), float(specs["volume_step"])
     probe = max(vmin, min(1.0, vmax))
     pl = profit_for(probe, stressed_stop)
-    if not check("loss_calculation", pl is not None and pl < 0,
+    if not check("loss_calculation", pl is not None and math.isfinite(pl) and pl < 0,
                  f"MT5 order_calc_profit: {pl} {currency} for {probe} lot to stressed stop {stressed_stop:.6f}"
                  if pl is not None else "MT5 order_calc_profit returned no value"):
         return hold()
@@ -286,7 +321,7 @@ def evaluate_trade_proposal(
     balance = float(account.get("balance") or 0)
     equity = float(account.get("equity") or 0)
     capital = min(balance, equity)
-    if not check("risk_capital", capital > 0, f"risk capital min(balance, equity) = {capital} {currency}"):
+    if not check("risk_capital", math.isfinite(balance) and math.isfinite(equity) and capital > 0, f"risk capital min(balance, equity) = {capital} {currency}"):
         return hold()
     try:
         sizing = calculate_position_size(
@@ -304,10 +339,14 @@ def evaluate_trade_proposal(
     volume = float(sizing["volume"])
     margin = margin_for(volume)
     free = float(account.get("margin_free") or 0)
-    if not check("margin", margin is not None and margin <= free,
+    if not check("margin", margin is not None and math.isfinite(free) and 0 <= margin <= free,
                  f"required margin {margin} {currency}, free margin {free} {currency}"
                  if margin is not None else "MT5 order_calc_margin returned no value"):
         return hold({"sizing": sizing, "loss_per_lot": loss_per_lot})
+
+    if not tick_current():
+        check("tick_fresh", False, "tick expired or clock changed during sizing")
+        return hold()
 
     return {
         "decision": "RISK_APPROVED", "approved": True, "volume": volume,

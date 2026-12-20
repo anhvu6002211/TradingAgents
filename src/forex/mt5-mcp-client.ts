@@ -1,7 +1,7 @@
 /**
- * Minimal MCP stdio client for the local read-only MT5 bridge (mt5-bridge/server.py).
+ * Minimal MCP stdio client for the local MT5 bridge (mt5-bridge/server.py).
  *
- * - Only allowlisted read/calculation tools can be called; there is no trading API here.
+ * - Only read/calculation tools can be called. The Python server independently omits writes.
  * - The bridge process restarts on the next call after it exits (bounded by a crash-loop guard).
  * - Bridge stderr is kept as diagnostics (ring buffer + optional sink) instead of being discarded.
  */
@@ -19,15 +19,20 @@ export const MT5_ALLOWED_TOOLS = new Set([
   "mt5_get_tick",
   "mt5_get_closed_candles",
   "mt5_get_market_snapshot",
+  "mt5_get_market_context",
   "mt5_poll_state",
   "mt5_get_open_positions",
   "mt5_calculate_profit",
   "mt5_calculate_position_size",
 ]);
-/** FORBIDDEN: refused even if a future bridge exposed them: /order_send|order_check|order_modify|order_close|position_close/ */
-const FORBIDDEN_TOOL = /order|close_position|position_close|modify|login|trade_execute/i;
+// Keep the effective policy private even if a consumer mutates the exported catalog.
+const readTools = new Set(MT5_ALLOWED_TOOLS);
+// biome-ignore format: keep the forbidden-tool regex on one line so the readonly-safety test can scan it
+const FORBIDDEN_TOOL = /order_modify|order_cancel|order_close|close_position|position_close|position_modify|login|trade_execute/i;
 
 export type Mt5ClientOptions = {
+  /** Explicit one-shot account selection; never inherit a REAL opt-in from the shell. */
+  readOnlyAccount?: "demo" | "real";
   /** Python executable; default: MT5_PYTHON, else .venv\Scripts\python.exe when present, else "python". */
   command?: string;
   args?: string[];
@@ -96,17 +101,24 @@ export class Mt5McpClient {
       );
     }
     this.buffer = "";
+    const env = { ...process.env };
+    for (const key of Object.keys(env)) {
+      if (/^MT5_(PASSWORD|TRADING_ENABLED|READONLY_ACCOUNT)$/i.test(key)) delete env[key];
+    }
+    env.MT5_READONLY_ACCOUNT = this.options.readOnlyAccount ?? "demo";
+    env.MT5_TRADING_ENABLED = "0";
     const child = spawn(this.command, this.args, {
       cwd: this.cwd,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
-      env: { ...process.env, PYTHONIOENCODING: "utf-8" },
+      env: { ...env, PYTHONIOENCODING: "utf-8" },
     });
     this.child = child;
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => this.onData(chunk));
-    child.stderr.on("data", (chunk: string) => this.onStderr(chunk));
+    child.stdout.on("data", (chunk: string) => { if (this.child === child) this.onData(chunk); });
+    child.stderr.on("data", (chunk: string) => { if (this.child === child) this.onStderr(chunk); });
+    child.stdin.on("error", (error) => this.retire(child, error));
     child.on("error", (error) =>
       this.onExit(child, new Error(`Cannot start MT5 bridge (${this.command}): ${error.message}`)),
     );
@@ -138,7 +150,7 @@ export class Mt5McpClient {
   }
 
   async callTool(name: string, args: JsonObject, signal?: AbortSignal): Promise<unknown> {
-    if (!MT5_ALLOWED_TOOLS.has(name) || FORBIDDEN_TOOL.test(name)) {
+    if (!readTools.has(name) || FORBIDDEN_TOOL.test(name)) {
       throw new Error(`MT5 tool is not allowlisted: ${name}`);
     }
     if (signal?.aborted) throw new Error("MT5 MCP call cancelled");
@@ -206,7 +218,10 @@ export class Mt5McpClient {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         signal?.removeEventListener("abort", onAbort);
-        reject(new Error(`MT5 MCP request timed out after ${timeoutMs} ms: ${method}`));
+        const error = new Error(`MT5 MCP request timed out after ${timeoutMs} ms: ${method}`);
+        reject(error);
+        // Discard the stalled bridge. Only a later poll may reconnect; never replay a request.
+        this.retire(child, error);
       }, timeoutMs);
       this.pending.set(id, {
         resolve: (value) => {
@@ -269,6 +284,12 @@ export class Mt5McpClient {
     this.logs.push(line);
     if (this.logs.length > 200) this.logs.shift();
     this.options.onLog?.(line);
+  }
+
+  private retire(child: ChildProcessWithoutNullStreams, error: Error): void {
+    if (this.child !== child) return;
+    this.onExit(child, error);
+    child.kill();
   }
 
   private onExit(child: ChildProcessWithoutNullStreams, error: Error): void {

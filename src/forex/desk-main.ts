@@ -6,33 +6,47 @@
  *   node dist/forex/desk-main.js                Balanced loop: poll MT5, AI only on new H1 close
  *   node dist/forex/desk-main.js --analyze-now  also run one desk analysis right away
  *
- * No command here can place, modify or close an order.
+ * Analysis-only: refuse armed launchers, never enqueue signals for execution.
  */
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { loadSettings, resolvePaths } from "../config/index.js";
-import type { ModelRoute } from "../contracts/model.js";
 import { VERSION } from "../contracts/product.js";
-import { resolveContextWindow } from "../engine/factory.js";
-import { AiBudgetGuard, budgetLimitsFromEnv } from "./ai-budget.js";
+import { deskModelResolver } from "./model-context.js";
+import { AiBudgetGuard, budgetLimitsFromEnv, dailyCountLimit } from "./ai-budget.js";
+import { AuditLog, auditPath } from "./audit-log.js";
+import { AutoTradingController } from "./auto-controller.js";
 import { BALANCED_POLICY_DEFAULTS } from "./balanced-policy.js";
-import { createForexCatalog, FOREX_AGENT_NAMES } from "./catalog.js";
-import { type AnalysisResult, type DeskEvent, type DeskSignal, ForexDeskRunner } from "./desk-runner.js";
+import { FOREX_AGENT_NAMES } from "./catalog.js";
+import { type DeskDeps, type DeskEvent, ForexDeskRunner } from "./desk-runner.js";
 import { createForexMt5Engine } from "./engine.js";
+import { ExecutionGateway } from "./execution-gateway.js";
+import { checkContext, checkFinalQuote } from "./market-context.js";
 import { applyModelConfig, readModelConfig } from "./model-config.js";
 import { Mt5McpClient } from "./mt5-mcp-client.js";
 import { OrderQueue } from "./order-queue.js";
+import { PositionManager, parsePositionProposal, positionEvalPrompt } from "./position-manager.js";
 import { startWebServer } from "./web.js";
-
-/** The catalog's default model id for an agent, when it names one. */
-function defaultAgentModel(name: string): string | undefined {
-  return createForexCatalog().agents.find((a) => a.name === name)?.model;
-}
 
 type Json = Record<string, unknown>;
 
+if ((process.env.MT5_TRADING_ENABLED ?? "0").trim() !== "0") {
+  throw new Error("Analysis only: refusing a launcher with trading permission");
+}
 const args = new Set(process.argv.slice(2));
-const deskDir = resolve(process.env.FOREX_DESK_DIR?.trim() || ".forex-desk");
+const realCheck = args.has("--real-readonly");
+if (realCheck && (!args.has("--check") || args.size !== 2 || process.env.MT5_TRADING_ENABLED !== "0" ||
+    !/^\d+$/.test(process.env.MT5_LOGIN ?? "") || !process.env.MT5_SERVER?.trim() || process.env.MT5_PASSWORD)) {
+  throw new Error("REAL read-only requires --check, trading OFF, a pinned account/server and no password");
+}
+const expectedAccount = realCheck ? "real" : "demo";
+const uiOnly = args.has("--ui-only");
+if (uiOnly && args.size !== 1) throw new Error("--ui-only cannot be combined with worker flags");
+const configDir = resolve(process.env.FOREX_DESK_DIR?.trim() || ".forex-desk");
+const deskDir = uiOnly ? join(configDir, "profiles", "desk-ui-only") : configDir;
+if (existsSync(join(deskDir, "offline-only.json"))) {
+  throw new Error("Offline-only profile: use start-full-astra-test.ps1, not desk-main.");
+}
 mkdirSync(deskDir, { recursive: true });
 const symbols = (process.env.MT5_ALLOWED_SYMBOLS?.trim() || "EURUSD,GBPUSD,XAUUSD,BTCUSD")
   .split(",")
@@ -48,6 +62,7 @@ const appendJsonl = (file: string, value: unknown) =>
   appendFileSync(join(deskDir, file), `${JSON.stringify(value)}\n`);
 
 const mt5 = new Mt5McpClient({
+  readOnlyAccount: expectedAccount,
   onLog: (line) => appendFileSync(join(deskDir, "bridge.log"), `${stamp()} ${line}\n`),
 });
 
@@ -58,10 +73,17 @@ async function check(): Promise<number> {
     return 1;
   }
   const account = health.account as Json;
+  if (account?.account_type !== expectedAccount || (realCheck && (health.bridge_mode !== "read-only" ||
+      account.server !== process.env.MT5_SERVER))) throw new Error("Unexpected account or bridge mode");
   out(
     `[OK] MT5 connected | broker ${account.broker} | server ${account.server} | currency ${account.currency} | type ${String(account.account_type).toUpperCase()}`,
   );
   const snap = (await mt5.callTool("mt5_get_account_snapshot", {})) as Json;
+  if (snap?.account_type !== expectedAccount || (realCheck && snap.server !== account.server) ||
+      !Number.isFinite(snap.balance) || !Number.isFinite(snap.equity)) {
+    out("[BLOCKED] Invalid or mismatched account snapshot");
+    return 1;
+  }
   out(
     `     balance ${snap.balance} equity ${snap.equity} margin ${snap.margin} free ${snap.margin_free} level ${snap.margin_level_pct}`,
   );
@@ -70,13 +92,36 @@ async function check(): Promise<number> {
     `[OK] open positions ${positions.count}, known risk ${positions.total_known_risk}, unknown ${positions.unknown_risk_count}`,
   );
   for (const warning of (positions.warnings as string[]) ?? []) out(`     [WARN] ${warning}`);
-  let ok = true;
+  let ok = symbols.length > 0 && Array.isArray(positions.positions) && positions.positions.length === positions.count
+    && positions.positions.length <= 1 && positions.unknown_risk_count === 0;
+  if (!ok) out("[BLOCKED] Missing symbols, invalid positions or unknown exposure");
+  const checks = health.fee_checks as Record<string, Json> | undefined;
   for (const symbol of symbols) {
+    const fee = checks?.[symbol];
+    if (fee?.status !== "OK" || fee.unit_confirmed !== true) {
+      ok = false;
+      out(
+        `[BLOCKED] ${symbol}: ${fee?.reason ?? "fee check unavailable"}; ${fee?.setting ?? "check configuration"}; verify MT5_COSTS_CURRENCY`,
+      );
+      continue;
+    }
+    out(`[OK] ${symbol}: ${fee.setting} in account currency`);
     try {
+      // Use the same context → fresh snapshot ordering and validation as the runner.
+      const ctx = await mt5.callTool("mt5_get_market_context", { symbol });
+      const checked = checkContext(ctx, symbol, Date.now());
       const m = (await mt5.callTool("mt5_get_market_snapshot", { symbol })) as Json;
       const tick = m.tick as Json;
+      const quote = typeof checked === "string" ? { ok: false as const, reason: checked }
+        : checkFinalQuote(m, checked, Date.now());
+      if (!quote.ok || typeof tick?.spread_points !== "number" || !Number.isFinite(tick.spread_points) || tick.spread_points < 0) {
+        ok = false;
+        out(`[DATA_HOLD] ${symbol}: ${quote.ok ? "Invalid spread" : quote.reason}`);
+        for (const reason of (m.hold_reasons as string[]) ?? []) out(`     [DATA_HOLD] ${reason}`);
+        continue;
+      }
       out(
-        `[${m.analysis_allowed ? "OK" : "HOLD"}] ${symbol} bid ${tick.bid} ask ${tick.ask} spread ${tick.spread_points} pts tick ${tick.time_utc}`,
+        `[OK] ${symbol} bid ${tick.bid} ask ${tick.ask} spread ${tick.spread_points} pts tick ${tick.time_utc}`,
       );
       for (const [tf, data] of Object.entries(m.timeframes as Record<string, Json>)) {
         const q = data.quality as Json;
@@ -84,7 +129,6 @@ async function check(): Promise<number> {
           `     ${tf}: ${q.closed_count} closed candles, last close ${q.last_closed_close_utc}, valid ${q.valid}, stale ${q.stale}`,
         );
       }
-      for (const reason of (m.hold_reasons as string[]) ?? []) out(`     [HOLD] ${reason}`);
     } catch (error) {
       ok = false;
       out(`[FAIL] ${symbol}: ${error instanceof Error ? error.message : String(error)}`);
@@ -93,7 +137,7 @@ async function check(): Promise<number> {
   return ok ? 0 : 1;
 }
 
-async function buildAnalyzer(): Promise<(prompt: string, signal: AbortSignal) => Promise<AnalysisResult>> {
+async function buildAnalyzer(): Promise<DeskDeps["analyze"]> {
   const paths = resolvePaths();
   const settings = await loadSettings(process.env, { paths });
   if (!settings.model) {
@@ -102,68 +146,70 @@ async function buildAnalyzer(): Promise<(prompt: string, signal: AbortSignal) =>
     );
   }
   const model = settings.model;
-  const context = await resolveContextWindow(model, { chatgptAuthPath: paths.chatgptAuth });
-  out(
-    `AI model: ${model.provider}/${model.model} (context ${context.window} tokens). No other provider is used as fallback.`,
-  );
-  return async (prompt, signal) => {
-    // A fresh engine per run: no stale market data carried over from an earlier analysis. Per-agent
-    // model overrides and credentials are re-read here, so the web page's changes apply next run.
+  const resolveModels = deskModelResolver({ chatgptAuthPath: paths.chatgptAuth });
+  return async (prompt, signal, progress, marketTools) => {
     const overrides = readModelConfig(deskDir);
-    const withOverride = (id: string): ModelRoute => {
-      const route: ModelRoute = { ...model, model: id };
-      if (overrides.baseURL && route.provider === "openai-compatible") route.baseURL = overrides.baseURL;
-      if (overrides.apiKey && route.provider === "openai-compatible") route.apiKey = overrides.apiKey;
-      return route;
-    };
-    const agentModels = new Map<string, ModelRoute>();
-    for (const name of FOREX_AGENT_NAMES) {
-      const id = overrides.models[name] ?? defaultAgentModel(name);
-      if (id) agentModels.set(id, withOverride(id));
-    }
-    const mainOverride = overrides.models.main;
-    const runModel = mainOverride ? withOverride(mainOverride) : model;
+    const { model: runModel, main, routing, contextWindow, modelLimits, agentContexts } =
+      await resolveModels(model, overrides, settings.limits);
+    out(`AI model: ${runModel.provider}/${runModel.model} (context ${contextWindow}${main.fallbackWindow ? " fallback" : ""}, input ${main.inputLimit}${main.fallbackInput ? " capped" : ""}).`);
     const { engine } = createForexMt5Engine(
       {
         model: runModel,
         limits: settings.limits,
         version: VERSION,
-        contextWindow: context.window,
-        modelLimits: {
-          ...(context.input ? { input: context.input } : {}),
-          ...(context.output ? { output: context.output } : {}),
-        },
+        contextWindow,
+        modelLimits,
+        agentContexts,
         secrets: settings.keys,
         chatgptAuthPath: paths.chatgptAuth,
         asks: false,
-        agentModels,
       },
-      { mt5 },
+      { mt5, ...(marketTools ? { marketTools } : {}), routing },
     );
     const turn = engine.ask(prompt, { signal });
     const agents = new Set<string>();
     /** Run id -> agent name, so completion events (which carry no name) resolve back. */
     const runs = new Map<string, string>();
+    let traderReport: string | undefined;
+    let challenger: { run: string; report: string } | undefined;
+    let eligibleChallenger: string | undefined;
+    let traderStarts = 0;
     for await (const envelope of turn.events) {
       const event = envelope.event;
       if (event.type === "agent.started" && event.agent !== "main") {
         if (envelope.run) runs.set(envelope.run, event.agent);
+        if (event.agent === "fx-trader-agent") {
+          traderStarts++;
+          traderReport = undefined;
+          eligibleChallenger = undefined;
+          challenger = undefined;
+        } else if (event.agent === "fx-risk-challenger") {
+          eligibleChallenger = traderReport ? envelope.run : undefined;
+          challenger = undefined;
+        }
         out(`  - agent started: ${event.label ?? event.agent} [model ${event.model}]`);
       }
       // Only a finished agent counts as consulted: a started one may have failed before reporting.
       const runAgent = envelope.run ? runs.get(envelope.run) : undefined;
-      if ((event.type === "agent.completed" || event.type === "agent.capped") && runAgent) {
+      if (event.type === "agent.completed" && runAgent) {
+        if (runAgent === "fx-trader-agent" && traderStarts === 1) traderReport = event.report;
+        if (runAgent === "fx-risk-challenger" && envelope.run && envelope.run === eligibleChallenger)
+          challenger = { run: envelope.run, report: event.report };
         agents.add(runAgent);
+        progress?.([...agents]);
       }
+      if (event.type === "agent.capped" && runAgent && agents.delete(runAgent)) progress?.([...agents]);
       if (event.type === "agent.failed") {
-        if (runAgent) agents.delete(runAgent);
+        if (runAgent && agents.delete(runAgent)) progress?.([...agents]);
         out(`  - agent FAILED: ${runAgent ?? "unknown"}: ${event.error?.message ?? ""}`);
       }
     }
     const outcome = await turn.outcome;
     if (outcome.status !== "completed" && outcome.error)
       out(`  [AI ERROR] ${outcome.error.message ?? JSON.stringify(outcome.error)}`);
-    return { answer: outcome.answer, usage: outcome.usage, agents: [...agents], status: outcome.status };
+    return { ...(traderReport ? { traderReport } : {}), ...(challenger ? { challenger } : {}),
+      answer: outcome.answer, usage: outcome.usage, agents: [...agents], status: outcome.status,
+      modelDenied: /please subscribe to model/i.test(outcome.error?.message ?? "") };
   };
 }
 
@@ -173,10 +219,12 @@ function report(event: DeskEvent): void {
     case "poll":
       return;
     case "data-hold":
-      out(`${event.at} [HOLD] ${event.symbol}: ${event.reasons.join("; ")}`);
+      out(
+        `${event.at} [${event.reasons[0]?.startsWith("BLOCKED:") ? "BLOCKED" : "DATA_HOLD"}] ${event.symbol}: ${event.reasons.join("; ")}`,
+      );
       return;
     case "data-ok":
-      out(`${event.at} [DATA OK] ${event.symbol}`);
+      out(`${event.at} [POLL OK] ${event.symbol}: chỉ kiểm tra H1 và tick`);
       return;
     case "baseline":
       out(
@@ -201,10 +249,10 @@ function report(event: DeskEvent): void {
     case "signal": {
       const s = event.signal;
       appendJsonl("signals.jsonl", s);
+      out(`\n${event.at} ===== ${s.symbol} SIGNAL (check order status separately) =====`);
       out(
-        `\n${event.at} ===== ${s.symbol} SIGNAL (for your review only; nothing was sent to the broker) =====`,
+        `FINAL: ${s.final} [${s.displayStatus}]${s.volume !== null ? ` | Risk Engine volume ${s.volume} lot` : ""}`,
       );
-      out(`FINAL: ${s.final}${s.volume !== null ? ` | Risk Engine volume ${s.volume} lot` : ""}`);
       if (s.ai)
         out(
           `AI proposal: ${s.ai.decision} entry ${s.ai.entry} SL ${s.ai.stop_loss} TP ${JSON.stringify(s.ai.take_profit)}`,
@@ -220,48 +268,53 @@ function report(event: DeskEvent): void {
 }
 
 async function main(): Promise<number> {
-  out(`Forex desk (READ-ONLY) | symbols ${symbols.join(", ")} | poll ${pollSeconds}s | data dir ${deskDir}`);
+  out(`Forex desk | symbols ${symbols.join(", ")} | poll ${pollSeconds}s | data dir ${deskDir}`);
+  if (uiOnly) out("UI ONLY: no MT5 bridge, AI worker or external requests.");
   if (args.has("--check")) return check();
 
-  const budget = new AiBudgetGuard(budgetLimitsFromEnv(), join(deskDir, "ai-budget.json"));
+  // The separately approved 19-slot probe never grants the worker a spending allowance.
+  // Polling and --check remain available without enabling the variable-length AI loop.
+  const budget = new AiBudgetGuard({ ...budgetLimitsFromEnv(), maxRunsPerDay: 0 }, join(deskDir, "ai-budget.json"));
+  out("Analysis paused: no approved per-request budget for the full Trading Cycle.");
   const b = budget.snapshot();
+  const perSymbol = dailyCountLimit(process.env.FOREX_MAX_RUNS_PER_SYMBOL_PER_DAY);
+  const limit = (n: number) => (n === Infinity ? "unlimited" : String(n));
   out(
-    `AI budget today: ${b.runs}/${b.limits.maxRunsPerDay} runs, ${b.inputTokens + b.outputTokens}/${b.limits.maxTokensPerDay} tokens, cost ${b.cost ?? "not priced"}`,
+    `AI budget today: ${b.runs}/${limit(b.limits.maxRunsPerDay)} runs, ` +
+      `${b.inputTokens + b.outputTokens}/${limit(b.limits.maxTokensPerDay)} tokens, ` +
+      `${limit(perSymbol)} runs per symbol, cost ${b.cost ?? "not priced"}`,
   );
-  const analyze = await buildAnalyzer();
-  // Trading is armed only when the bridge says so: its mt5_place_order raises unless
-  // MT5_TRADING_ENABLED=1, and this flag mirrors that decision on this side too.
-  const tradingEnabled = process.env.MT5_TRADING_ENABLED?.trim() === "1";
-  const queue = new OrderQueue(mt5, () => tradingEnabled);
-  let lastPollOk = false;
+  // A read-only data worker must not require provider credentials or probe model metadata.
+  const analyze: DeskDeps["analyze"] = budget.check().allowed ? await buildAnalyzer() : async () => {
+    throw new Error("AI requests blocked: no approved cycle budget");
+  };
+  const tradingEnabled = false; // Analysis only, including manual confirmations.
+  const audit = new AuditLog(auditPath(deskDir), out);
+  const controller = new AutoTradingController(join(deskDir, "auto-state.json"), (e) =>
+    audit.append({ kind: e.kind as never, detail: e.detail }),
+  );
+  const gateway = new ExecutionGateway(mt5, () => tradingEnabled, controller);
+  const queue = new OrderQueue(
+    mt5,
+    () => tradingEnabled,
+    gateway,
+    () => controller.canAutoEntry(),
+  );
   let webPort = Number(process.env.FOREX_WEB_PORT ?? 8791);
+  const recentEvents: string[] = [];
+  let lastPollAt: string | null = null;
   const runner = new ForexDeskRunner({
     mt5,
     analyze,
     budget,
-    emit: async (event) => {
-      if (event.type === "signal") {
-        const s = event.signal as DeskSignal;
-        const queued = await queue.offer({
-          at: s.at,
-          symbol: s.symbol,
-          final: s.final,
-          entry: s.ai?.entry,
-          stop_loss: s.ai?.stop_loss,
-          take_profit: s.ai?.take_profit,
-          volume: s.volume,
-        });
-        if (queued && !queue.autoTrade)
-          out(
-            `${event.at} [ORDER WAITING] ${s.final} ${s.symbol}: confirm at http://localhost:${webPort} within 1 hour`,
-          );
-        else if (queued)
-          out(
-            `${event.at} [AUTO TRADE] ${s.final} ${s.symbol}: auto mode placed the order without confirmation`,
-          );
+    permissionVersion: () => controller.version,
+    emit: (event) => {
+      if (event.type !== "poll") {
+        const detail = event.type === "signal" ? `${event.signal.symbol} ${event.signal.displayStatus} ${event.signal.cycle_id}`
+          : event.type === "budget-exhausted" ? event.reason : "symbol" in event ? event.symbol : "";
+        recentEvents.unshift(`${event.at} ${event.type} ${detail}`);
+        if (recentEvents.length > 30) recentEvents.pop();
       }
-      if (event.type === "data-ok" || event.type === "baseline") lastPollOk = true;
-      if (event.type === "data-hold" || event.type === "error") lastPollOk = false;
       report(event);
     },
     symbols,
@@ -269,18 +322,51 @@ async function main(): Promise<number> {
     gate: {
       cooldownMs:
         Number(process.env.FOREX_COOLDOWN_MINUTES ?? 60) * 60_000 || BALANCED_POLICY_DEFAULTS.cooldownMs,
-      maxCallsPerUtcDay: Number(
-        process.env.FOREX_MAX_RUNS_PER_SYMBOL_PER_DAY ?? BALANCED_POLICY_DEFAULTS.maxCallsPerUtcDay,
-      ),
+      maxCallsPerUtcDay: perSymbol,
     },
     analyzeOnStart: args.has("--analyze-now"),
   });
+  const positionManager = new PositionManager({
+    mt5,
+    gateway,
+    controller,
+    audit,
+    emit: (event) => {
+      if (event.type === "executed")
+        out(`${event.at} [POSITION ${event.ok ? "OK" : "FAILED"}] #${event.ticket}: ${event.detail}`);
+      else if (event.type === "proposal")
+        out(
+          `${event.at} [POSITION PROPOSAL] #${event.ticket}: ${event.proposal.action} — ${event.proposal.reasons}`,
+        );
+      else if (event.type === "error") out(`${event.at} [POSITION ERROR] ${event.message}`);
+    },
+    evaluate: async (position) => {
+      // Do not mistake a newer signal for the thesis of an existing ticket.
+      const result = await analyze(positionEvalPrompt(position), new AbortController().signal);
+      budget.record(result.usage);
+      out(
+        `[POSITION EVAL] #${position.ticket} ${position.symbol}: agents ${result.agents.length}, tokens ${result.usage.inputTokens}/${result.usage.outputTokens}`,
+      );
+      if (result.status !== "completed" || !FOREX_AGENT_NAMES.every((name) => result.agents.includes(name)))
+        return null;
+      return parsePositionProposal(result.answer);
+    },
+    budgetAvailable: () => !runner.paused && budget.check().allowed,
+    evalMinutes: Math.max(15, Number(process.env.FOREX_POSITION_EVAL_MINUTES ?? 60) || 60),
+  });
+  const routes = uiOnly ? readModelConfig(configDir).models : undefined;
+  if (uiOnly) runner.paused = true;
   const web = startWebServer(
     {
+      ...(routes ? { uiOnlyRoutes: ["main", ...FOREX_AGENT_NAMES].map(role => ({
+        role, model: routes[role] || "Chưa cấu hình", status: "BLOCKED" as const,
+      })) } : {}),
       runner,
+      worker: () => ({ lastPollAt, pollSeconds, usage: budget.snapshot(), events: recentEvents }),
       queue,
+      controller,
+      positions: () => positionManager.snapshot() as unknown as Record<string, unknown>[],
       signals: () => runner.recentSignals(),
-      mt5Ok: () => lastPollOk,
       setModelConfig: (update) => applyModelConfig(deskDir, update, FOREX_AGENT_NAMES),
       agentNames: FOREX_AGENT_NAMES,
       hasApiKey: () => readModelConfig(deskDir).apiKey !== undefined,
@@ -289,7 +375,7 @@ async function main(): Promise<number> {
   );
   webPort = web.port;
   out(
-    `Web desk: http://localhost:${webPort} (chi may nay) | dat lenh: ${tradingEnabled ? "BAT (MT5_TRADING_ENABLED=1)" : "TAT (thieu MT5_TRADING_ENABLED=1)"}`,
+    `Web desk: http://localhost:${webPort} | DEMO READ-ONLY | giao dịch: TẮT`,
   );
 
   let stopping = false;
@@ -297,18 +383,32 @@ async function main(): Promise<number> {
     if (stopping) return;
     stopping = true;
     out("Stopping...");
+    controller.setAutoEntry(false);
+    controller.setAutoPositionManagement(false);
+    queue.clear();
     runner.stop();
     web.close();
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
 
+  if (uiOnly) {
+    await new Promise<void>((done) => web.server.once("close", () => done()));
+    return 0;
+  }
   do {
     await runner.pollOnce();
+    lastPollAt = new Date().toISOString();
+    if (!args.has("--once")) {
+      await positionManager
+        .sync()
+        .catch((e) => out(`[POSITION SYNC ERROR] ${e instanceof Error ? e.message : String(e)}`));
+    }
     if (args.has("--once")) break;
     await new Promise((r) => setTimeout(r, pollSeconds * 1000));
   } while (!stopping);
   await runner.idle();
+  if (args.has("--once")) web.close();
   return 0;
 }
 

@@ -34,13 +34,19 @@ const num = (value: string | undefined): number | undefined => {
   return parsed;
 };
 
+/** Daily count limits are opt-in. An explicit zero still pauses that activity. */
+export function dailyCountLimit(value: string | undefined): number {
+  if (value?.trim().toLowerCase() === "unlimited") return Infinity;
+  return num(value) ?? Infinity;
+}
+
 export function budgetLimitsFromEnv(env: NodeJS.ProcessEnv = process.env): AiBudgetLimits {
   const maxCost = num(env.FOREX_AI_MAX_COST_PER_DAY);
   const inPrice = num(env.FOREX_AI_INPUT_PRICE_PER_MTOK);
   const outPrice = num(env.FOREX_AI_OUTPUT_PRICE_PER_MTOK);
   return {
-    maxRunsPerDay: num(env.FOREX_AI_MAX_RUNS_PER_DAY) ?? 8,
-    maxTokensPerDay: num(env.FOREX_AI_MAX_TOKENS_PER_DAY) ?? 1_500_000,
+    maxRunsPerDay: dailyCountLimit(env.FOREX_AI_MAX_RUNS_PER_DAY),
+    maxTokensPerDay: dailyCountLimit(env.FOREX_AI_MAX_TOKENS_PER_DAY),
     ...(maxCost !== undefined ? { maxCostPerDay: maxCost } : {}),
     ...(inPrice !== undefined ? { inputPricePerMTok: inPrice } : {}),
     ...(outPrice !== undefined ? { outputPricePerMTok: outPrice } : {}),
@@ -81,9 +87,16 @@ export class AiBudgetGuard {
     if (!this.statePath) return this.fresh();
     try {
       const saved = JSON.parse(readFileSync(this.statePath, "utf8")) as DayState;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(saved.day) || saved.day > this.today() ||
+          new Date(saved.day).toISOString().slice(0, 10) !== saved.day ||
+          ![saved.runs, saved.inputTokens, saved.outputTokens].every(v => Number.isSafeInteger(v) && v >= 0) ||
+          !(saved.cost === null || (Number.isFinite(saved.cost) && saved.cost >= 0))) {
+        throw new Error("Invalid AI budget state");
+      }
       return saved.day === this.today() ? saved : this.fresh();
-    } catch {
-      return this.fresh();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return this.fresh();
+      throw new Error("Cannot verify AI budget; refusing to reset usage", { cause: error });
     }
   }
 
@@ -96,6 +109,7 @@ export class AiBudgetGuard {
   }
 
   private rollover(): void {
+    if (this.state.day > this.today()) throw new Error("UTC clock moved backwards; AI paused");
     if (this.state.day !== this.today()) {
       this.state = this.fresh();
       this.save();
@@ -116,6 +130,8 @@ export class AiBudgetGuard {
         reason: `daily AI token budget reached (${tokens}/${maxTokensPerDay})`,
         state: s,
       };
+    if (maxCostPerDay !== undefined && (!this.pricesKnown() || s.cost === null))
+      return { allowed: false, reason: "AI pricing or historical cost unavailable", state: s };
     if (maxCostPerDay !== undefined && s.cost !== null && s.cost >= maxCostPerDay)
       return {
         allowed: false,

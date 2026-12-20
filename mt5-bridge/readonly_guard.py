@@ -7,14 +7,13 @@ cannot reach a trading function through this object.
 """
 from __future__ import annotations
 
-import os
 from typing import Any
 
 # Functions that read terminal/account/market state or compute hypothetical values.
 ALLOWED_FUNCTIONS = frozenset({
     "initialize", "shutdown", "last_error", "version",
     "terminal_info", "account_info",
-    "symbols_total", "symbol_info", "symbol_info_tick", "symbol_select",
+    "symbols_total", "symbol_info", "symbol_info_tick",
     "copy_rates_from_pos", "copy_rates_range", "copy_ticks_from", "copy_ticks_range",
     "positions_total", "positions_get", "history_deals_get",
     "order_calc_profit", "order_calc_margin",
@@ -55,11 +54,7 @@ class ReadOnlyMt5:
 
     def _initialize(self, *args: Any, **kwargs: Any) -> Any:
         blocked = FORBIDDEN_INITIALIZE_ARGS.intersection(kwargs)
-        # Explicit auto-login is allowed only when trading is enabled (MT5_TRADING_ENABLED=1):
-        # a read-only deployment must always attach to the manually signed-in terminal, but
-        # a trading deployment may sign in to the account pinned via MT5_LOGIN/MT5_PASSWORD/
-        # MT5_SERVER, which mt5_connection verifies against account_info() afterwards.
-        if (blocked or len(args) > 1) and os.environ.get("MT5_TRADING_ENABLED", "").strip() != "1":
+        if blocked or len(args) > 1 or set(kwargs) - {"timeout", "portable"}:
             raise ReadOnlyViolation(
                 "initialize() must not receive login, password or server; "
                 "sign in manually in the MetaTrader 5 terminal instead"

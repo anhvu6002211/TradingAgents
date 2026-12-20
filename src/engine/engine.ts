@@ -35,13 +35,14 @@ import { citationsOf, type EvidenceRecord, EvidenceStore } from "../tools/eviden
 import { type Tool, ToolRegistry } from "../tools/index.js";
 import { calendarContext } from "./calendar.js";
 import { compact, compactionPlan, turnsOf } from "./compaction.js";
-import { type RunRecord, type Skill, TurnRuntime } from "./delegation.js";
+import { type AgentContext, type RunRecord, type Skill, TurnRuntime } from "./delegation.js";
 import type { Memory } from "./memory.js";
 
 export type EngineOptions = {
   client: ModelClient;
   /** A client per agent model: an agent whose file names a `model` runs on its own one. */
   agentClients?: ReadonlyMap<string, ModelClient>;
+  agentContexts?: ReadonlyMap<string, AgentContext>;
   /** The model's route as a session remembers it. */
   route?: RouteName;
   /** Whether a call for data no source here serves brings the one-time sign-up nudge (true unless set). */
@@ -289,6 +290,7 @@ export class Engine {
       main: run,
       client,
       ...(this.options.agentClients?.size ? { agentClients: this.options.agentClients } : {}),
+      ...(this.options.agentContexts ? { agentContexts: this.options.agentContexts } : {}),
       data: registry.list(),
       core: this.options.core ?? [],
       evidence: this.evidence,

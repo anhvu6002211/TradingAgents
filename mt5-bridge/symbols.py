@@ -10,11 +10,13 @@ import re
 from typing import Any
 
 DEFAULT_SYMBOLS = ("EURUSD", "GBPUSD", "XAUUSD", "BTCUSD")
+LEGACY_DESK_SYMBOLS = ('EURUSDc', 'GBPUSDc', 'XAUUSDc', 'BTCUSDc')
+LIVE_DESK_SYMBOLS = (*LEGACY_DESK_SYMBOLS, 'ETHUSDc')
 SYMBOL_PATTERN = re.compile(r"^[A-Za-z0-9._#\-]{3,32}$")
 
 # Broker variants (XAUUSDm, BTCUSD.r, GOLD#) share their root's asset class.
 _METAL = re.compile(r"^(XAU|XAG|GOLD|SILVER)")
-_CRYPTO = re.compile(r"^(BTC|XBT|BITCOIN)")
+_CRYPTO = re.compile(r"^(BTC|XBT|BITCOIN|ETHUSD)")
 
 TRADE_MODES = {0: "disabled", 1: "long-only", 2: "short-only", 3: "close-only", 4: "full"}
 
@@ -38,7 +40,7 @@ def allowed_symbols() -> tuple[str, ...]:
 
 
 def asset_class(symbol: str) -> str:
-    """'metal' (gold/silver), 'crypto' (bitcoin) or 'fx'. Decides default limits and session rules."""
+    """'metal' (gold/silver), 'crypto' (bitcoin or ether/USD) or 'fx'. Decides default limits and session rules."""
     upper = symbol.upper()
     if _METAL.match(upper):
         return "metal"

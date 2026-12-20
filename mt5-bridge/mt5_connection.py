@@ -53,6 +53,7 @@ class Mt5Connection:
         self,
         *,
         loader: Callable[[], Any] = _default_loader,
+        live_entry: bool = False,
         terminal_path: str | None = None,
         timeout_ms: int | None = None,
         max_attempts: int | None = None,
@@ -61,6 +62,18 @@ class Mt5Connection:
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self._loader = loader
+        self._account_mode = os.environ.get("MT5_READONLY_ACCOUNT", "demo").strip()
+        self._expected_login = os.environ.get("MT5_LOGIN", "").strip()
+        self._expected_server = os.environ.get("MT5_SERVER", "").strip()
+        if self._account_mode not in ("demo", "real"):
+            raise Mt5ConnectionError("Invalid read-only account mode")
+        if live_entry and (self._account_mode != 'real' or not os.environ.get('MT5_TERMINAL_PATH')):
+            raise Mt5ConnectionError('Live worker requires a pinned REAL terminal')
+        if self._account_mode == "real" and (
+            os.environ.get("MT5_TRADING_ENABLED") != ("1" if live_entry else "0") or not self._expected_login.isdecimal()
+            or not self._expected_server or os.environ.get("MT5_PASSWORD")
+        ):
+            raise Mt5ConnectionError("REAL read-only requires trading OFF and a pinned terminal account, without credentials")
         self._terminal_path = terminal_path if terminal_path is not None else os.environ.get("MT5_TERMINAL_PATH")
         self._timeout_ms = int(timeout_ms if timeout_ms is not None else _env_float("MT5_INIT_TIMEOUT_MS", 10_000))
         self._max_attempts = int(max_attempts if max_attempts is not None else _env_float("MT5_RECONNECT_ATTEMPTS", 3))
@@ -81,14 +94,6 @@ class Mt5Connection:
             self._mt5 = ReadOnlyMt5(self._loader())
         return self._mt5
 
-    @property
-    def raw_module(self):
-        """The raw MetaTrader5 module, for the order executor only (TradingMt5 wraps it).
-
-        Deliberately not used by the read-only service: everything there stays on ReadOnlyMt5.
-        """
-        return self._loader()
-
     def preload(self) -> None:
         """Import MetaTrader5 now, without connecting to the terminal.
 
@@ -102,20 +107,8 @@ class Mt5Connection:
 
     def _initialize_once(self) -> None:
         mt5 = self._module()
-        # Optional auto-login: when MT5_LOGIN / MT5_PASSWORD / MT5_SERVER are set in the
-        # environment (never written to any file), initialize() signs in to that account
-        # itself instead of relying on the account the terminal was manually signed in to.
-        account_id = os.environ.get("MT5_LOGIN", "").strip()
-        secret = os.environ.get("MT5_PASSWORD", "")
-        broker_server = os.environ.get("MT5_SERVER", "").strip()
+        # Never change the signed-in account. MT5_LOGIN is only a pin checked below.
         kwargs = {"timeout": self._timeout_ms}
-        if account_id and secret and broker_server:
-            try:
-                kwargs["login"] = int(account_id)
-            except ValueError as exc:
-                raise Mt5ConnectionError(f"MT5_LOGIN must be an account number, got {account_id!r}") from exc
-            kwargs["password"] = secret
-            kwargs["server"] = broker_server
         ok = mt5.initialize(self._terminal_path, **kwargs) if self._terminal_path else mt5.initialize(**kwargs)
         if not ok:
             code = mt5.last_error()
@@ -123,8 +116,6 @@ class Mt5Connection:
             raise Mt5ConnectionError(_explain_initialize_error(code))
         self._initialized = True
         self._offset = None
-        if account_id and secret and broker_server:
-            log.info("MT5 initialized with explicit sign-in to account %s on %s", account_id, broker_server)
 
     def _healthy(self) -> tuple[bool, str]:
         mt5 = self._module()
@@ -133,15 +124,16 @@ class Mt5Connection:
             return False, f"terminal_info unavailable: {mt5.last_error()}"
         if not getattr(terminal, "connected", False):
             return False, "MT5 terminal is running but not connected to the broker trade server"
-        if mt5.account_info() is None:
+        account = mt5.account_info()
+        if account is None:
             return False, f"No signed-in MT5 account: {mt5.last_error()}"
-        # When the operator pins an account, refuse to run against any other one.
-        expected = os.environ.get("MT5_LOGIN", "").strip()
-        if expected and str(getattr(mt5.account_info(), "login", "")) != expected:
-            return False, (
-                f"wrong MT5 account signed in: terminal has {getattr(mt5.account_info(), 'login', '?')}, "
-                f"MT5_LOGIN expects {expected}"
-            )
+        mode = getattr(account, "trade_mode", None)
+        if type(mode) is not int or ACCOUNT_TRADE_MODES.get(mode) != self._account_mode:
+            return False, "Unexpected account type for read-only access"
+        if self._expected_login and str(getattr(account, "login", "")) != self._expected_login:
+            return False, "Signed-in account does not match the configured account"
+        if self._account_mode == "real" and getattr(account, "server", None) != self._expected_server:
+            return False, "Unexpected broker server for REAL read-only access"
         return True, "ok"
 
     def ensure(self) -> ReadOnlyMt5:

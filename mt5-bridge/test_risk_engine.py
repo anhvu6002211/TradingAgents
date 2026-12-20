@@ -2,11 +2,12 @@ import os
 import unittest
 from unittest import mock
 
+from market_data import iso_utc
 from risk_engine import RiskConfig, RiskConfigError, calculate_position_size, evaluate_trade_proposal
 
 
 BASE = dict(
-    balance=1000, per_trade_risk_pct=0.01, max_total_risk_pct=0.02,
+    balance=1000, per_trade_risk_pct=0.01, max_total_risk_pct=0.01,
     loss_per_lot=100, costs_per_lot=2, volume_min=0.01,
     volume_max=100, volume_step=0.01, existing_position_risks=[],
 )
@@ -27,7 +28,7 @@ class RiskEngineTests(unittest.TestCase):
     def test_aggregates_existing_risk(self):
         result = calculate_position_size(**(BASE | {"existing_position_risks": [20]}))
         self.assertFalse(result["approved"])
-        self.assertIn("total-risk", result["reason"])
+        self.assertIn("One-position", result["reason"])
 
     def test_fails_closed_for_unknown_existing_risk(self):
         result = calculate_position_size(**(BASE | {"existing_position_risks": [None]}))
@@ -41,9 +42,10 @@ class RiskEngineTests(unittest.TestCase):
 
 SPECS = {"eligible_for_trade_analysis": True, "eligibility_problems": [], "point": 0.00001,
          "volume_min": 0.01, "volume_max": 100.0, "volume_step": 0.01, "trade_stops_level": 10}
-TICK = {"fresh": True, "age_seconds": 1.0, "bid": 1.10000, "ask": 1.10012, "spread_points": 12, "problems": []}
+NOW = 1767500000
+TICK = {"time_utc": iso_utc(NOW - 1), "as_of_utc": iso_utc(NOW), "fresh": True, "age_seconds": 1.0, "bid": 1.10000, "ask": 1.10012, "spread_points": 12, "problems": []}
 ACCOUNT = {"currency": "USD", "balance": 10_000.0, "equity": 10_000.0, "margin_free": 10_000.0}
-CONFIG = RiskConfig(costs_per_lot=7.0)
+CONFIG = RiskConfig(costs_per_lot=7.0, costs_currency="USD")
 
 
 def profit_usd(side):
@@ -59,7 +61,7 @@ def evaluate(**overrides):
     args = dict(side=side, entry_price=1.10012 if side == "buy" else 1.10000,
                 stop_loss_price=1.09812 if side == "buy" else 1.10200, specs=SPECS, tick=TICK,
                 account=ACCOUNT, existing_position_risks=[], config=CONFIG,
-                profit_for=profit_usd(side), margin_for=lambda v: 1100.0 * v)
+                clock=lambda: NOW, profit_for=profit_usd(side), margin_for=lambda v: 1100.0 * v)
     args.update(overrides)
     return evaluate_trade_proposal(**args)
 
@@ -86,6 +88,16 @@ class TradeProposalTests(unittest.TestCase):
         self.assertEqual(stale["decision"], "HOLD")
         self.assertTrue(any("stale" in x for x in stale["reasons"]))
 
+    def test_tick_time_is_authoritative_even_when_flag_is_fresh(self):
+        for patch in ({"age_seconds": -0.001}, {"age_seconds": True}, {"time_utc": None},
+                      {"time_utc": iso_utc(NOW + .001)}, {"as_of_utc": iso_utc(NOW + .001)},
+                      {"time_utc": iso_utc(NOW - 30.001)}, {"as_of_utc": iso_utc(NOW - 2)}):
+            with self.subTest(patch=patch):
+                self.assertEqual(evaluate(tick=TICK | patch)["decision"], "HOLD")
+        self.assertEqual(evaluate(tick=TICK | {"time_utc": iso_utc(NOW-30), "age_seconds":30})["decision"],
+                         "RISK_APPROVED")
+        self.assertEqual(evaluate(clock=iter([NOW, NOW+30]).__next__)["decision"], "HOLD")
+
     def test_hold_when_entry_far_from_market(self):
         r = evaluate(entry_price=1.10500, stop_loss_price=1.10300)
         self.assertEqual(r["decision"], "HOLD")
@@ -102,11 +114,13 @@ class TradeProposalTests(unittest.TestCase):
         self.assertEqual(r["decision"], "HOLD")
         self.assertTrue(any("no stop-loss" in x for x in r["reasons"]))
 
-    def test_aggregate_two_percent_cap(self):
-        r = evaluate(existing_position_risks=[150.0])  # 2% cap = 200 -> only 50 left
-        self.assertEqual(r["decision"], "RISK_APPROVED")
-        self.assertLessEqual(r["sizing"]["combined_risk"], 200.0)
-        self.assertEqual(evaluate(existing_position_risks=[200.0])["decision"], "HOLD")
+    def test_single_position_even_when_protected_and_hard_cap(self):
+        for risk in [0.0, 1.0, 150.0]:
+            self.assertEqual(evaluate(existing_position_risks=[risk])["decision"], "HOLD")
+        for per, total in [(0.01, 0.02), (0.02, 0.02), (0, 0.01)]:
+            cfg = RiskConfig(per_trade_risk_pct=per, max_total_risk_pct=total, costs_per_lot=7, costs_currency="USD")
+            self.assertEqual(evaluate(config=cfg)["decision"], "HOLD")
+        self.assertEqual(evaluate(account=ACCOUNT | {"equity": float("nan")})["decision"], "HOLD")
 
     def test_uses_lower_of_balance_and_equity(self):
         r = evaluate(account=ACCOUNT | {"equity": 5_000.0})
@@ -153,6 +167,24 @@ class SymbolConfigTests(unittest.TestCase):
         self.assertEqual(gold3.max_spread_points, 500)    # same 0.50 USD on a 3-digit quote
         self.assertEqual(btc.max_spread_points, 5000)     # 50 USD
         self.assertEqual(btc.max_entry_deviation_points, 10000)
+
+    def test_desk_btc_cent_distance_is_price_based_and_opt_in(self):
+        key = 'MT5_MAX_ENTRY_DEVIATION_USD_BTCUSDC'
+        with mock.patch.dict(os.environ, {}, clear=True):
+            symbols = ('BTCUSDc', 'BTCUSD', 'BTCUSD.r', 'XAUUSDc', 'EURUSDc', 'GBPUSDc')
+            baseline = {s: RiskConfig.for_symbol(s, .01) for s in symbols}
+            self.assertEqual(baseline['BTCUSDc'].max_entry_deviation_points, 10000)
+            os.environ[key] = '500'
+            self.assertEqual(RiskConfig.for_symbol('BTCUSDc', .01), baseline['BTCUSDc'])
+            os.environ[key] = '250'
+            for symbol in symbols[1:]:
+                self.assertEqual(RiskConfig.for_symbol(symbol, .01), baseline[symbol])
+            for point, limit in ((.01, 25000), (.001, 250000)):
+                cfg = RiskConfig.for_symbol('BTCUSDc', point)
+                self.assertEqual(cfg.max_entry_deviation_points, limit)
+                self.assertEqual((cfg.max_spread_points * point, cfg.slippage_points * point), (50, 30))
+            os.environ['MT5_MAX_ENTRY_DEVIATION_POINTS_BTCUSDC'] = '9000'
+            self.assertEqual(RiskConfig.for_symbol('BTCUSDc', .01).max_entry_deviation_points, 9000)
 
     def test_per_symbol_settings_override_and_costs_must_be_per_symbol(self):
         env = self.CLEAN | {"MT5_ESTIMATED_COSTS_PER_LOT": "7", "MT5_MAX_SPREAD_POINTS_BTCUSD": "3000",

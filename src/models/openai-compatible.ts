@@ -64,16 +64,28 @@ export function openAICompatibleClient(config: OpenAICompatibleConfig): ModelCli
 export async function serverContextWindow(
   config: Pick<OpenAICompatibleConfig, "baseURL" | "model" | "apiKey" | "fetch">,
 ): Promise<number | undefined> {
+  return (await serverModelLimits(config))?.window;
+}
+
+/** Read only explicitly reported token counts for the exact ID. Never infer limits from its name. */
+export async function serverModelLimits(
+  config: Pick<OpenAICompatibleConfig, "baseURL" | "model" | "apiKey" | "fetch">,
+): Promise<{ window?: number; input?: number; output?: number } | undefined> {
   try {
     const response = await (config.fetch ?? fetch)(`${config.baseURL.replace(/\/$/, "")}/models`, {
       headers: config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {},
       signal: AbortSignal.timeout(REQUEST_MS.modelProbe),
     });
     if (!response.ok) return undefined;
-    const body = (await response.json()) as { data?: { id?: unknown; max_model_len?: unknown }[] };
+    const body = (await response.json()) as { data?: Record<string, unknown>[] };
     const entry = body.data?.find((item) => item.id === config.model);
-    const window = entry?.max_model_len;
-    return typeof window === "number" && Number.isInteger(window) && window > 0 ? window : undefined;
+    if (!entry) return undefined;
+    const tokens = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n > 0;
+    return {
+      ...(tokens(entry.max_model_len) ? { window: entry.max_model_len } : {}),
+      ...(tokens(entry.max_input_tokens) ? { input: entry.max_input_tokens } : {}),
+      ...(tokens(entry.max_output_tokens) ? { output: entry.max_output_tokens } : {}),
+    };
   } catch {
     return undefined;
   }

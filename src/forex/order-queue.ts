@@ -5,16 +5,17 @@
  *
  * Safety rules enforced here (fail closed):
  * - a queued order expires after one hour (the market has moved on);
- * - at most MAX_OPEN_ORDERS positions the desk has placed stay open at once (checked live
- *   against mt5_get_open_positions, counting only the desk's own magic);
+ * - the account must be flat, including manual positions;
  * - the Risk Engine's approved volume is the one sent; the queue never re-sizes an order;
  * - every order carries a stop-loss (the Risk Engine's approval already required one).
  */
+import { randomUUID } from "node:crypto";
+import type { ExecutionGateway } from "./execution-gateway.js";
 import type { Mt5Caller } from "./mt5-tools.js";
 
 /** The magic the bridge stamps on the desk's orders (mt5-bridge/order_exec.py DESK_MAGIC). */
 export const DESK_MAGIC = 26051;
-export const MAX_OPEN_ORDERS = 3;
+export const MAX_OPEN_ORDERS = 1;
 const ORDER_TTL_MS = 60 * 60 * 1000;
 
 export type PendingOrder = {
@@ -51,12 +52,11 @@ export type QueueSnapshot = {
 export class OrderQueue {
   private readonly pending = new Map<string, PendingOrder>();
   private readonly outcomes: OrderOutcome[] = [];
-  private nextId = 1;
-  private auto = false;
-
   constructor(
     private readonly mt5: Mt5Caller,
     private readonly tradingEnabled: () => boolean,
+    private readonly gateway: Pick<ExecutionGateway, "execute">,
+    private readonly autoEnabled: () => boolean,
     private readonly now: () => number = Date.now,
     private readonly keepOutcomes = 50,
   ) {}
@@ -66,16 +66,20 @@ export class OrderQueue {
     at: string;
     symbol: string;
     final: string;
+    status: string | undefined;
     entry: number | null | undefined;
     stop_loss: number | null | undefined;
     take_profit: number[] | null | undefined;
     volume: number | null | undefined;
   }): Promise<PendingOrder | null> {
+    if (signal.status !== "READY_TO_EXECUTE") return null;
     if (signal.final !== "BUY" && signal.final !== "SELL") return null;
     if (!signal.entry || !signal.stop_loss || typeof signal.volume !== "number" || signal.volume <= 0)
       return null;
     this.expire();
-    const id = `o${this.nextId++}`;
+    const expires = Date.parse(signal.at) + ORDER_TTL_MS;
+    if (!Number.isFinite(expires) || expires <= this.now() || !Number.isFinite(signal.volume)) return null;
+    const id = randomUUID();
     const order: PendingOrder = {
       id,
       signal: {
@@ -88,85 +92,56 @@ export class OrderQueue {
         volume: signal.volume,
       },
       placedAt: new Date(this.now()).toISOString(),
-      expiresAt: new Date(this.now() + ORDER_TTL_MS).toISOString(),
+      expiresAt: new Date(expires).toISOString(),
     };
     this.pending.set(id, order);
-    // Auto mode: confirm immediately. This goes through confirm()'s own checks
-    // (trading flag, open-order limit) — auto mode never bypasses a safety rule.
-    if (this.auto) {
-      const outcome = await this.confirm(id);
-      if (outcome.status !== "placed") this.pending.delete(id);
-    }
+    if (this.autoTrade) await this.submit(id, true);
     return order;
   }
 
-  /** Turns auto-placement on or off; returns the new state. */
-  setAuto(on: boolean): boolean {
-    this.auto = Boolean(on);
-    return this.auto;
-  }
-
   get autoTrade(): boolean {
-    return this.auto;
+    return this.tradingEnabled() && this.autoEnabled();
   }
 
-  /** The user's confirm button: sends the order through the bridge, or refuses. */
-  async confirm(id: string): Promise<OrderOutcome> {
+  clear(): void {
+    this.pending.clear();
+  }
+
+  confirm(id: string): Promise<OrderOutcome> {
+    return this.submit(id, false);
+  }
+
+  private async submit(id: string, automatic: boolean): Promise<OrderOutcome> {
     this.expire();
     const order = this.pending.get(id);
     const at = new Date(this.now()).toISOString();
-    if (!order) {
-      return { id, status: "rejected", at, detail: "no such pending order (or it expired)" };
-    }
-    if (!this.tradingEnabled()) {
-      return {
-        id,
-        status: "rejected",
-        at,
-        detail: "order placement is disabled: start the bridge with MT5_TRADING_ENABLED=1",
-      };
-    }
-    try {
-      const open = await this.deskOpenOrders();
-      if (open >= MAX_OPEN_ORDERS) {
-        return {
-          id,
-          status: "rejected",
-          at,
-          detail: `the desk already has ${open} open orders (limit ${MAX_OPEN_ORDERS})`,
-        };
-      }
-      const tp = order.signal.take_profit.at(-1);
-      const result = (await this.mt5.callTool("mt5_place_order", {
-        symbol: order.signal.symbol,
-        side: order.signal.final === "BUY" ? "buy" : "sell",
-        volume: order.signal.volume,
-        stop_loss: order.signal.stop_loss,
-        ...(tp ? { take_profit: tp } : {}),
-      })) as Record<string, unknown>;
-      this.pending.delete(id);
-      const outcome: OrderOutcome = {
-        id,
-        status: result?.placed === true ? "placed" : "failed",
-        at,
-        detail:
-          result?.placed === true
-            ? `${order.signal.final} ${order.signal.symbol} ${order.signal.volume} lot placed`
-            : `bridge answer without confirmation: ${JSON.stringify(result).slice(0, 300)}`,
-        result,
-      };
-      this.outcomes.unshift(outcome);
-      return outcome;
-    } catch (error) {
-      const outcome: OrderOutcome = {
-        id,
-        status: "failed",
-        at,
-        detail: error instanceof Error ? error.message : String(error),
-      };
-      this.outcomes.unshift(outcome);
-      return outcome;
-    }
+    if (!order) return { id, status: "rejected", at, detail: "order expired, consumed or unknown" };
+    // Claim synchronously: double-clicks and uncertain writes cannot retry this id.
+    this.pending.delete(id);
+    const signal = order.signal;
+    const tp = signal.take_profit.at(-1);
+    const result = await this.gateway.execute({
+      action: "open",
+      automatic,
+      expiresAt: Date.parse(order.expiresAt),
+      symbol: signal.symbol,
+      side: signal.final === "BUY" ? "buy" : "sell",
+      entry_price: signal.entry,
+      volume: signal.volume,
+      stop_loss: signal.stop_loss,
+      ...(tp !== undefined ? { take_profit: tp } : {}),
+    });
+    const outcome: OrderOutcome = {
+      id,
+      at: result.at,
+      status: result.ok ? "placed" : "failed",
+      detail: result.detail,
+      ...(result.result ? { result: result.result } : {}),
+    };
+    if (result.ok) this.clear();
+    this.outcomes.unshift(outcome);
+    this.outcomes.length = Math.min(this.outcomes.length, this.keepOutcomes);
+    return outcome;
   }
 
   /** The user's dismiss button: drop the signal without placing anything. */
@@ -180,7 +155,7 @@ export class OrderQueue {
       pending: [...this.pending.values()],
       outcomes: this.outcomes.slice(0, this.keepOutcomes),
       tradingEnabled: this.tradingEnabled(),
-      autoTrade: this.auto,
+      autoTrade: this.autoTrade,
       openOrders: -1, // filled in by the web layer, which can await the count
     };
   }
@@ -189,12 +164,12 @@ export class OrderQueue {
     return this.deskOpenOrders().catch(() => -1);
   }
 
-  /** Open positions carrying the desk's magic, per the bridge's open_positions rows. */
+  /** The limit applies to the whole account, including manual positions. */
   private async deskOpenOrders(): Promise<number> {
     const positions = (await this.mt5.callTool("mt5_get_open_positions", {})) as {
       positions?: { magic?: number }[];
     };
-    return (positions.positions ?? []).filter((p) => p.magic === DESK_MAGIC).length;
+    return positions.positions?.length ?? -1;
   }
 
   private expire(): void {

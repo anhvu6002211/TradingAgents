@@ -100,6 +100,17 @@ class CandleTests(unittest.TestCase):
         _, q = candles("H1", rows)
         self.assertTrue(q["stale"])
 
+    def test_stale_threshold_boundary(self):
+        rows = make_rates(last_closed_open_utc=last_open(NOW_UTC, 3600), timeframe_s=3600, count=12,
+                          include_forming=False)
+        last_close = last_open(NOW_UTC, 3600) + 3600
+        _, fresh = candles("H1", rows, now=last_close + 3780)
+        self.assertTrue(fresh["valid"], fresh)
+        self.assertFalse(fresh["stale"], fresh)
+        _, stale = candles("H1", rows, now=last_close + 3781)
+        self.assertTrue(stale["valid"], stale)
+        self.assertTrue(stale["stale"], stale)
+
     def test_empty_history_is_invalid(self):
         out, q = candles("H4", [])
         self.assertEqual(out, [])
@@ -124,6 +135,15 @@ class TickTests(unittest.TestCase):
                        now_utc=NOW_UTC, max_age_s=30)
         self.assertFalse(t["fresh"])
         self.assertIn("old", t["problems"][0])
+
+    def test_tick_precision_and_hard_age_limit(self):
+        for delta_ms, expected in [(1, False), (1000, False), (0, True), (-30000, True), (-30001, False)]:
+            tick = self.mt5.make_tick(1.1, 12, 0)
+            tick.time_msc = int(tick.time * 1000) + delta_ms
+            tick.time = tick.time_msc // 1000
+            result = build_tick(tick, point=.00001, offset_seconds=SERVER_OFFSET,
+                                now_utc=NOW_UTC, max_age_s=60)
+            self.assertEqual(result["fresh"], expected, delta_ms)
 
     def test_wrong_offset_is_detected_as_future_tick(self):
         t = build_tick(self.mt5.make_tick(1.1, 12, 1), point=0.00001, offset_seconds=0,

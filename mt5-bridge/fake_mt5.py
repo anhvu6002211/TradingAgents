@@ -122,8 +122,10 @@ class FakeMt5:
     def positions_total(self):
         return len(self.positions)
 
-    def positions_get(self):
-        return tuple(self.positions)
+    def positions_get(self, ticket=None):
+        if ticket is None:
+            return tuple(self.positions)
+        return tuple(p for p in self.positions if p.ticket == ticket)
 
     def history_deals_get(self, position=None):
         return tuple(self.deals.get(position, ()))

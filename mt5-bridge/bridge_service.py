@@ -10,15 +10,65 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from market_data import TIMEFRAME_SECONDS, build_candles, build_tick, iso_utc
+from analysis_clock import AnalysisClock, MAX_LEAD
+from market_analysis import InvalidData, build as build_market_context, compact_market_context, detect
+from market_analysis.quality import number, read_bars, timestamp, utc
+from market_data import FUTURE_TICK_PROBLEM, TIMEFRAME_SECONDS, build_candles, build_tick, iso_utc
 from mt5_connection import ACCOUNT_TRADE_MODES, Mt5Connection
-from risk_engine import RiskConfig, evaluate_trade_proposal
+from risk_engine import RiskConfig, RiskConfigError, evaluate_trade_proposal
 from symbols import allowed_symbols, asset_class, describe_specs, require_allowed, validate_symbol_name
 
 SOURCE = "MetaTrader 5 terminal via local read-only bridge"
 DEFAULT_SNAPSHOT_COUNTS = {"H4": 60, "H1": 72, "M15": 64}
+FUTURE_TICK_RETRY_SECONDS = 0.100
 # Longest mid-week gap accepted as a scheduled daily break, per asset class (FX has none).
 SESSION_BREAK_SECONDS = {"metal": 2 * 3600, "crypto": 2 * 3600}
+
+
+# Only these locally defined codes may cross the compact Desk boundary.
+_CONTEXT_ERRORS = frozenset({
+    'INVALID_TIME', 'INVALID_NUMBER', 'INVALID_SPECS', 'INVALID_SPREAD', 'SPREAD_LIMIT',
+    'INVALID_TICK_TIME', 'FUTURE_TICK', 'STALE_OR_FUTURE_SNAPSHOT', 'UPSTREAM_QUALITY',
+    'INVALID_COLUMNS', 'INVALID_ROW_COUNT', 'INVALID_ROW', 'UNALIGNED_OR_FORMING',
+    'UNORDERED_OR_OVERLAPPING', 'INVALID_OHLC', 'INVALID_TICK_VOLUME', 'STALE_BARS',
+    'MISMATCHED_CANDLE_TIME', 'MALFORMED_SNAPSHOT', 'INVALID_SYMBOL', 'INVALID_SOURCE',
+})
+
+
+def _context_failure(exc: InvalidData, snapshot: dict, cutoff: float) -> str:
+    code = exc.args[0] if len(exc.args) == 1 else None
+    if type(code) is not str or code not in _CONTEXT_ERRORS:
+        return 'INVALID_DATA'
+    if code == 'INVALID_TICK_TIME':
+        try:
+            age = cutoff - timestamp(snapshot['tick']['time_utc'])
+        except (KeyError, TypeError, InvalidData):
+            return code
+        if age < 0:
+            return 'FUTURE_TICK'
+        if age > 30:
+            return 'STALE_TICK'
+    return code
+
+
+def _desk_hold_reason(snapshot: dict) -> str:
+    """Diagnose an already rejected snapshot without copying broker text or fetching again."""
+    for tf in ('H4', 'H1', 'M15'):
+        quality = snapshot['timeframes'][tf]['quality']
+        if not quality['valid']:
+            return f'{tf}_INVALID'
+        if quality['stale']:
+            return f'{tf}_STALE'
+    if not snapshot['tick'].get('fresh'):
+        return 'TICK_INVALID'
+    if not snapshot['specs']['eligible_for_trade_analysis']:
+        return 'SPECS_INVALID'
+    spread = snapshot['tick'].get('spread_points')
+    if spread is None:
+        return 'SPREAD_MISSING'
+    if spread > snapshot['limits_points']['max_spread']:
+        return 'SPREAD_LIMIT'
+    return 'HOLD'
 
 
 class Mt5Service:
@@ -34,8 +84,8 @@ class Mt5Service:
         info = mt5.symbol_info(symbol)
         if info is None:
             raise RuntimeError(f"Symbol {symbol} does not exist on this broker: {mt5.last_error()}")
-        if not info.visible and not mt5.symbol_select(symbol, True):
-            raise RuntimeError(f"Cannot add {symbol} to Market Watch: {mt5.last_error()}")
+        if not info.visible:
+            raise RuntimeError(f"{symbol} is not visible in Market Watch; read-only mode cannot add it")
         return mt5, info
 
     def _offset(self, symbol: str) -> tuple[int | None, str]:
@@ -50,7 +100,27 @@ class Mt5Service:
     def health(self) -> dict[str, Any]:
         report = self.conn.health()
         report["enabled_symbols"] = list(allowed_symbols())
+        currency = (report.get('account') or {}).get('currency')
+        report['fee_checks'] = {s: self.fee_check(s, currency) for s in report['enabled_symbols']}
         return report
+
+    def fee_check(self, symbol: str, currency: Any) -> dict:
+        require_allowed(symbol)
+        try:
+            config = self._risk_config(symbol, None)
+        except RiskConfigError as exc:
+            return {'status': 'BLOCKED', 'reason': str(exc)}
+        issue = config.fee_issue(currency)
+        if issue and config.costs_currency and isinstance(currency, str) and currency.strip():
+            # This message reaches the web UI and event log. Never echo arbitrary input.
+            def unit(value):
+                code = value.strip().upper()
+                return code if len(code) == 3 and code.isascii() and code.isalpha() else '?'
+
+            issue += f' (Desk={unit(config.costs_currency)}, MT5={unit(currency)})'
+        return {'status': 'BLOCKED' if issue else 'OK', 'setting': config.costs_setting,
+                'reason': issue, 'unit_confirmed': bool(config.costs_currency and isinstance(currency, str)
+                                                       and config.costs_currency == currency.strip().upper())}
 
     def account_snapshot(self) -> dict[str, Any]:
         mt5 = self.conn.ensure()
@@ -79,7 +149,9 @@ class Mt5Service:
         return {"symbol": symbol, "source": SOURCE, "as_of_utc": iso_utc(self.clock()),
                 "analysis_enabled": enabled, **specs}
 
-    def tick(self, symbol: str) -> dict[str, Any]:
+    def tick(self, symbol: str, *, retry_future: bool = False,
+             analysis_clock: AnalysisClock | None = None) -> dict[str, Any]:
+        """Only explicit analysis calls may wait for a verified lead. Never edit the feed clock."""
         mt5, info = self._symbol(symbol)
         tick = mt5.symbol_info_tick(symbol)
         if tick is None:
@@ -91,8 +163,30 @@ class Mt5Service:
                     "bid": float(tick.bid), "ask": float(tick.ask), "fresh": False,
                     "spread_points": round((tick.ask - tick.bid) / info.point) if info.point else None,
                     "problems": [offset_source], "server_utc_offset_source": offset_source}
+        config = self._risk_config(symbol, info.point)
         result = build_tick(tick, point=float(info.point), offset_seconds=offset, now_utc=now,
-                            max_age_s=self._risk_config(symbol, info.point).max_tick_age_seconds)
+                            max_age_s=config.max_tick_age_seconds)
+        if (retry_future and result['problems'] == [FUTURE_TICK_PROBLEM]
+                and result['spread_points'] is not None
+                and 0 <= result['spread_points'] <= config.max_spread_points):
+            lead = -result['age_seconds']
+            if (analysis_clock is not None and lead <= MAX_LEAD and analysis_clock.supports(lead, now)):
+                # Hold the original observation until its real timestamp. Never advance the
+                # clock, rewrite time_utc, or chase successively newer ticks on a busy feed.
+                started = time.monotonic()
+                time.sleep(lead)
+                observed = self.clock()
+                elapsed = time.monotonic() - started
+                if (lead <= elapsed <= lead + .25 and abs(observed - now - elapsed) <= .015
+                        and observed - now >= lead and analysis_clock.supports(lead, observed)):
+                    result = build_tick(tick, point=float(info.point), offset_seconds=offset,
+                                        now_utc=observed, max_age_s=config.max_tick_age_seconds)
+                    now = observed
+                    result['analysis_wait_ms'] = round(elapsed * 1000)
+            elif round(lead, 6) <= FUTURE_TICK_RETRY_SECONDS:
+                # Existing independent reread only; a second future quote still fails.
+                time.sleep(FUTURE_TICK_RETRY_SECONDS)
+                return self.tick(symbol, retry_future=False)
         return {"symbol": symbol, "source": SOURCE, "as_of_utc": iso_utc(now),
                 "server_utc_offset_hours": offset / 3600, "server_utc_offset_source": offset_source,
                 **result}
@@ -152,9 +246,11 @@ class Mt5Service:
                 commission = float(sum(float(getattr(d, "commission", 0) or 0) + float(getattr(d, "fee", 0) or 0)
                                        for d in deals))
             rows.append({
-                "ticket": int(p.ticket), "symbol": p.symbol, "direction": "BUY" if buy else "SELL",
+                "ticket": int(p.ticket), "identifier": getattr(p, "identifier", None),
+                "symbol": p.symbol, "direction": "BUY" if buy else "SELL",
                 "volume": float(p.volume), "open_price": float(p.price_open),
                 "current_price": float(p.price_current),
+                "magic": int(p.magic),
                 "stop_loss": float(p.sl) if p.sl else None, "take_profit": float(p.tp) if p.tp else None,
                 "floating_profit": float(p.profit), "swap": float(p.swap),
                 "commission": commission, "commission_known": commission is not None,
@@ -207,7 +303,7 @@ class Mt5Service:
             side=side, entry_price=entry_price, stop_loss_price=stop_loss_price, specs=specs,
             tick=tick, account=account,
             existing_position_risks=[p["risk_to_stop_account_currency"] for p in positions["positions"]],
-            config=config, profit_for=profit_for, margin_for=margin_for,
+            config=config, profit_for=profit_for, margin_for=margin_for, clock=self.clock,
         )
         return {
             "symbol": symbol, "side": side, "entry_price": entry_price, "stop_loss_price": stop_loss_price,
@@ -223,11 +319,12 @@ class Mt5Service:
             **result,
         }
 
-    def market_snapshot(self, symbol: str, counts: dict[str, int] | None = None) -> dict[str, Any]:
+    def market_snapshot(self, symbol: str, counts: dict[str, int] | None = None, *,
+                        analysis_clock: AnalysisClock | None = None) -> dict[str, Any]:
         """One timestamped bundle for the agents: H4/H1/M15 closed candles, tick, specs and verdict."""
         counts = {**DEFAULT_SNAPSHOT_COUNTS, **(counts or {})}
         specs = self.symbol_specs(symbol)
-        tick = self.tick(symbol)
+        tick = self.tick(symbol, retry_future=True, analysis_clock=analysis_clock)
         series = {tf: self.closed_candles(symbol, tf, counts[tf]) for tf in ("H4", "H1", "M15")}
         reasons: list[str] = []
         if not specs["eligible_for_trade_analysis"]:
@@ -267,17 +364,73 @@ class Mt5Service:
             },
         }
 
-    def poll_state(self, symbols: list[str] | None = None) -> dict[str, Any]:
+    def market_context(self, symbol: str, counts: dict[str, int] | None = None, *,
+                       _desk_diagnostics: bool = False, analysis_clock: AnalysisClock | None = None) -> dict[str, Any]:
+        """Read-only: market_snapshot plus a derived market_context. Never alters the snapshot itself."""
+        snapshot = (self.market_snapshot(symbol, counts) if analysis_clock is None else
+                    self.market_snapshot(symbol, counts, analysis_clock=analysis_clock))
+        if not snapshot["analysis_allowed"]:
+            # Upstream hold: the analysis engine is not called at all.
+            context = {"status": "UNAVAILABLE", "reason": "UPSTREAM_HOLD"}
+        else:
+            cutoff = self.clock()
+            try:
+                context = build_market_context(snapshot, cutoff=cutoff)
+            except InvalidData as exc:
+                reason = _context_failure(exc, snapshot, cutoff) if _desk_diagnostics else 'INVALID_DATA'
+                context = {"status": "UNAVAILABLE", "reason": reason}
+        return {**snapshot, "market_context": context}
+
+    def desk_context(self, symbol: str, *, analysis_clock: AnalysisClock | None = None) -> dict:
+        """One read. Never forward the snapshot, account, free text or prior observations."""
+        bundle = self.market_context(symbol, _desk_diagnostics=True, analysis_clock=analysis_clock)
+        unavailable = {'schema_version': 1, 'status': 'UNAVAILABLE'}
+        if not bundle['analysis_allowed']:
+            return {**unavailable, 'reason': _desk_hold_reason(bundle)}
+        context = bundle['market_context']
+        if context.get('status') == 'UNAVAILABLE':
+            code = context.get('reason')
+            if type(code) is not str or code not in _CONTEXT_ERRORS | {'STALE_TICK'}:
+                code = 'INVALID_DATA'
+            return {**unavailable, 'reason': code}
+        try:
+            now = self.clock()
+            compact = compact_market_context(context, cutoff=now)
+            if compact['status'] != 'OK':
+                return compact
+            as_of = timestamp(compact['as_of_utc'])
+            bars = read_bars(bundle['timeframes']['M15'], 'M15', as_of, now)
+            vwap = None
+            watches = []
+            if compact['m15_profile']['status'] == 'OK':
+                vwap = number(context['m15_profile']['tick_weighted_vwap'], positive=True)
+                watches = detect(bars, bundle['specs']['trade_tick_size'])
+            expires = min(timestamp(context['quote']['time_utc']) + 30,
+                          *(timestamp(compact['regime'][tf]['as_of_utc']) + seconds + 180
+                            for tf, seconds in TIMEFRAME_SECONDS.items() if tf in bundle['timeframes']))
+            if self.clock() > expires:
+                return {**unavailable, 'reason': 'STALE'}
+            return {**compact, 'expires_utc': utc(expires), 'm15_tick_vwap': vwap, 'watchlist': watches}
+        except InvalidData as exc:
+            return {**unavailable, 'reason': _context_failure(exc, bundle, now)}
+        except (ValueError, KeyError, TypeError, ArithmeticError, OSError):
+            return {**unavailable, 'reason': 'CONTEXT_PROJECTION_FAILED'}
+
+    def poll_state(self, symbols: list[str] | None = None, *,
+                   analysis_clock: AnalysisClock | None = None) -> dict[str, Any]:
         """Cheap per-symbol status for the Balanced scheduler (no AI involved)."""
         symbols = symbols or list(allowed_symbols())
         out: dict[str, Any] = {}
+        currency = getattr(self.conn.ensure().account_info(), 'currency', None)
         for symbol in symbols:
             try:
+                fee = self.fee_check(symbol, currency)
+                # Fee readiness governs trading, not whether market data can be analyzed.
                 h1 = self.closed_candles(symbol, "H1", 10)
-                tick = self.tick(symbol)
+                tick = self.tick(symbol, retry_future=True, analysis_clock=analysis_clock)
                 last = h1["candles"][-1] if h1["candles"] else {}
                 out[symbol] = {
-                    "ok": True,
+                    "ok": True, "fee_check": fee,
                     "last_closed_h1_open_utc": h1["quality"]["last_closed_open_utc"],
                     "last_closed_h1_high": last.get("high"), "last_closed_h1_low": last.get("low"),
                     "h1_valid": h1["quality"]["valid"], "h1_stale": h1["quality"]["stale"],

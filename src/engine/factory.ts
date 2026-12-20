@@ -34,6 +34,7 @@ import { computeTools, dataTools } from "../tools/catalog.js";
 import type { EvidenceStore } from "../tools/evidence-store.js";
 import { evidenceTool, ToolRegistry } from "../tools/index.js";
 import type { Tool } from "../tools/tool.js";
+import type { AgentContext } from "./delegation.js";
 import { Engine, type RestoredState } from "./engine.js";
 import { Memory } from "./memory.js";
 import type { ClosesSource } from "./settlement.js";
@@ -73,6 +74,7 @@ export type EngineSettings = {
   catalog?: Catalog;
   /** A route per agent model id: an agent whose file names a `model` runs on its own one. */
   agentModels?: ReadonlyMap<string, ModelRoute>;
+  agentContexts?: ReadonlyMap<string, AgentContext>;
   /** Whether a person is there to answer the main agent's questions (the terminal UI). */
   asks?: boolean;
 };
@@ -247,6 +249,7 @@ export function createEngine(settings: EngineSettings): Engine {
   return new Engine({
     client,
     ...(agentClients.size ? { agentClients } : {}),
+    ...(settings.agentContexts ? { agentContexts: settings.agentContexts } : {}),
     route: routeOf(model),
     signUpNudge: Boolean(keyFix),
     registry,

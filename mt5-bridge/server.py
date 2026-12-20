@@ -1,13 +1,4 @@
-"""Local stdio MCP bridge for MetaTrader 5. Read-only by design.
-
-Exposes read and hypothetical-calculation tools only. There is no order placement, modification
-or closing code path: every MT5 call goes through readonly_guard.ReadOnlyMt5. stdout carries
-JSON-RPC; logs go to stderr (and to MT5_BRIDGE_LOG_FILE when set).
-
-The one exception is mt5_place_order, which is armed only when MT5_TRADING_ENABLED=1. It runs
-on its own TradingMt5 wrapper (order_exec.py), outside ReadOnlyMt5, and refuses every order
-without a stop-loss. While the flag is unset the tool raises before reaching MT5.
-"""
+"""Read-only MCP bridge. Demo by default; REAL requires an explicit account pin."""
 from __future__ import annotations
 
 import logging
@@ -16,9 +7,9 @@ import sys
 
 from mcp.server.fastmcp import FastMCP
 
+from analysis_clock import AnalysisClock
 from bridge_service import Mt5Service
 from mt5_connection import Mt5Connection
-from order_exec import OrderExecutor, TradingGate
 
 
 def _configure_logging() -> None:
@@ -33,9 +24,8 @@ def _configure_logging() -> None:
 _configure_logging()
 connection = Mt5Connection()
 connection.register_atexit()
-connection.preload()
 service = Mt5Service(connection)
-executor = OrderExecutor(connection.raw_module, TradingGate.from_env())
+_analysis_clock = AnalysisClock()  # No network access unless an opted-in quote leads local UTC.
 mcp = FastMCP("mt5-readonly")
 
 
@@ -58,9 +48,9 @@ def mt5_get_symbol_specs(symbol: str) -> dict:
 
 
 @mcp.tool()
-def mt5_get_tick(symbol: str) -> dict:
+def mt5_get_tick(symbol: str, verified_analysis_clock: bool = False) -> dict:
     """Latest Bid/Ask/Last, spread in points, UTC time and freshness."""
-    return service.tick(symbol)
+    return service.tick(symbol, retry_future=True, analysis_clock=_analysis_clock if verified_analysis_clock else None)
 
 
 @mcp.tool()
@@ -70,15 +60,21 @@ def mt5_get_closed_candles(symbol: str, timeframe: str, count: int = 200) -> dic
 
 
 @mcp.tool()
-def mt5_get_market_snapshot(symbol: str) -> dict:
+def mt5_get_market_snapshot(symbol: str, verified_analysis_clock: bool = False) -> dict:
     """Unified, timestamped H4/H1/M15 + tick + specs bundle with analysis_allowed and hold_reasons."""
-    return service.market_snapshot(symbol)
+    return service.market_snapshot(symbol, analysis_clock=_analysis_clock if verified_analysis_clock else None)
 
 
 @mcp.tool()
-def mt5_poll_state(symbols: list[str] | None = None) -> dict:
+def mt5_get_market_context(symbol: str, verified_analysis_clock: bool = False) -> dict:
+    """Read-only compact analysis and conditional M15 watch levels. No account data or orders."""
+    return service.desk_context(symbol, analysis_clock=_analysis_clock if verified_analysis_clock else None)
+
+
+@mcp.tool()
+def mt5_poll_state(symbols: list[str] | None = None, verified_analysis_clock: bool = False) -> dict:
     """Lightweight status for the scheduler: last closed H1 candle, tick freshness and spread."""
-    return service.poll_state(symbols)
+    return service.poll_state(symbols, analysis_clock=_analysis_clock if verified_analysis_clock else None)
 
 
 @mcp.tool()
@@ -102,22 +98,9 @@ def mt5_calculate_position_size(symbol: str, side: str, entry_price: float, stop
     return service.position_size(symbol, side, entry_price, stop_loss_price)
 
 
-@mcp.tool()
-def mt5_place_order(
-    symbol: str, side: str, volume: float, stop_loss: float, take_profit: float | None = None,
-    deviation_points: int = 30,
-) -> dict:
-    """Place a market order. Armed only when MT5_TRADING_ENABLED=1; refuses every order without a stop-loss.
-
-    This is the only tool that reaches the broker, on its own wrapper outside ReadOnlyMt5, and the
-    caller (the desk web page's confirm button) is the only path to it. It never comes from an AI agent.
-    """
-    return executor.place_order(
-        symbol=symbol, side=side, volume=volume, stop_loss=stop_loss,
-        take_profit=take_profit, deviation_points=deviation_points,
-    )
-
-
 if __name__ == "__main__":
+    if os.getenv("MT5_TRADING_ENABLED", "0").strip() != "0":
+        raise SystemExit("Read-only bridge refuses trading permission")
+    connection.preload()
     # stdio only: no TCP listener and no externally reachable endpoint.
     mcp.run(transport="stdio")

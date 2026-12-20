@@ -1,9 +1,12 @@
 import { z } from "zod";
+import { proposalIdSchema } from "./entry-contract.js";
 import { defineTool, type Tool } from "../tools/tool.js";
 import type { Mt5McpClient } from "./mt5-mcp-client.js";
 
 /** Anything that can call the bridge (the real MCP client, or a fake in tests). */
-export type Mt5Caller = Pick<Mt5McpClient, "callTool">;
+export type Mt5Caller = {
+  callTool(...args: [...Parameters<Mt5McpClient["callTool"]>, run?: string, proposalId?: string]): Promise<unknown>;
+};
 
 const symbol = z.string().min(3).max(32);
 const symbolInput = z.object({ symbol }).strict();
@@ -38,8 +41,8 @@ function summarize(name: string, payload: unknown, subject: string): string {
   return `${name} returned MT5 data for ${subject}.`;
 }
 
-async function answer(client: Mt5Caller, name: string, args: Record<string, unknown>, signal: AbortSignal) {
-  const payload = await client.callTool(name, args, signal);
+async function answer(client: Mt5Caller, name: string, args: Record<string, unknown>, signal: AbortSignal, run?: string, proposalId?: string) {
+  const payload = await client.callTool(name, args, signal, run, proposalId);
   const subject = String(args.symbol ?? "account");
   const asOf = field(payload, "as_of_utc") ?? field(payload, "checked_at_utc");
   return {
@@ -76,6 +79,16 @@ export function createMt5Tools(client: Mt5Caller): Tool[] {
       input: symbolInput,
       output: anyOutput,
       run: (input, context) => answer(client, "mt5_get_market_snapshot", input, context.signal),
+    }),
+    defineTool({
+      name: "mt5_get_market_context",
+      description:
+        "Read-only shared closed-bar evidence: regimes, alignment, broker tick-volume profile, VWAP and M15 watch levels. Never an executable signal or real order flow.",
+      kind: "data",
+      parallelSafe: true,
+      input: symbolInput,
+      output: anyOutput,
+      run: (input, context) => answer(client, "mt5_get_market_context", input, context.signal),
     }),
     defineTool({
       name: "mt5_get_closed_candles",
@@ -134,7 +147,7 @@ export function createMt5Tools(client: Mt5Caller): Tool[] {
     defineTool({
       name: "mt5_calculate_position_size",
       description:
-        "Deterministic Risk Engine (not AI). Returns RISK_APPROVED with volume, or HOLD with every failed check (spread, tick age, costs, stops level, existing risk, 1%/2% caps, margin). Limits are operator settings. Does not place an order.",
+        "Deterministic Risk Engine (not AI). Returns RISK_APPROVED with volume, or HOLD with every failed check (spread, tick age, costs, stops level, existing risk, 1%/1% caps, margin). Limits are operator settings. Does not place an order.",
       kind: "data",
       parallelSafe: false,
       input: z
@@ -143,10 +156,15 @@ export function createMt5Tools(client: Mt5Caller): Tool[] {
           side: z.enum(["buy", "sell"]),
           entry_price: z.number().positive(),
           stop_loss_price: z.number().positive(),
+          proposal_id: proposalIdSchema.describe("Use the Trader proposal_id; a distinct ID for each alternative."),
         })
         .strict(),
       output: anyOutput,
-      run: (input, context) => answer(client, "mt5_calculate_position_size", input, context.signal),
+      run: (input, context) => {
+        // Only the engine supplies the run identity. Proposal IDs are local, not MCP arguments.
+        const { proposal_id, ...args } = input;
+        return answer(client, "mt5_calculate_position_size", args, context.signal, context.evidence?.run, proposal_id);
+      },
     }),
     defineTool({
       name: "mt5_calculate_profit",

@@ -14,8 +14,8 @@ TRADING_NAMES = {"order_send", "order_check", "order_modify", "order_close", "or
                  "position_close", "position_modify", "positions_close", "login"}
 EXPECTED_TOOLS = {
     "mt5_health_check", "mt5_get_account_snapshot", "mt5_get_symbol_specs", "mt5_get_tick",
-    "mt5_get_closed_candles", "mt5_get_market_snapshot", "mt5_poll_state", "mt5_get_open_positions",
-    "mt5_calculate_profit", "mt5_calculate_position_size", "mt5_place_order",
+    "mt5_get_closed_candles", "mt5_get_market_snapshot", "mt5_get_market_context", "mt5_poll_state", "mt5_get_open_positions",
+    "mt5_calculate_profit", "mt5_calculate_position_size",
 }
 
 
@@ -39,45 +39,38 @@ class ReadOnlySafetyTests(unittest.TestCase):
         self.assertEqual(self.mt5.ORDER_TYPE_BUY, 0)
 
     def test_initialize_refuses_credentials(self):
-        import os
-        for kwargs in ({"login": 1}, {"password": "x"}, {"server": "Demo"}):
-            with self.subTest(kwargs=kwargs), self.assertRaises(ReadOnlyViolation):
-                self.mt5.initialize(**kwargs)
-        # Credentials are accepted only when trading is armed (MT5_TRADING_ENABLED=1):
-        # that is the explicit auto-login path verified against account_info() in mt5_connection.
-        old = os.environ.pop("MT5_TRADING_ENABLED", None)
-        try:
-            for kwargs in ({"login": 1}, {"password": "x"}, {"server": "Demo"}):
-                with self.subTest(kwargs=kwargs), self.assertRaises(ReadOnlyViolation):
-                    self.mt5.initialize(**kwargs)
-            with self.assertRaises(ReadOnlyViolation):
-                self.mt5.initialize("path", 12345)
-            self.assertTrue(self.mt5.initialize(timeout=1000))
-        finally:
-            if old is not None:
-                os.environ["MT5_TRADING_ENABLED"] = old
-        os.environ["MT5_TRADING_ENABLED"] = "1"
-        try:
-            self.assertTrue(self.mt5.initialize(login=1, password="x", server="Exness-MT5Real44"))
-        finally:
-            if old is None:
-                os.environ.pop("MT5_TRADING_ENABLED", None)
-            else:
-                os.environ["MT5_TRADING_ENABLED"] = old
+        for field in ("login", "password", "server"):
+            with self.subTest(field=field), self.assertRaises(ReadOnlyViolation):
+                self.mt5.initialize(**{field: None})
+        with self.assertRaises(ReadOnlyViolation):
+            self.mt5.initialize("path", 12345)
+        self.assertTrue(self.mt5.initialize(timeout=1000))
 
     def test_facade_cannot_be_patched(self):
         with self.assertRaises(ReadOnlyViolation):
             self.mt5.order_send = lambda *_: None
 
     def test_no_trading_calls_in_bridge_source(self):
-        # The order executor is the one deliberate exception: order_send lives only there, on its
-        # own TradingMt5 wrapper, gated behind MT5_TRADING_ENABLED=1 (see test_order_exec.py).
-        skip = {"readonly_guard.py", "fake_mt5.py", "order_exec.py"}
+        # Enumerate each one-shot worker and exact call counts. Legacy executor and MCP stay locked.
+        skip = {"readonly_guard.py", "fake_mt5.py"}
         for path in BRIDGE.glob("*.py"):
             if path.name in skip or path.name.startswith("test_"):
                 continue
             tree = ast.parse(path.read_text(encoding="utf-8"))
+            allowed = set()
+            if path.name == 'order_exec.py':
+                for owner, names, count in [('LiveEntry', ('open', '_ready'), 2), ('LiveManagement', ('manage',), 1),
+                                            ('LiveLimit', ('inspect', '_prepare', 'execute'), 3)]:
+                    methods = [m for cls in tree.body if isinstance(cls, ast.ClassDef) and cls.name == owner
+                               for m in cls.body if isinstance(m, ast.FunctionDef) and m.name in names]
+                    calls = {n.func for m in methods for n in ast.walk(m) if isinstance(n, ast.Call)
+                             and isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name)
+                             and n.func.value.id == 'mt' and n.func.attr in ('orders_get', 'order_check', 'order_send')}
+                    self.assertCountEqual([n.attr for n in calls], ['orders_get'] * count + ['order_check', 'order_send'])
+                    allowed.update(calls)
             for node in ast.walk(tree):
+                if node in allowed:
+                    continue
                 name = (node.attr if isinstance(node, ast.Attribute)
                         else node.id if isinstance(node, ast.Name) else None)
                 with self.subTest(file=path.name, name=name):

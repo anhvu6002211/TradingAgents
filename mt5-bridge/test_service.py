@@ -1,6 +1,7 @@
 """B (account), C/D (EURUSD/GBPUSD specs), I (positions) and the unified agent snapshot."""
 import os
 import unittest
+from copy import deepcopy
 from types import SimpleNamespace as NS
 from unittest import mock
 
@@ -8,7 +9,7 @@ from bridge_service import Mt5Service
 from fake_mt5 import NOW_UTC, FakeMt5, last_open, make_rates
 from mt5_connection import Mt5Connection, Mt5ConnectionError
 
-ENV = {"MT5_ALLOWED_SYMBOLS": "EURUSD,GBPUSD", "MT5_ESTIMATED_COSTS_PER_LOT": "7"}
+ENV = {"MT5_ALLOWED_SYMBOLS": "EURUSD,GBPUSD", "MT5_ESTIMATED_COSTS_PER_LOT": "7", "MT5_COSTS_CURRENCY": "USD"}
 
 
 def build(fake):
@@ -86,9 +87,9 @@ class ServiceTests(unittest.TestCase):
     def test_open_positions_with_and_without_stop_loss(self):
         self.fake.positions = [
             NS(ticket=1, symbol="EURUSD", type=0, volume=0.10, price_open=1.1000, price_current=1.1010,
-               sl=1.0950, tp=1.1100, profit=10.0, swap=-0.5),
+               sl=1.0950, tp=1.1100, profit=10.0, swap=-0.5, magic=0),
             NS(ticket=2, symbol="GBPUSD", type=1, volume=0.05, price_open=1.2700, price_current=1.2690,
-               sl=0.0, tp=0.0, profit=5.0, swap=0.0),
+               sl=0.0, tp=0.0, profit=5.0, swap=0.0, magic=0),
         ]
         self.fake.deals = {1: [NS(commission=-0.35, fee=0.0)], 2: [NS(commission=-0.17, fee=0.0)]}
         p = self.svc.open_positions()
@@ -147,7 +148,52 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(r["account_currency"], "USD")
 
 
+class MarketContextTests(unittest.TestCase):
+    def setUp(self):
+        env = mock.patch.dict(os.environ, ENV)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("MT5_SERVER_UTC_OFFSET_HOURS", None)
+        self.fake = FakeMt5(NOW_UTC)
+        seed_rates(self.fake, "EURUSD")
+        self.svc = build(self.fake)
+
+    def test_clean_context_is_available_and_wraps_snapshot(self):
+        ctx = self.svc.market_context("EURUSD", counts={"M15": 48})
+        self.assertTrue(ctx["analysis_allowed"], ctx["hold_reasons"])
+        analysis = ctx["market_context"]
+        self.assertEqual(analysis["symbol"], ctx["symbol"])
+        self.assertEqual(analysis["as_of_utc"], ctx["as_of_utc"])
+        self.assertEqual(analysis["m15_profile"]["bars"], 48)
+
+    def test_upstream_hold_is_unavailable_and_engine_not_called(self):
+        self.fake.ticks["EURUSD"] = self.fake.make_tick(1.1, 12, age_s=120)
+        with mock.patch("bridge_service.build_market_context") as engine:
+            ctx = self.svc.market_context("EURUSD")
+        engine.assert_not_called()
+        self.assertFalse(ctx["analysis_allowed"])
+        self.assertEqual(ctx["market_context"], {"status": "UNAVAILABLE", "reason": "UPSTREAM_HOLD"})
+
+    def test_market_context_does_not_mutate_market_snapshot(self):
+        snapshot = self.svc.market_snapshot("EURUSD")
+        before = deepcopy(snapshot)
+        with mock.patch.object(self.svc, "market_snapshot", return_value=snapshot) as fetch:
+            ctx = self.svc.market_context("EURUSD")
+        fetch.assert_called_once_with("EURUSD", None)
+        self.assertEqual(snapshot, before)
+        self.assertEqual({k: v for k, v in ctx.items() if k != "market_context"}, before)
+
+    def test_invalid_context_preserves_snapshot_verdict(self):
+        snapshot = self.svc.market_snapshot("EURUSD")
+        snapshot["timeframes"]["M15"]["rows"][-1][5] = -1
+        with mock.patch.object(self.svc, "market_snapshot", return_value=snapshot):
+            ctx = self.svc.market_context("EURUSD")
+        self.assertTrue(ctx["analysis_allowed"])
+        self.assertEqual(ctx["market_context"], {"status": "UNAVAILABLE", "reason": "INVALID_DATA"})
+
+
 METAL_CRYPTO_ENV = {
+    "MT5_COSTS_CURRENCY": "USD",
     "MT5_ALLOWED_SYMBOLS": "EURUSD,GBPUSD,XAUUSD,BTCUSD",
     "MT5_ESTIMATED_COSTS_PER_LOT": "7",
     "MT5_ESTIMATED_COSTS_PER_LOT_XAUUSD": "7",
@@ -176,6 +222,22 @@ class MetalCryptoTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"MT5_ALLOWED_SYMBOLS": ""}):
             self.assertEqual(self.svc.health()["enabled_symbols"], ["EURUSD", "GBPUSD", "XAUUSD", "BTCUSD"])
 
+    @mock.patch.dict(os.environ, {'MT5_ALLOWED_SYMBOLS': 'BTCUSD,ETHUSDc',
+                                  'MT5_ESTIMATED_COSTS_PER_LOT_ETHUSDC': '10', 'MT5_COSTS_CURRENCY': 'USD'})
+    def test_cent_ether_is_crypto_and_isolated_from_missing_quotes(self):
+        symbol = 'ETHUSDc'
+        poll = self.svc.poll_state()['symbols']
+        self.assertTrue(poll['BTCUSD']['ok'])
+        self.assertFalse(poll[symbol]['ok'])
+        info = deepcopy(self.fake.symbols['BTCUSD'])
+        info.name, info.currency_base, info.currency_margin = symbol, 'ETH', 'ETH'
+        self.fake.symbols[symbol] = info
+        self.fake.ticks[symbol] = self.fake.make_tick(3000, 100, age_s=1, point=0.01)
+        seed_rates(self.fake, symbol)
+        self.assertEqual(self.svc.market_snapshot(symbol)['asset_class'], 'crypto')
+        self.assertEqual(self.svc.poll_state()['symbols'][symbol]['fee_check']['status'], 'OK')
+        self.assertFalse(self.fake.forbidden_calls)
+
     def test_gold_and_bitcoin_snapshots_use_their_own_spread_limits(self):
         for symbol, limit in (("XAUUSD", 50), ("BTCUSD", 5000)):
             with self.subTest(symbol=symbol):
@@ -183,6 +245,30 @@ class MetalCryptoTests(unittest.TestCase):
                 self.assertTrue(snap["analysis_allowed"], snap["hold_reasons"])
                 self.assertEqual(snap["limits_points"]["max_spread"], limit)
                 self.assertNotEqual(snap["asset_class"], "fx")
+
+    @mock.patch.dict(os.environ, {
+        'MT5_ALLOWED_SYMBOLS': 'BTCUSDc', 'MT5_MAX_ENTRY_DEVIATION_USD_BTCUSDC': '250',
+        'MT5_ESTIMATED_COSTS_PER_LOT_BTCUSDC': '10', 'MT5_COSTS_CURRENCY': 'USD',
+        'MT5_PER_TRADE_RISK_PCT': '0.01', 'MT5_MAX_TOTAL_RISK_PCT': '0.01',
+    }, clear=True)
+    def test_btc_cent_entry_distance_boundary(self):
+        symbol = 'BTCUSDc'
+        self.fake.symbols[symbol] = self.fake.symbols['BTCUSD']
+        self.fake.ticks[symbol] = tick = self.fake.ticks['BTCUSD']
+        seed_rates(self.fake, symbol)
+        self.assertEqual(self.svc.market_snapshot(symbol)['limits_points']['max_entry_deviation'], 25000)
+        for side, price, sign in [('buy', tick.ask, 1), ('sell', tick.bid, -1)]:
+            for distance in (250, 250.01, 455.46):
+                with self.subTest(side=side, distance=distance):
+                    entry = price + sign * distance
+                    result = self.svc.position_size(symbol, side, entry, entry - sign * 1000)
+                    near = next(c for c in result['checks'] if c['check'] == 'entry_near_market')
+                    self.assertEqual(near['passed'], distance <= 250)
+                    if distance <= 250:
+                        self.assertEqual(result['decision'], 'RISK_APPROVED', result['reasons'])
+                        self.assertLessEqual(result['sizing']['estimated_risk'], self.fake.account.equity * .01)
+                    else:
+                        self.assertEqual(result['decision'], 'HOLD')
 
     def test_bitcoin_spread_above_its_limit_holds(self):
         self.fake.ticks["BTCUSD"] = self.fake.make_tick(90000.0, 6000, age_s=1, point=0.01)  # 60 USD
