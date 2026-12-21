@@ -158,6 +158,53 @@ const PAGE = `<!doctype html>
     <h2>Tín hiệu gần nhất</h2>
     <div id="signals" class="muted">Chưa có tín hiệu.</div>
   </section>
+  <section id="desk-updates" aria-labelledby="updates-title" hidden>
+    <h2 id="updates-title">Cập nhật · Desk 8795</h2>
+    <div id="release-panel" hidden>
+      <h3>Cập nhật V2 · Desk Runner và web</h3>
+      <p id="release-version"></p>
+      <div class="row">
+        <button type="button" id="release-check" disabled>Kiểm tra gói</button>
+        <button type="button" id="release-install" disabled>Cài và mở lại</button>
+        <button type="button" id="release-restore" disabled>Khôi phục gói</button>
+        <button type="button" id="release-cancel" disabled>Hủy chờ</button>
+      </div>
+      <p id="release-status" role="status"></p>
+      <p id="release-lock" class="muted"></p>
+      <p class="muted">Chỉ dùng gói đã kiểm thử trên máy. Khi mở lại, Desk tạm dừng, cả hai chế độ tự động tắt và mô hình trở về mặc định.</p>
+      <h3>Giao diện và bộ lọc · Không mở lại Desk</h3>
+    </div>
+    <p id="update-version"></p>
+    <div class="row">
+      <button type="button" id="update-check" disabled>Kiểm tra</button>
+      <button type="button" id="update-apply" disabled>Cập nhật ngay</button>
+      <button type="button" id="update-queue" disabled>Khi rảnh</button>
+      <button type="button" id="update-cancel" disabled>Hủy chờ</button>
+      <button type="button" id="update-restore" disabled>Khôi phục</button>
+    </div>
+    <p id="update-status" role="status"></p>
+    <p id="update-lock" class="muted"></p>
+    <p class="muted">Chỉ đọc bản cục bộ: giao diện và bộ lọc Scanner. Không thay mã giao dịch. Khôi phục chỉ áp dụng trong phiên này.</p>
+  </section>
+  <section id="shadow" aria-labelledby="shadow-title" hidden>
+    <h2 id="shadow-title">Market Scanner V3 · Chỉ theo dõi</h2>
+    <p id="shadow-status" role="status"></p>
+    <p class="muted">Quét mỗi giờ nếu 5 mã đều HOLD. Tối đa 3 ứng viên mới, không đặt lệnh. Các mốc là biến động sau phí giả định (bp), không phải PnL.</p>
+    <div id="shadow-rows" class="scroll" tabindex="0" role="region" aria-label="Các lượt theo dõi gần nhất"></div>
+  </section>
+  <section id="scanner" aria-labelledby="scanner-title">
+    <h2 id="scanner-title">Market Scanner · Ngoại tuyến</h2>
+    <p class="muted">Chỉ xem tệp trên máy. Không quét MT5 trực tiếp, không gửi yêu cầu AI hay đặt lệnh.</p>
+    <div class="row"><label for="scanner-file">Mở JSON Scanner</label>
+      <input id="scanner-file" style="min-width:0;max-width:100%" type="file" accept=".json,application/json">
+      <button id="scanner-reset" type="button">Đóng</button></div>
+    <p class="muted" id="scanner-note" role="status">Chọn danh sách theo dõi hoặc báo cáo V1/V3 đã hoàn tất.</p>
+    <div id="scanner-options" hidden><div class="row">
+      <label>Chi phí <select id="scanner-cost"><option value="primary_25">Spread + 25% trung vị</option><option value="spread_only">Chỉ spread</option><option value="stress_100">Spread + 100% trung vị</option></select></label>
+      <label>Nhóm <select id="scanner-group"><option value="extra_when_five_hold">Bổ sung khi 5 mã HOLD</option><option value="five">5 mã cũ</option><option value="wide">Toàn bộ danh mục</option></select></label>
+    </div></div>
+    <div class="scroll" tabindex="0" role="region" aria-label="Kết quả Scanner ngoại tuyến" id="scanner-view"></div>
+  </section>
   <section id="research" aria-labelledby="research-title">
     <h2 id="research-title">MÔ PHỎNG · Backtest và kiểm chứng ngoài mẫu</h2>
     <p class="muted">Không phải kết quả khớp lệnh thật. Tệp chỉ đọc trong trình duyệt, không thay đổi Desk.</p>
@@ -225,6 +272,113 @@ async function api(path, body, signal) {
   return res.json();
 }
 
+let releaseInfo=null, submittingRelease=false;
+const releaseMessages={idle:'Kiểm tra gói đã được chuẩn bị ngoại tuyến.',ready:'Gói mới đã sẵn sàng.',
+  current:'Không có gói mới.',queued:'Đã xác nhận. Chờ dữ liệu vị thế mới, phân tích và Scanner kết thúc (tối đa 15 phút).',
+  expired:'Đã hết thời gian chờ.',cancelled:'Đã hủy yêu cầu.',invalid:'Không xác minh được gói. Kiểm tra lại bản dựng cục bộ.',
+  restarting:'Đang mở lại Desk. Trang sẽ tự kết nối lại.'};
+const releaseActions=['check','install','restore','cancel'];
+function renderRelease(info) {
+  if(info && releaseInfo && info.revision<releaseInfo.revision) return;
+  releaseInfo=info;
+  $('release-panel').hidden=!info;
+  for(const a of releaseActions) $('release-'+a).disabled=true;
+  if(!info) return;
+  $('release-version').textContent='Đang dùng: '+info.current+(info.available?' · Gói mới: '+info.available:'')+
+    (info.previous?' · Gói trước: '+info.previous:'');
+  $('release-status').textContent=(info.queued==='restore'?'Khôi phục. ':'')+(releaseMessages[info.message]||'');
+  const busy=['analysis','scanner'].includes(info.lock), locked=!!info.lock && !busy;
+  $('release-lock').textContent=locked?'Cần xác minh không có vị thế, LIMIT hoặc khóa an toàn. Tắt cả hai chế độ tự động và chờ tác vụ kết thúc.':
+    busy?'Đang phân tích hoặc quét. Có thể xác nhận trước để chờ.':'';
+  if(!connected || submittingRelease || info.message==='restarting') return;
+  $('release-check').disabled=!!info.queued;
+  $('release-install').disabled=!!info.queued || locked || !info.available;
+  $('release-restore').disabled=!!info.queued || locked || !info.previous;
+  $('release-cancel').disabled=!info.queued;
+}
+for(const action of releaseActions) $('release-'+action).onclick=async()=>{
+  if(!connected || !state.session || !releaseInfo || submittingRelease || $('release-'+action).disabled) return;
+  const {revision,available,previous}=releaseInfo;
+  const target=action==='install'?available:action==='restore'?previous:null;
+  if(target && !confirm((action==='install'?'Cài gói ':'Khôi phục gói ')+target+' và mở lại Desk khi an toàn? Chờ tối đa 15 phút. Desk sẽ tạm dừng, Auto tắt, mô hình về mặc định.')) return;
+  submittingRelease=true; renderRelease(releaseInfo);
+  const request=new AbortController(), timer=setTimeout(()=>request.abort(),8000);
+  try {
+    const info=await api('/api/release',{action,revision},request.signal);
+    if(connected && releaseInfo) renderRelease(info);
+  } catch { void poll(); }
+  finally {clearTimeout(timer);submittingRelease=false;renderRelease(releaseInfo);}
+};
+let updateInfo=null, updating=false;
+const updateMessages={idle:'Bấm Kiểm tra để tìm bản cập nhật trên máy.',current:'Đang dùng bản mới nhất trên máy.',
+  ready:'Đã tìm thấy bản mới.',queued:'Đang chờ lượt phân tích hoặc quét kết thúc (tối đa 15 phút).',
+  cancelled:'Đã hủy chờ.',expired:'Đã hết thời gian chờ. Hãy kiểm tra lại.',changed:'Tệp đã thay đổi. Hãy kiểm tra lại.',
+  reload:'Giao diện đã đổi. Nhấn F5 để tải lại trang.',applied:'Đã cập nhật bộ lọc Scanner.',restored:'Đã khôi phục bản trước.',
+  invalid:'Tệp không hợp lệ hoặc ngoài phạm vi cập nhật trực tiếp. Giữ nguyên bản đang chạy.'};
+function renderUpdates(info) {
+  if (info && updateInfo && info.revision < updateInfo.revision) return;
+  updateInfo=info;
+  $('desk-updates').hidden=!info;
+  for(const action of ['check','apply','queue','cancel','restore']) $('update-'+action).disabled=true;
+  if (!info) return;
+  const pending=info.queued, busy=['analysis','scanner'].includes(info.lock);
+  $('update-version').textContent='Đang dùng: '+info.current+(info.available?' · Bản mới: '+info.available:'')+
+    (info.previous?' · Bản trước: '+info.previous:'');
+  const describe=r=>'điểm ≥ '+r.minScore+', R/R ≥ '+r.minRewardRisk+', tối đa '+r.maxCandidates+' mã, lịch sử '+r.historyLimit+' lượt';
+  $('update-status').textContent=(updateMessages[info.message] || '')+(info.pageChanged?' Giao diện mới.':'')+
+    (info.rules?' · Scanner: '+describe(info.rules):'')+(info.nextRules?' → '+describe(info.nextRules):'');
+  $('update-lock').textContent=busy?'Đang phân tích hoặc quét. Có thể chọn Khi rảnh.':info.lock?
+    'Chưa thể áp dụng: cần kết nối đã xác minh, cả hai chế độ tự động tắt, không có vị thế, lệnh chờ hoặc khóa an toàn.':'';
+  if (!connected || updating) return;
+  $('update-check').disabled=pending;
+  $('update-apply').disabled=pending || !info.available || !!info.lock;
+  $('update-queue').disabled=pending || !info.available || !busy;
+  $('update-cancel').disabled=!pending;
+  $('update-restore').disabled=pending || !info.previous || !!info.lock;
+}
+for(const action of ['check','apply','queue','cancel','restore']) $('update-'+action).onclick=async()=>{
+  if (!connected || !state.session || !updateInfo || updating || $('update-'+action).disabled) return;
+  const revision=updateInfo.revision;
+  updating=true; renderUpdates(updateInfo);
+  const request=new AbortController(), timer=setTimeout(()=>request.abort(),8000);
+  try {
+    const info=await api('/api/updates',{action,revision},request.signal);
+    if (connected && updateInfo) renderUpdates(info);
+  } catch {
+    $('update-status').textContent='Chưa xác nhận được cập nhật. Đang kiểm tra trạng thái.';
+    void poll();
+  } finally { clearTimeout(timer); updating=false; renderUpdates(updateInfo); }
+};
+function renderShadow(s) {
+  const panel=$('shadow'), note=$('shadow-status'), output=$('shadow-rows');
+  panel.hidden = !s;
+  if (!s) { note.textContent=''; output.textContent=''; return; }
+  const messages = {WAIT:'Chờ đủ 5 mã HOLD cùng giờ', READING:'Đang đọc dữ liệu',
+    PAUSED:'Tạm dừng hoặc chưa xác minh kết nối', ERROR:'Chưa thể cập nhật Scanner',
+    FAILED:'Lượt quét không hoàn tất', NO_DATA:'Không có dữ liệu đạt yêu cầu',
+    HOLD:'Không có ứng viên mới', WATCH:'Đã ghi nhận ứng viên'};
+  const waiting = s.status === 'WAIT' && Array.isArray(s.waiting) ? s.waiting : null;
+  note.textContent = (waiting && !waiting.length ? 'Đủ 5 HOLD · chờ lượt quét' : messages[s.status] || messages.ERROR) +
+    (waiting?.length ? ' · ' + waiting.join(' · ') : '') +
+    (Number.isInteger(s.valid) && ['WATCH','HOLD','NO_DATA'].includes(s.status) ? ' · '+s.valid+'/29 mã qua kiểm tra' : '') +
+    (s.status === 'WAIT' && Number.isInteger(s.attemptCount) ? ' · Số lượt quét đã lưu: '+s.attemptCount : '') +
+    (s.status === 'WAIT' && s.lastAttempt && Number.isFinite(s.lastAttempt.at) && ['WATCH','HOLD','FAILED','NO_DATA'].includes(s.lastAttempt.status)
+      ? ' · Lần gần nhất: '+new Date(s.lastAttempt.at).toLocaleString('vi-VN')+' · '+messages[s.lastAttempt.status] : '');
+  const rows=[];
+  for (const run of Array.isArray(s.history) ? s.history : []) {
+    if (!Array.isArray(run?.rows) || !Number.isFinite(run.at)) continue;
+    for (const r of run.rows) {
+      if (!r || ![1,-1].includes(r.side) || !Number.isFinite(r.rr)) continue;
+      const results=[1,4,8].map(h=>{
+        const bp=r.outcomes?.[h];
+        return Number.isFinite(bp) ? bp.toFixed(2) : bp===null ? 'Thiếu giá' : 'Chờ';
+      });
+      rows.push([r.symbol,new Date(run.at).toLocaleString('vi-VN'),r.side===1?'Tăng':'Giảm',r.score,r.rr.toFixed(2),...results]);
+    }
+  }
+  const html=rows.length ? table(['Mã','Lúc ghi nhận','Hướng','Điểm','R/R','1h','4h','8h'],rows) : '';
+  if (output.innerHTML!==html) output.innerHTML=html;
+}
 function renderCapital(c) {
   const node = $('capital-status');
   $('capital-panel').hidden = !state.session;
@@ -256,6 +410,9 @@ function renderCapital(c) {
 }
 function disconnected() {
   renderCapital(null);
+  renderShadow(null);
+  renderUpdates(null);
+  renderRelease(null);
   connected = false;
   renderFullModel(null);
   $('mc-panel').hidden = true;
@@ -298,6 +455,7 @@ async function poll() {
     if (state.session && state.session !== s.liveSession) { location.reload(); return; }
     state.session = s.liveSession;
     renderCapital(state.session ? s.capital : null);
+    renderShadow(state.session ? s.shadow : null);
     state.auto = s.autoTrade === true; state.tradingEnabled = s.tradingEnabled === true;
     state.liveLimits = s.liveLimits === true;
     state.managementAvailable = !!state.session && s.managementAvailable === true;
@@ -330,6 +488,8 @@ async function poll() {
     renderTeam(s.markets);
     renderUsage(w?.usage);
     connected = true;
+    renderUpdates(state.session ? s.updates : null);
+    renderRelease(state.session ? s.release : null);
     $('mc-panel').hidden = !!state.session;
     if (!state.session && !modelFormReady) initModelForm();
     renderFullModel(state.session ? s.fullModel : null);
@@ -360,10 +520,13 @@ const roles = [
 ];
 const tokenCount = n => Number.isSafeInteger(n) && n >= 0 ? n.toLocaleString('vi-VN') : '—';
 let lastTeam;
+function summaryStatus(r) {
+  return r.conditional && r.displayStatus === 'BLOCKED' ? 'Chờ điều kiện · chặn thực thi' : r.displayStatus || r.final;
+}
 function renderTeam(rows) {
   const now = Date.now();
   const data = rows.map(m => {
-    const main = m.failed ? 'Lỗi' : m.result ? m.result.displayStatus
+    const main = m.failed ? 'Lỗi' : m.result ? summaryStatus(m.result)
       : m.running ? (m.completed === m.total ? 'Tổng hợp' : 'Đang xử lý') : 'Chưa chạy';
     const end = m.result ? Date.parse(m.result.at) : m.running && !m.failed ? now : NaN;
     const ms = end - Date.parse(m.startedAt);
@@ -694,6 +857,86 @@ $('report-file').onchange = async () => {
   }
 };
 
+// Offline research only. Never use these rows as Desk markets, signals or actions.
+let scannerVersion = 0;
+function clearScanner(message) {
+  scannerVersion++;
+  $('scanner-file').value = '';
+  $('scanner-options').hidden = true;
+  $('scanner-cost').onchange = $('scanner-group').onchange = null;
+  $('scanner-view').textContent = '';
+  $('scanner-note').textContent = message;
+}
+function showScanner(doc) {
+  const check = ok => { if (!ok) throw Error('Invalid scanner file'); };
+  const count = n => Number.isSafeInteger(n) && n >= 0;
+  const view = $('scanner-view'), note = $('scanner-note');
+  if (doc.scope === 'OFFLINE_WATCHLIST_ONLY') {
+    check(['SIMULATED','REPLAY'].includes(doc.source) && typeof doc.cutoff_utc === 'string' &&
+      Number.isFinite(Date.parse(doc.cutoff_utc)) && Array.isArray(doc.rows) && doc.rows.length <= 32 &&
+      Array.isArray(doc.shortlist) && doc.shortlist.length <= 3 && new Set(doc.shortlist).size === doc.shortlist.length &&
+      doc.status === (doc.shortlist.length ? 'WATCHLIST' : 'HOLD'));
+    const rows = doc.shortlist.map(symbol => {
+      const r = doc.rows.find(x => x.symbol === symbol);
+      check(typeof symbol === 'string' && /^[A-Z]{6}[A-Za-z0-9._#-]{0,8}$/.test(symbol) &&
+        r?.reason === 'WATCHLIST' && count(r.score) && r.score <= 100 && Number.isFinite(r.net_rr) &&
+        typeof r.setup === 'string' && r.setup.length <= 40);
+      return [symbol, r.score, r.net_rr.toFixed(2), r.setup];
+    });
+    note.textContent = (doc.source === 'SIMULATED' ? 'Dữ liệu giả' : 'Phát lại') + ' · ' +
+      new Date(doc.cutoff_utc).toISOString() + ' · ' + (rows.length ? 'Chỉ theo dõi, không phải lệnh' : 'HOLD · Không có ứng viên');
+    view.innerHTML = rows.length ? table(['Mã','Điểm /100','R/R ước tính','Mẫu M15'],rows) : '';
+    return;
+  }
+  const p = doc.protocol;
+  check(doc.status === 'REPLAYED_NOT_PNL' && p?.scope === 'OFFLINE_HISTORICAL_HOLDOUT_NOT_PNL' &&
+    p.lock_sha256 === '298411b4e21f8b00eda2769d4f849f5f8118cf734075447d1492f448e28b98b8' &&
+    p.score_start_utc === '2026-05-01T00:00:00Z' && p.end_exclusive_utc === '2026-11-01T00:00:00Z' &&
+    Array.isArray(p.symbols) && new Set(p.symbols).size === 29 && p.symbols.length === 29 &&
+    Number.isFinite(doc.calibration?.ETHUSDc?.max_spread));
+  const tables = new Map();
+  for (const cost of ['primary_25','spread_only','stress_100']) {
+    for (const group of ['extra_when_five_hold','five','wide']) {
+      const rows = [];
+      for (const model of ['V1','V3']) {
+        const m = doc.scenarios[cost].models[model];
+        for (const hour of ['1h','4h','8h']) {
+          const s = m.horizons[hour][group];
+          check([s.selected,s.scored,s.unknown,s.overlap,s.purged,s.net_positive].every(count) &&
+            s.scored + s.unknown + s.overlap + s.purged === s.selected && s.net_positive <= s.scored &&
+            (s.scored ? Number.isFinite(s.mean_net_bp) : s.mean_net_bp === null) &&
+            s.status === (s.scored < 15 ? 'INSUFFICIENT' : 'DESCRIPTIVE_ONLY'));
+          rows.push([model+' · '+hour,s.scored,s.unknown,s.net_positive,
+            s.scored ? s.mean_net_bp.toFixed(2) : '—',s.scored < 15 ? 'Thiếu mẫu' : 'Chỉ mô tả']);
+        }
+      }
+      tables.set(cost + ':' + group,table(['Quy tắc','Đã chấm','Thiếu nến','Dương sau phí','TB sau phí (bp)','Kết luận'],rows));
+    }
+  }
+  const cost = $('scanner-cost'), group = $('scanner-group');
+  cost.value = 'primary_25'; group.value = 'extra_when_five_hold';
+  const render = () => { view.innerHTML = tables.get(cost.value + ':' + group.value) || ''; };
+  cost.onchange = group.onchange = render;
+  $('scanner-options').hidden = false;
+  note.textContent = '29 mã · Tháng 5–10/2026 UTC · Biến động theo hướng dự kiến, không phải PnL.' +
+    (doc.calibration.ETHUSDc.max_spread === 0 ? ' Cảnh báo: ngưỡng spread ETHUSDc bằng 0, ảnh hưởng nhóm 5 mã HOLD.' : '');
+  render();
+}
+$('scanner-reset').onclick = () => clearScanner('Đã đóng tệp Scanner.');
+$('scanner-file').onchange = async () => {
+  const file = $('scanner-file').files?.[0];
+  if (!file) return;
+  clearScanner('Đang đọc dữ liệu ngoại tuyến…');
+  const version = scannerVersion;
+  try {
+    if (!/\\.json$/i.test(file.name) || file.size > 16*1024*1024) throw Error('Invalid file');
+    const text = await file.text();
+    if (version === scannerVersion) showScanner(JSON.parse(text));
+  } catch {
+    if (version === scannerVersion) clearScanner('Tệp Scanner không hợp lệ hoặc chưa hoàn tất (chỉ JSON, tối đa 16 MiB).');
+  }
+};
+
 // Display only. Never sort or modify the original signal or order arrays.
 function latestDirectional(signals, now) {
   const seen = new Set();
@@ -729,13 +972,49 @@ function renderFrames(signals) {
   }
   $('frames').innerHTML = rows.length ? table(['Mã','Hướng','Giờ','H4','H1','M15','Phá vỡ H1','Phá vỡ M15','R/R'],rows) : '';
 }
+function explainSignal(s) {
+  const ai=s.ai, checks=s.prechecks || [];
+  if (!s.finalCheck && !s.execution && !s.receipt) return '';
+  const risk = {NOT_CHECKED:'Chưa chạy', APPROVED:'Đạt', REJECTED:'Từ chối', UNVERIFIED:'Không xác minh được', UNAVAILABLE:'Không lấy được kết quả'};
+  const execution = {
+    NOT_READY:'Chưa đủ điều kiện · chưa gửi', DISABLED:'Tự động đặt lệnh tắt · chưa gửi',
+    BUSY:'Desk bận · chưa gửi', EXPOSURE:'Có vị thế hoặc lệnh chờ · chưa gửi',
+    STALE:'Giá hoặc điều kiện không còn hợp lệ · chưa gửi', WATCH_ONLY:'Chỉ theo dõi',
+    LIMIT_ADVISORY:'Chỉ đề xuất LIMIT · chưa gửi', PREFLIGHT_FAILED:'Kiểm tra trước lệnh lỗi · chưa gửi',
+    RISK_REJECTED:'Không qua kiểm tra rủi ro trước lệnh · chưa gửi',
+    LIVE_REFUSED:'Yêu cầu bị từ chối, chưa xác định tại Desk hay broker',
+    LIVE_CONFIRMED:'Đã xác nhận gửi lệnh', LIVE_UNCERTAIN:'Chưa rõ kết quả · kiểm tra MT5',
+    PENDING:'Lệnh đang chờ theo xác nhận gần nhất', FILLED:'Đã khớp', CANCELED:'Đã hủy', EXPIRED:'Đã hết hạn',
+    UNCERTAIN:'Cần xác minh lại tại MT5', PAPER_PENDING:'Mô phỏng: đã đặt chờ', PAPER_OPEN:'Mô phỏng: đã khớp'
+  };
+  const outcome = s.execution==='LIVE_UNCERTAIN' ? s.execution : s.receipt || s.execution;
+  const describe = c => [risk[c.status] || 'Không rõ', ...(c.reasons || [])].join(' · ');
+  const line = (k,v) => '<div><b>'+esc(k)+':</b> '+esc(v)+'</div>';
+  const status = ai?.status==='CONDITIONAL' ? 'Chờ điều kiện (CONDITIONAL)' : ai?.status || ai?.decision || 'Chưa xác định';
+  let html=line('AI',status+' · Desk: '+s.final);
+  if (ai?.conditions?.length) html+=line('Điều kiện AI nêu',ai.conditions.join(' • '));
+  if (checks.length) {
+    const rejected=checks.filter(c=>c.status==='REJECTED');
+    html+='<details><summary>Kiểm tra sơ bộ: '+checks.length+' lượt · '+rejected.length+' bị từ chối'+' · '+checks.filter(c=>c.status==='UNVERIFIED').length+' chưa xác minh</summary>';
+    for (const c of checks) {
+      const label=(c.matches?'Trùng đề xuất và lượt Challenger':'Thử nghiệm / chưa đối chiếu')+' · lượt '+(c.run ?? '—')+' · '+(c.proposal || '—');
+      html+=line(label,c.side+' '+c.entry+' · SL '+c.stop+' · '+describe(c));
+    }
+    html+='</details>';
+  } else html+=line('Kiểm tra sơ bộ','Không có kết quả ghi nhận');
+  if (s.finalCheck) html+=line('Risk Engine · tính khối lượng cuối',describe(s.finalCheck));
+  if (s.entryCheck) html+=line('Kiểm tra lại trước khi gửi',describe(s.entryCheck));
+  html+=line('Thực thi',outcome ? (execution[outcome] || 'Chưa xác minh')+' ('+outcome+')' : 'Chưa có xác nhận');
+  return html;
+}
 function fmtSignal(s) {
   const kv = (k, v) => '<span class="kv">' + k + ' <b>' + esc(v ?? "—") + '</b></span>';
   const tp = s.ai && s.ai.take_profit && s.ai.take_profit.length ? s.ai.take_profit.join(", ") : null;
   const q = s.quality;
   const rr = Number.isFinite(q?.netR) ? q.netR : null;
+  const label = s.ai?.status === 'CONDITIONAL' && s.displayStatus === 'BLOCKED' ? 'Chờ điều kiện · chặn thực thi' : s.displayStatus || s.final;
   let html = '<div class="signal"><div class="row">'
-    + '<span class="badge ' + esc(s.displayStatus || s.final) + '">' + esc(s.displayStatus || s.final) + '</span>'
+    + '<span class="badge ' + esc(s.displayStatus || s.final) + '">' + esc(label) + '</span>'
     + '<b>' + esc(s.symbol) + (s.watchOnly ? ' · Chỉ phân tích' : '') + '</b>'
     + (s.ai?.order_type === 'LIMIT' ? kv('Đề xuất', s.ai.decision + ' LIMIT · xem trạng thái thực thi tại mục vị thế') : '')
     + kv("Entry", s.ai && s.ai.entry) + kv("SL", s.ai && s.ai.stop_loss) + kv("TP", tp)
@@ -756,6 +1035,7 @@ function fmtSignal(s) {
       + '<div>' + esc((s.agentsConsulted || []).join(' · ')) + '</div>'
       + (s.missingAgents?.length ? '<div>Thiếu: ' + esc(s.missingAgents.join(' · ')) + '</div>' : '') + '</details>';
   }
+  html += explainSignal(s);
   if (s.reasons && s.reasons.length) html += '<div class="muted">' + esc(s.reasons.join(" • ")) + '</div>';
   if (s.displayStatus === 'WATCHLIST') for (const w of s.watchlist || []) {
     html += '<div class="muted">' + esc(w.kind + ' · ' + w.side + ' · M15 ' + w.as_of_utc + ' · Theo dõi ' + w.trigger + ' · Vô hiệu ' + w.invalidation + ' · SL tham khảo ' + w.stop) + '</div>';
@@ -835,7 +1115,7 @@ function render() {
     ? ranked.map((r,i) => (i+1) + ". " + r.symbol + " · " + r.final + " · " + r.ratio.toFixed(2) + "R · " + new Date(r.at).toLocaleTimeString("vi-VN")).join("   |   ")
     : "Chưa có tín hiệu đủ dữ liệu để so sánh.";
   // Published cycles are immutable; keep open specialist details across polls.
-  const key = state.signals.every(s => s.cycle_id) ? JSON.stringify(state.signals.map(s => s.cycle_id)) : null;
+  const key = state.signals.every(s => s.cycle_id) ? JSON.stringify(state.signals.map(s => [s.cycle_id,s.execution,s.receipt])) : null;
   if (!key || key !== lastSignalRows) {
     $("signals").innerHTML = state.signals.length ? state.signals.map(fmtSignal).join("") : "Chưa có tín hiệu.";
     lastSignalRows = key;
@@ -891,6 +1171,12 @@ function renderMarkets() {
     status.textContent = staleHold ? "Báo giá hiện tại hợp lệ · Lượt trước: " + count
       : label + (m.running || m.result || m.failed ? " · " + count : "");
     if (m.dataIssue && m.dataIssue !== label) status.appendChild(document.createElement("small")).textContent = m.dataIssue;
+    const recovery = {
+      queued: 'Chờ phục hồi · 0/1 · cần dữ liệu mới và đủ ngân sách',
+      running: 'Đang phục hồi · 1/1', exhausted: 'Đã hết lượt phục hồi · 1/1',
+      expired: 'Đã hết thời gian chờ phục hồi', cancelled: 'Đã hủy phục hồi'
+    }[m.recovery];
+    if (recovery) status.appendChild(document.createElement('small')).textContent = recovery;
     const lastReason = m.result?.dataReason;
     if (lastReason && m.dataIssue !== "DATA_HOLD: " + lastReason)
       status.appendChild(document.createElement("small")).textContent = "Lần phân tích trước: " + lastReason;
@@ -912,7 +1198,7 @@ function renderMarkets() {
     } else if (m.result) {
       const badge = document.createElement("span");
       badge.className = "badge " + (m.result.displayStatus || m.result.final);
-      badge.textContent = (staleHold ? "Lượt trước: " : "") + (m.result.displayStatus || m.result.final);
+      badge.textContent = (staleHold ? "Lượt trước: " : "") + summaryStatus(m.result);
       result.replaceChildren(badge);
       result.appendChild(document.createElement("small")).textContent = new Date(m.result.at).toLocaleTimeString("vi-VN")
         + (m.result.duplicate ? " · Trùng, không gửi lại" : "");
@@ -1125,6 +1411,8 @@ $("mc-save").onclick = async () => {
 </body>
 </html>`;
 
+export const deskPage = PAGE;
+
 export type WebDeps = {
   uiOnlyRoutes?: { role: string; model: string; status: "BLOCKED" }[];
   runner: ForexDeskRunner;
@@ -1132,6 +1420,10 @@ export type WebDeps = {
   queue: Pick<OrderQueue, "snapshot" | "dismiss" | "clear">;
   live?: { session: string; status(): string; blocked(): boolean; managementStatus?(): string; limitStatus?(): string; liveLimits?: boolean;
     capital?(): Record<string, unknown> | null;
+    shadow?(): Record<string, unknown> | null;
+    updates?: { page(): string; status(): Record<string, unknown>; action(kind: string, revision: number): boolean };
+    starting?(): boolean;
+    release?: { status(): Record<string, unknown>; action(kind: string, revision: number): boolean; queued(): boolean; cancel(): void };
     fullModel?: {
       status(): { current: string; choices: string[]; revision: number; ready: boolean; catalog?: string; lockReason?: string };
       refresh?(revision: number): Promise<boolean>;
@@ -1191,7 +1483,7 @@ async function handle(
     const host = req.headers.host;
     if (!host || !["127.0.0.1:8795", "localhost:8795"].includes(host) || (req.method === "POST" &&
         (req.headers.origin !== `http://${host}` || req.headers["x-desk-session"] !== deps.live.session ||
-         !["/api/auto-trade", "/api/emergency-stop", "/api/toggle", "/api/analyze-now", "/api/position-mgmt", "/api/full-model", "/api/full-model/refresh"].includes(url.pathname)))) {
+         !["/api/auto-trade", "/api/emergency-stop", "/api/toggle", "/api/analyze-now", "/api/position-mgmt", "/api/full-model", "/api/full-model/refresh", "/api/updates", "/api/release"].includes(url.pathname)))) {
       res.writeHead(403).end("Local live Desk session required");
       return;
     }
@@ -1216,7 +1508,37 @@ async function handle(
     return;
   }
   if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
-    res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(PAGE);
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(deps.live?.updates?.page() ?? PAGE);
+    return;
+  }
+  if (req.method === 'POST' && deps.live?.release) {
+    const release = deps.live.release;
+    if (url.pathname === '/api/emergency-stop') release.cancel();
+    else if (deps.live.starting?.() || (release.queued() && url.pathname !== '/api/release')) {
+      res.writeHead(409).end('Desk update pending'); return;
+    }
+    if (url.pathname === '/api/release') {
+      const body = await readBody(req).catch(() => null) as {action?: unknown; revision?: unknown} | null;
+      if (!body || Object.keys(body).length !== 2 || typeof body.action !== 'string' ||
+          !['check','install','restore','cancel'].includes(body.action) ||
+          typeof body.revision !== 'number' || !Number.isSafeInteger(body.revision) || body.revision < 0) {
+        res.writeHead(400).end(); return;
+      }
+      const ok = release.action(body.action, body.revision);
+      res.writeHead(ok ? 200 : 409, {'content-type':'application/json; charset=utf-8'}).end(JSON.stringify(release.status()));
+      return;
+    }
+  }
+  if (req.method === 'POST' && url.pathname === '/api/updates' && deps.live?.updates) {
+    const body = await readBody(req).catch(() => null) as {action?: unknown; revision?: unknown} | null;
+    if (!body || Object.keys(body).length !== 2 || typeof body.action !== 'string' ||
+        !['check','apply','queue','cancel','restore'].includes(body.action) ||
+        typeof body.revision !== 'number' || !Number.isSafeInteger(body.revision) || body.revision < 0) {
+      res.writeHead(400).end(); return;
+    }
+    const updates = deps.live.updates;
+    const ok = updates.action(body.action, body.revision);
+    res.writeHead(ok ? 200 : 409, { 'content-type': 'application/json; charset=utf-8' }).end(JSON.stringify(updates.status()));
     return;
   }
   if (req.method === "GET" && url.pathname === "/api/state") {
@@ -1230,6 +1552,9 @@ async function handle(
       managementAvailable: !!deps.live?.managementStatus,
       managementStatus: deps.live?.managementStatus?.(),
       capital: deps.live?.capital?.() ?? null,
+      shadow: deps.live?.shadow?.() ?? null,
+      updates: deps.live?.updates?.status(),
+      release: deps.live?.release?.status(),
       worker: deps.worker?.(),
       paused: deps.runner.paused,
       analyzing: deps.runner.analyzing,

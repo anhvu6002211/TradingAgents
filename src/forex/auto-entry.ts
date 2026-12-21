@@ -4,7 +4,7 @@ import type { AutoTradingController } from "./auto-controller.js";
 import { FOREX_AGENT_NAMES } from "./catalog.js";
 import { ForexDeskRunner, type DeskDeps, type DeskSignal } from "./desk-runner.js";
 import { limitMinutes, readDecision, triggerConfirmed } from "./entry-contract.js";
-import { approvedSizing, freshTick } from "./market-context.js";
+import { approvedSizing, freshTick, sizingObservation } from "./market-context.js";
 
 const positive = z.number().positive();
 const limit = positive.max(0.01);
@@ -99,6 +99,7 @@ function autoDesk(deps: Inputs, controller: AutoTradingController, currency: str
       if (event.type !== "signal") return deps.emit(event);
       const s = event.signal;
       const status = await offer(s);
+      s.execution = status;
       audit({ cycle: s.cycle_id, symbol: s.symbol, status });
       await deps.emit(event);
     },
@@ -148,7 +149,10 @@ function autoDesk(deps: Inputs, controller: AutoTradingController, currency: str
       if (!enabled()) return "DISABLED";
       // Validate the proposed entry again, then size at the simulated executable quote if it moved.
       const recheck = await deps.mt5.callTool("mt5_calculate_position_size", args);
-      if (!approvedSizing(recheck, args, now()) || !withinBudget(recheck, currency, s.volume)) return "RISK_REJECTED";
+      if (!approvedSizing(recheck, args, now()) || !withinBudget(recheck, currency, s.volume)) {
+        s.entryCheck = sizingObservation(recheck, false);
+        return "RISK_REJECTED";
+      }
       if (!enabled()) return "DISABLED";
       const actual = { ...args, entry_price: price };
       const sized = price === p.entry ? recheck : await deps.mt5.callTool("mt5_calculate_position_size", actual);
@@ -158,7 +162,10 @@ function autoDesk(deps: Inputs, controller: AutoTradingController, currency: str
       const state = runner.analysisStatus().find(item => item.symbol === s.symbol);
       if (!state || state.dataIssue || state.feeIssue || !freshTick(s.at, time) || !freshTick(tick.time_utc, time) ||
           !approvedSizing(s.riskEngine, args, time) || !approvedSizing(recheck, args, time)) return "STALE";
-      if (!approvedSizing(sized, actual, time) || !withinBudget(sized, currency, s.volume)) return "RISK_REJECTED";
+      if (!approvedSizing(sized, actual, time) || !withinBudget(sized, currency, s.volume)) {
+        s.entryCheck = sizingObservation(sized, false);
+        return "RISK_REJECTED";
+      }
       if (submit) {
         const deadline = Math.min(Date.parse(s.at), Date.parse(tick.time_utc),
           ...[s.riskEngine, recheck, sized].map(r => Date.parse((r as { tick: { time_utc: string } }).tick.time_utc))) + 30_000;

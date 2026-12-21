@@ -1,0 +1,6 @@
+{
+  "minScore": 70,
+  "minRewardRisk": 1.5,
+  "maxCandidates": 3,
+  "historyLimit": 10
+}

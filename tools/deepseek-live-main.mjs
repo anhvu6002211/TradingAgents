@@ -7,7 +7,10 @@ import { createDeskEventFormatter, liveAnalysis, tradingSymbols } from './deepse
 import { AiBudgetGuard, budgetLimitsFromEnv, dailyCountLimit } from '../.forex-desk/deepseek-live-build/forex/ai-budget.js';
 import { AutoTradingController } from '../.forex-desk/deepseek-live-build/forex/auto-controller.js';
 import { Mt5McpClient } from '../.forex-desk/deepseek-live-build/forex/mt5-mcp-client.js';
-import { startWebServer } from '../.forex-desk/deepseek-live-build/forex/web.js';
+import { deskPage, startWebServer } from '../.forex-desk/deepseek-live-build/forex/web.js';
+import { deskUpdates } from './desk-updates.mjs';
+import { boot } from './desk-bootstrap.mjs';
+import { releaseQueue, updateGate as checkUpdateGate } from './desk-release.mjs';
 import { openAICompatibleClient } from '../.forex-desk/deepseek-live-build/models/openai-compatible.js';
 import { fullDesk, livePort, deskAnalyzer } from './deepseek-live.mjs';
 import { fullModelGate, fullModelPool, modelPositionGuard, vilaoModelIds } from './desk-full-model.mjs';
@@ -15,6 +18,7 @@ import { management, positionJournal } from './deepseek-management.mjs';
 import { limitPort } from './deepseek-limit-port.mjs';
 import { limitReviewer } from './deepseek-limits.mjs';
 import { capitalDisplay } from './desk-capital.mjs';
+import { shadowScanner } from './desk-scanner.mjs';
 const capital = capitalDisplay();
 
 
@@ -124,6 +128,8 @@ const desk = fullDesk({client, controller, ...profile, mt5, budget, limitOrders,
   },
 });
 const {runner} = desk;
+let starting=true, restart=null, interrupted=false;
+if (boot.restarted) runner.paused=true;
 const manager = management({controller,mt5,budget,journal,send,log,analyze:deskAnalyzer(client,symbols),
   blocked:()=>blocked() || runner.paused, onUncertain:()=>{ uncertain=true; }});
 let reviewTask;
@@ -156,11 +162,33 @@ function disarm() {
   controller.setAutoPositionManagement(false);
   controller.setAutoEntry(false);
 }
+// Apply only presentation and shadow filter settings. Check hard locks before queueable work.
+function updateGate() {
+  return checkUpdateGate({flags:controller.snapshot(),checked:modelPositions.checked(checked),positions,
+    locked:!!(stopping || uncertain || writing || reviewTask || manager.idle() || limits?.pending() ||
+      existsSync(lock) || existsSync(limitFile)),analyzing:runner.analyzing,scanning:shadow?.isBusy()??false});
+}
+const updates = deskUpdates({page:deskPage, gate:()=>release.queued()?'locked':updateGate()});
+const release = releaseQueue({store:boot.store,current:boot.current,gate:()=>{
+  if (starting || updates.status().queued || runner.analysisStatus().some(m=>m.recovery==='queued') || fullModel.status().catalog==='loading') return 'locked';
+  return updateGate();
+}});
+const shadow = env.DESK_SCANNER_SHADOW === '1' ? shadowScanner({
+  file:join(dir,'scanner-v3.json'), markets:()=>runner.analysisStatus(), settings:updates.rules,
+  allowed:()=>!stopping && !uncertain && !runner.paused && !controller.snapshot().emergencyStop &&
+    checked>0 && Date.now()-checked>=0 && Date.now()-checked<=25000 && !existsSync(lock),
+}) : null;
 const web = startWebServer({port:8795,runner,controller,
-  live:{session:randomUUID(),fullModel,blocked,limitStatus,liveLimits,capital:()=>capital.view(checked,positions,journal),managementStatus:manager.status,status:()=>uncertain ? 'KHÓA: kết quả lệnh chưa rõ. Kiểm tra MT5 và nhật ký trước khi khởi động lại.' :
+  live:{session:randomUUID(),updates,release,starting:()=>starting,fullModel,blocked,limitStatus,liveLimits,shadow:()=>shadow?.view() ?? null,capital:()=>capital.view(checked,positions,journal),managementStatus:manager.status,status:()=>uncertain ? 'KHÓA: kết quả lệnh chưa rõ. Kiểm tra MT5 và nhật ký trước khi khởi động lại.' :
     `${Date.now()-checked > 25_000 ? 'Không xác minh được tài khoản / vị thế' : algo ? 'MT5 Algo: BẬT' : 'MT5 Algo: TẮT'} · ${last}`},
   worker:()=>({lastPollAt,pollSeconds:10,usage:budget.snapshot(),events}),
-  positions:()=>positions, signals:()=>runner.recentSignals(),
+  positions:()=>positions, signals:()=>runner.recentSignals().map(event=>{
+    const s=event.signal;
+    if (!limits || s?.ai?.order_type!=='LIMIT') return event;
+    const receipt=limits.receiptFor(s.cycle_id);
+    if (!receipt) return event;
+    return {...event,signal:{...s,receipt:receipt==='PENDING' && uncertain?'UNCERTAIN':receipt}};
+  }),
   queue:{snapshot:()=>({pending:[],outcomes:[],openOrders:positions.length,tradingEnabled:true,autoTrade:controller.canAutoEntry()}),
     clear(){},dismiss:()=>false},
   agentNames:[],hasApiKey:()=>false,setModelConfig:()=>({ok:false}),
@@ -168,9 +196,11 @@ const web = startWebServer({port:8795,runner,controller,
 function stop() {
   if (stopping) return;
   stopping = true;
+  shadow?.stop();
   disarm(); desk.stop(); web.close();
 }
-process.once('SIGINT',stop); process.once('SIGTERM',stop);
+function interrupt() { interrupted=true; stop(); }
+process.once('SIGINT',interrupt); process.once('SIGTERM',interrupt);
 try {
   await once(web.server,'listening');
   log(`Full DeepSeek LIVE · Auto OFF · ${model} · Main + 8 · 127.0.0.1:8795`);
@@ -179,6 +209,7 @@ try {
       const h = await mt5.callTool('mt5_health_check',{});
       if (h?.connected !== true || h.bridge_mode !== 'read-only' || h.account?.account_type !== 'real' ||
           h.account.server !== env.MT5_SERVER || h.account.currency !== 'VNC') throw new Error('Account mismatch');
+      const requestedRevision=release.status().revision;
       const positionRead = modelPositions.begin();
       const p = await mt5.callTool('mt5_get_open_positions',{});
       if (p?.account_currency !== 'VNC' || !Array.isArray(p.positions) || p.positions.length !== p.count) throw new Error('Exposure unknown');
@@ -188,15 +219,31 @@ try {
       if (!algo) disarm();
       checked = Date.now();
       if (!stopping) {
+        if (starting) {
+          if (boot.restarted && (updateGate()!==true || !runner.paused)) throw Error('Unsafe restart');
+          boot.commit();
+          starting=false;
+          log(`Desk V2 ${boot.current.slice(0,12)}${boot.restarted?' · Paused · Auto OFF':''}`);
+        }
+        if (release.queued() && requestedRevision===release.status().revision) {
+          restart=release.tick();
+          if (restart) { stop(); break; }
+        }
         await syncLimit();
         if (stopping) break;
         if (!limits?.pending() && !writing) manager.poll(positions);
         await runner.pollOnce();
         if (!stopping) void capital.refresh(mt5);
+        if (!stopping) {
+          updates.tick();
+          void shadow?.poll();
+        }
       }
       lastPollAt = stamp();
     } catch {
+      release.cancel();
       checked = 0; algo = false; disarm();
+      if (starting && boot.restarted) throw Error('V2 verification failed. Previous release retained.');
       log('MT5 check failed · Auto OFF');
     }
     if (!stopping) await wait(10_000);
@@ -204,4 +251,9 @@ try {
 } finally {
   stop(); await Promise.allSettled([runner.idle(),manager.idle()]); mt5.close();
   await learning?.drain();
+}
+if (restart && !interrupted && !uncertain && !controller.snapshot().emergencyStop &&
+    !existsSync(lock) && !existsSync(limitFile) && Date.now() >= checked && Date.now()-checked<=25000) {
+  boot.handoff(restart);
+  process.exitCode=75;
 }

@@ -44,7 +44,14 @@ export function formatDeskEvent(event) {
     case 'poll': return null;
     case 'signal': {
       const s = event.signal;
-      return `${s.symbol} ${s.cycle_id} ${s.displayStatus} ${s.agentsConsulted.length}/8`;
+      const head = `${s.symbol} ${s.cycle_id} ${s.displayStatus} ${s.agentsConsulted.length}/8`;
+      if (!s.finalCheck) return head;
+      // Only local diagnostic codes and validated price/plan fields. No prompts, account data or raw tool output.
+      const summary = c => ({status:c.status, checks:c.reasons.map(r=>/\(([a-z_]+)\)$/.exec(r)?.[1] ?? 'unknown')});
+      return head+' '+JSON.stringify({ai:s.ai?.status ?? s.ai?.decision,plan:s.proposal_id,order:s.ai?.order_type,
+        side:s.ai?.decision,entry:s.ai?.entry,stop:s.ai?.stop_loss,final:s.final,check:summary(s.finalCheck),
+        execution:s.execution,recheck:s.entryCheck && summary(s.entryCheck),
+        attempts:s.prechecks?.map(c=>({run:c.run,plan:c.proposal,side:c.side,entry:c.entry,stop:c.stop,matches:c.matches,...summary(c)}))});
     }
     case 'data-hold': return `data-hold ${symbol} ${[...new Set(event.reasons.map(dataCategory))].join(',')}`;
     case 'recovery': case 'gate-skip': return `${event.type} ${symbol} ${event.reason}`;

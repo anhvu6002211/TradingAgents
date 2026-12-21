@@ -110,6 +110,9 @@ for (const outcome of ['cancel','filled','lost']) test(`private LIMIT transport:
     return;
   }
   assert.equal(f.audit[0],'LIVE_CONFIRMED');
+  const cycle=f.desk.recentSignals()[0].signal.cycle_id;
+  assert.equal(port.receiptFor(cycle),'PENDING');
+  assert.equal(port.receiptFor('unrelated'),undefined);
   const restored=limitPort(config);
   assert.equal(restored.pending().expires,startTime+3600000);
   await restored.inspect();
@@ -129,6 +132,7 @@ for (const outcome of ['cancel','filled','lost']) test(`private LIMIT transport:
     assert.equal(fills[0][1].deal,31);
     assert.deepEqual(calls,['--limit-place','--limit-status']);
   }
+  assert.equal(restored.receiptFor(cycle),outcome==='cancel'?'CANCELED':'FILLED');
   assert.equal(restored.pending(),undefined);
   assert.equal(existsSync(file)||existsSync(lock),false);
 });

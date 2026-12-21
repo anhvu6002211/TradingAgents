@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { challengerApproves, type AiDecision } from "./entry-contract.js";
 import type { Mt5Caller } from "./mt5-tools.js";
@@ -172,8 +173,12 @@ export function checkContext(raw: unknown, symbol: string, now: number): MarketC
   const asOf = Date.parse(c.as_of_utc);
   const expires = Date.parse(c.expires_utc);
   if (c.symbol !== symbol) return "Dữ liệu không đúng mã yêu cầu.";
+  if (!Number.isFinite(now) || !Number.isFinite(asOf) || !Number.isFinite(expires))
+    return "Mốc thời gian dữ liệu không hợp lệ (INVALID_TIME).";
+  if (expires < asOf || expires > asOf + quoteLifetimeMs)
+    return `Thời hạn dữ liệu không hợp lệ: ${expires - asOf} ms (INVALID_CONTEXT_TTL).`;
   if (now > expires) return "Dữ liệu thị trường đã hết hạn.";
-  if (!(asOf <= now && now <= expires && expires <= asOf + quoteLifetimeMs)) return "Thời gian dữ liệu không hợp lệ.";
+  if (asOf > now) return `Thời gian ghi nhận dữ liệu đi trước đồng hồ máy ${asOf - now} ms (FUTURE_AS_OF).`;
   for (const tf of frames) {
     const closed = Date.parse(c.regime[tf].as_of_utc);
     if (!(closed <= asOf)) return `Thời gian đóng nến ${tf} không hợp lệ.`;
@@ -220,6 +225,46 @@ export function entryDistanceReason(result: unknown): string | undefined {
   return undefined;
 }
 
+// Diagnostic vocabulary only. Never copy account values, unrecognized bridge text or errors into the trace.
+const failureLabels = new Map(Object.entries({
+  side: "Hướng mua/bán không hợp lệ", prices: "Giá vào hoặc SL không hợp lệ", stop_side: "SL sai phía",
+  symbol_specs: "Thông số mã không hợp lệ", account_currency: "Chưa xác định tiền tệ tài khoản",
+  costs_configured: "Chưa xác nhận chi phí", tick_fresh: "Báo giá cũ hoặc không hợp lệ",
+  spread: "Spread vượt giới hạn hoặc thiếu dữ liệu", entry_near_market: "Entry quá xa giá khớp",
+  stops_level: "SL gần hơn mức tối thiểu của broker", loss_calculation: "Không tính được khoản lỗ",
+  existing_positions_risk: "Không xác định được rủi ro vị thế hiện có", risk_capital: "Vốn tính rủi ro không hợp lệ",
+  sizing: "Khối lượng không đạt giới hạn rủi ro", margin: "Ký quỹ thiếu hoặc không xác minh được",
+}));
+const sizingLabels = new Map([
+  ["An existing position has unknown or invalid stop-loss risk.", "Không xác định được rủi ro SL của vị thế hiện có"],
+  ["One-position limit: account already has an open position.", "Đã có vị thế, giới hạn một vị thế"],
+  ["The portfolio total-risk limit has been reached.", "Đã chạm giới hạn tổng rủi ro"],
+  ["Broker minimum volume exceeds the available risk budget.", "Khối lượng tối thiểu vượt ngân sách rủi ro"],
+]);
+export function riskFailures(result: unknown): string[] {
+  const checks = (result as {checks?: unknown} | null)?.checks;
+  if (!Array.isArray(checks)) return [];
+  return checks.slice(0, 32).flatMap(c => {
+    if (c?.passed !== false || !failureLabels.has(c.check)) return [];
+    let label = failureLabels.get(c.check)!;
+    const detail = typeof c.detail === "string" && c.detail.length <= 160 ? c.detail : "";
+    if (c.check === "entry_near_market") label = entryDistanceReason({checks:[c]}) ?? label;
+    if (c.check === "sizing") label = sizingLabels.get(detail) ?? label;
+    const spread = /^spread ([\d.]+) points \(limit ([\d.]+)\)$/.exec(detail);
+    const stop = /^stop distance ([\d.]+) points \(broker minimum ([\d.]+)\)$/.exec(detail);
+    if (c.check === "spread" && spread) label = `Spread ${spread[1]} điểm, tối đa ${spread[2]} điểm`;
+    if (c.check === "stops_level" && stop) label = `SL cách ${stop[1]} điểm, tối thiểu ${stop[2]} điểm`;
+    return [`${label} (${c.check})`];
+  });
+}
+export type RiskObservation = { status: "APPROVED" | "REJECTED" | "UNVERIFIED" | "UNAVAILABLE" | "NOT_CHECKED"; reasons: string[] };
+export function sizingObservation(raw: unknown, approved: boolean): RiskObservation {
+  const r = raw as {decision?:unknown; approved?:unknown} | null;
+  if (approved) return {status:"APPROVED", reasons:[]};
+  const rejected = r?.decision === "HOLD" && r.approved === false;
+  return {status:rejected ? "REJECTED" : "UNVERIFIED", reasons:riskFailures(raw)};
+}
+
 export function freshTick(value: unknown, now: number) {
   const parsed = time.safeParse(value);
   if (!parsed.success) return false;
@@ -236,17 +281,39 @@ const sizing = z.object({
 });
 
 /** Validate the bridge echo, not just the caller's request or an AI's claim. */
-export function approvedSizing(raw: unknown, args: Record<string, unknown>, now: number) {
+function sizingProblem(raw: unknown, args: Record<string, unknown>, now: number): keyof typeof sizingProblems | undefined {
   const parsed = sizing.safeParse(raw);
-  if (!parsed.success) return false;
+  if (!parsed.success) return "INVALID_SIZING";
   const r = parsed.data;
-  return r.symbol === args.symbol && r.side === args.side && r.entry_price === args.entry_price &&
-    r.stop_loss_price === args.stop_loss_price && freshTick(r.tick.time_utc, now) &&
-    Date.parse(r.tick.time_utc) <= Date.parse(r.as_of_utc) && Date.parse(r.as_of_utc) <= now;
+  if (r.symbol !== args.symbol || r.side !== args.side || r.entry_price !== args.entry_price ||
+      r.stop_loss_price !== args.stop_loss_price) return "SIZING_MISMATCH";
+  const tick = Date.parse(r.tick.time_utc), stamp = Date.parse(r.as_of_utc);
+  if (!Number.isFinite(now) || !Number.isFinite(tick) || !Number.isFinite(stamp)) return "INVALID_TIME";
+  if (tick > now) return "FUTURE_TICK";
+  if (!freshTick(r.tick.time_utc, now)) return "STALE_TICK";
+  if (tick > stamp) return "TICK_AFTER_SNAPSHOT";
+  if (stamp > now) return "FUTURE_AS_OF";
+  return undefined;
 }
+export function approvedSizing(raw: unknown, args: Record<string, unknown>, now: number) {
+  return sizingProblem(raw, args, now) === undefined;
+}
+const sizingProblems = {
+  INVALID_SIZING: "Thiếu hoặc sai dữ liệu xác nhận khối lượng",
+  SIZING_MISMATCH: "Mã, hướng, giá vào hoặc SL không khớp yêu cầu",
+  INVALID_TIME: "Mốc thời gian không hợp lệ",
+  FUTURE_TICK: "Báo giá đi trước đồng hồ máy",
+  STALE_TICK: "Báo giá đã quá 30 giây",
+  TICK_AFTER_SNAPSHOT: "Báo giá mới hơn kết quả tính khối lượng",
+  FUTURE_AS_OF: "Thời gian ghi nhận kết quả đi trước đồng hồ máy",
+};
+
+const contextClockStepMs = 16;
+const tickEnvelopeLimitMs = 100;
+const timedQuote = z.object({ time_utc: time, as_of_utc: time.optional(), fresh: z.boolean(), bid: price, ask: price });
 
 /** Scope to one engine turn. Coalesce only compact reads, never quotes or risk checks. */
-export function contextSession(client: Mt5Caller, symbol: string, now = Date.now, onHold?: () => void) {
+export function contextSession(client: Mt5Caller, symbol: string, now = Date.now, onHold?: () => void, verifiedAnalysisClock = false) {
   // The first failure invalidates this entire turn, including parallel readers. Only a
   // new session may recover; never clear the latch or reuse an earlier approval.
   let retryable = false;
@@ -258,9 +325,9 @@ export function contextSession(client: Mt5Caller, symbol: string, now = Date.now
     cached = null;
     onHold?.();
   }
-  function quoteHold(raw: unknown, source: string, snapshot?: Record<string, unknown>) {
+  function quoteHold(raw: unknown, source: string, snapshot?: Record<string, unknown>, waitedForTick = false) {
     const snapshotAt = snapshot?.as_of_utc;
-    const quote = z.object({ time_utc: time, as_of_utc: time.optional(), fresh: z.boolean(), bid: price, ask: price }).safeParse(raw);
+    const quote = timedQuote.safeParse(raw);
     // Diagnose a refusal only. Never return broker text, override a gate or grant another AI run.
     if (!quote.success) return hold(`${source}: thiếu hoặc sai giá hay thời gian tick (INVALID_TICK).`);
     if (quote.data.ask < quote.data.bid) return hold(`${source}: giá Ask thấp hơn Bid (INVALID_SPREAD).`);
@@ -282,7 +349,8 @@ export function contextSession(client: Mt5Caller, symbol: string, now = Date.now
     const stamp = time.safeParse(snapshot ? snapshotAt : quote.data.as_of_utc);
     if (!stamp.success) return hold(`${source}: thiếu hoặc sai mốc thời gian (INVALID_TIME).`);
     const at = Date.parse(stamp.data);
-    if (at > current) return hold(`${source}: thời gian ghi nhận đi trước máy ${at - current} ms (FUTURE_AS_OF).`);
+    if (at > current) return hold(`${source}: thời gian ghi nhận đi trước máy ${at - current} ms (FUTURE_AS_OF).`,
+      waitedForTick && at - current <= tickEnvelopeLimitMs);
     if (tickAt > at) return hold(`${source}: tick mới hơn ảnh chụp (TICK_AFTER_SNAPSHOT).`);
     if (!snapshot) return hold(`${source}: thời gian ghi nhận không hợp lệ (INVALID_TIME).`);
     const limits = snapshot.limits_points as Record<string, unknown> | undefined;
@@ -315,19 +383,50 @@ export function contextSession(client: Mt5Caller, symbol: string, now = Date.now
   let lastRejectedReason: string | undefined;
   const approved = new Map<string, string>();
   const refusedIds = new Set<string>();
+  // Scoped to this symbol and cycle; show local run ordinals rather than internal IDs.
+  const runs = new Map<string, number>();
+  const attempts: (RiskObservation & {run: number | null; proposal: string | null; side: string; entry: number; stop: number})[] = [];
+  function record(args: Record<string, unknown>, run: string | undefined, proposal: string | undefined, observation: RiskObservation) {
+    if (args.symbol !== symbol || !key(args.side, args.entry_price, args.stop_loss_price)) return;
+    if (run && !runs.has(run)) runs.set(run, runs.size + 1);
+    attempts.push({ ...observation, run: run ? runs.get(run)! : null,
+      proposal: proposal && /^[A-Za-z0-9_-]{1,64}$/.test(proposal) ? proposal : null,
+      side: String(args.side), entry: Number(args.entry_price), stop: Number(args.stop_loss_price) });
+  }
+  function diagnostics(ai: AiDecision | null, challenger?: {run:string}) {
+    return attempts.map(a => ({...a, matches: !!(a.run && challenger && a.run === runs.get(challenger.run) &&
+      ai && ai.decision !== 'HOLD' && ai.symbol === symbol && ai.proposal_id === a.proposal &&
+      ai.decision.toLowerCase() === a.side && ai.entry === a.entry && ai.stop_loss === a.stop)}));
+  }
   function key(side: unknown, entry: unknown, stop: unknown) {
     if (side !== "buy" && side !== "sell") return null;
     if (![entry, stop].every(v => typeof v === "number" && Number.isFinite(v) && v > 0)) return null;
     return JSON.stringify([side, entry, stop]);
   }
-  // Check again after awaiting a shared refresh: another tool may have invalidated this turn.
   const dataHeld = () => issue === "DATA_HOLD";
+  async function readContext(signal?: AbortSignal): Promise<unknown> {
+    const raw = await client.callTool("mt5_get_market_context", { symbol }, signal);
+    if (!verifiedAnalysisClock || signal?.aborted || dataHeld()) return raw;
+    // Share one wait across parallel readers. Only the compact analysis timestamp
+    // may lead by a clock step; never extend expiry or adjust the clock passed to validation.
+    const received = now();
+    const parsed = schema.safeParse(raw);
+    if (!parsed.success || parsed.data.symbol !== symbol) return raw;
+    const stamp = Date.parse(parsed.data.as_of_utc);
+    const expires = Date.parse(parsed.data.expires_utc);
+    if (stamp > received && stamp - received <= contextClockStepMs &&
+        expires >= stamp && expires <= received + quoteLifetimeMs) {
+      await delay(contextClockStepMs, undefined, { signal });
+    }
+    return raw;
+  }
+  // Check again after awaiting a shared refresh: another tool may have invalidated this turn.
   async function load(signal?: AbortSignal): Promise<MarketContext | null> {
     if (issue === "DATA_HOLD" || signal?.aborted) return null;
     if (cached && validContext(cached, symbol, now())) return structuredClone(cached);
     cached = null;
     try {
-      pending ??= client.callTool("mt5_get_market_context", { symbol }, signal).finally(() => {
+      pending ??= readContext(signal).finally(() => {
         pending = undefined;
       });
       const raw = await pending;
@@ -376,29 +475,81 @@ export function contextSession(client: Mt5Caller, symbol: string, now = Date.now
           if (!parsed.success || data?.symbol !== symbol || data.timeframe !== args.timeframe ||
               !matchesFrame(args.timeframe, parsed.data.quality.last_closed_close_utc)) return frameHold();
         }
-        if (name === "mt5_get_tick" && (data?.symbol !== symbol || data.fresh !== true ||
-            !freshTick(data.time_utc, now()) || !freshTick(data.as_of_utc, now()) ||
-            Date.parse(String(data.time_utc)) > Date.parse(String(data.as_of_utc)))) {
+        if (name === "mt5_get_tick") {
           if (data?.symbol !== symbol) hold("Tick thiếu hoặc sai mã thị trường.");
-          else quoteHold(data, "Tick");
+          else {
+            // Wait only for the bridge timestamp, never for a future or stale price.
+            const received = now();
+            const tickValid = data.fresh === true && freshTick(data.time_utc, received);
+            let waited = false;
+            if (verifiedAnalysisClock && tickValid && args.symbol === symbol && !dataHeld() &&
+                !freshTick(data.as_of_utc, received)) {
+              const quote = timedQuote.safeParse(data);
+              if (quote.success && quote.data.as_of_utc && quote.data.bid <= quote.data.ask) {
+                const target = Date.parse(quote.data.as_of_utc);
+                let ahead = target - received;
+                const deadline = performance.now() + tickEnvelopeLimitMs;
+                while (ahead > 0 && ahead <= tickEnvelopeLimitMs && !dataHeld()) {
+                  const remaining = Math.ceil(deadline - performance.now());
+                  if (remaining <= 0) break;
+                  waited = true;
+                  await delay(Math.min(remaining, Math.max(4, ahead)), undefined, {signal});
+                  signal?.throwIfAborted();
+                  ahead = target - now();
+                }
+              }
+            }
+            const checked = waited ? now() : received;
+            if (!tickValid || !freshTick(data.time_utc, checked) || !freshTick(data.as_of_utc, checked) ||
+                Date.parse(String(data.time_utc)) > Date.parse(String(data.as_of_utc)))
+              quoteHold(data, "Tick", undefined, waited);
+          }
         }
         if (name === "mt5_calculate_position_size") {
           const id = key(args.side, args.entry_price, args.stop_loss_price);
           const proof = JSON.stringify([run, proposalId]);
-          if (!id || args.symbol !== symbol || signal?.aborted) issue ??= "BLOCKED";
-          else if (data?.decision === "HOLD" && data.approved === false) {
+          const unverified = { decision: "HOLD", approved: false, volume: null, reasons: ["UNVERIFIED"] };
+          if (!id || args.symbol !== symbol || signal?.aborted || dataHeld()) {
+            issue ??= "BLOCKED";
+            return unverified;
+          } else if (data?.decision === "HOLD" && data.approved === false) {
             lastRejectedReason = entryDistanceReason(data);
             rejected.set(id, lastRejectedReason);
             if (proposalId) refusedIds.add(proposalId);
-          } else if (!approvedSizing(result, args, now())) issue ??= "BLOCKED";
-          else if (run && proposalId) {
-            if (approved.has(proof) && approved.get(proof) !== id) refusedIds.add(proposalId);
-            approved.set(proof, id);
+            record(args, run, proposalId, sizingObservation(result, false));
+          } else {
+            const received = now();
+            let problem = sizingProblem(result, args, received);
+            // Analysis only: an otherwise valid receipt can lead Node by one Windows clock tick.
+            // Never wait out a future quote, change a timestamp, or retry a risk calculation.
+            if (verifiedAnalysisClock && problem === "FUTURE_AS_OF") {
+              const ahead = Date.parse(String(data?.as_of_utc)) - received;
+              if (ahead > 0 && ahead <= 16) {
+                await delay(16, undefined, { signal });
+                signal?.throwIfAborted();
+                if (dataHeld()) return unverified;
+                problem = sizingProblem(result, args, now());
+              }
+            }
+            if (problem) {
+              issue ??= "BLOCKED";
+              record(args, run, proposalId, {status: "UNVERIFIED", reasons: [
+                `${sizingProblems[problem]} (${problem})`, ...riskFailures(result),
+              ]});
+              // Do not show the model an approval that the Desk itself cannot verify.
+              return unverified;
+            }
+            if (run && proposalId) {
+              if (approved.has(proof) && approved.get(proof) !== id) refusedIds.add(proposalId);
+              approved.set(proof, id);
+            }
+            record(args, run, proposalId, sizingObservation(result, true));
           }
         }
         return result;
       } catch (error) {
         const sizing = name === "mt5_calculate_position_size";
+        if (sizing) record(args, run, proposalId, {status:"UNAVAILABLE", reasons:[]});
         hold(sizing ? "Không xác minh được khối lượng." : "Không đọc được công cụ dữ liệu thị trường.",
           !sizing && !signal?.aborted);
         throw error;
@@ -423,5 +574,5 @@ export function contextSession(client: Mt5Caller, symbol: string, now = Date.now
       ? `Phương án thử gần nhất bị từ chối. ${lastRejectedReason}`
       : undefined;
   }
-  return { load, tools, issue: verdict, rejectionReason, dataReason: () => dataReason, retryable: () => retryable };
+  return { load, tools, issue: verdict, rejectionReason, diagnostics, dataReason: () => dataReason, retryable: () => retryable };
 }

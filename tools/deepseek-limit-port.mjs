@@ -18,6 +18,8 @@ const receipt=z.strictObject({order:id,state:z.enum(['PENDING','FILLED','EXPIRED
 export function limitPort({file,lock,journal,report,launch=spawn,now=Date.now}) {
   const read=()=>existsSync(file)?recordSchema.parse(JSON.parse(readFileSync(file,'utf8'))):null;
   let current=read(), pending, busy=false;
+  // Read-only display history, keyed by cycle, never a source of order authorization.
+  const receipts=new Map();
   function update() {
     if (!current) { pending=undefined; return; }
     const p=current.plan;
@@ -76,6 +78,8 @@ export function limitPort({file,lock,journal,report,launch=spawn,now=Date.now}) 
           if (op==='cancel' && result.state==='PENDING') throw Error('Cancellation not confirmed');
           apply(record,result);
           if (committed) unlinkSync(lock);
+          receipts.set(record.plan.cycle,result.state);
+          if (receipts.size>200) receipts.delete(receipts.keys().next().value);
           if (!inspect || result.state!=='PENDING') report(`${record.plan.symbol} LIMIT ${result.state}`);
           return result.state;
         } else break;
@@ -90,6 +94,7 @@ export function limitPort({file,lock,journal,report,launch=spawn,now=Date.now}) 
   }
   return {
     pending:()=>pending,
+    receiptFor:cycle=>receipts.get(cycle),
     async place(order,authorized,plan) {
       if (current || plan?.trigger?.kind!=='IMMEDIATE' || plan.targets?.[0]!==order.take_profit) return 'REFUSED';
       const record={plan:planSchema.parse({cycle:order.cycle,symbol:order.symbol,side:order.side,entry:order.entry_price,

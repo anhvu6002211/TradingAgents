@@ -17,6 +17,8 @@ import { BalancedAnalysisGate, type AnalysisGateOptions } from "./balanced-polic
 import { limitInstructions, matchesTrader, proposalInstructions, readDecision, triggerConfirmed, type AiDecision } from "./entry-contract.js";
 export type { AiDecision } from "./entry-contract.js";
 import { approvedSizing, freshTick, checkFinalQuote, contextSession, entryDistanceReason, validContext, type MarketContext } from "./market-context.js";
+import { sizingObservation, type RiskObservation } from "./market-context.js";
+import type { EntryOutcome } from "./auto-entry.js";
 import type { Mt5Caller } from "./mt5-tools.js";
 import { signalQuality } from "./signal-quality.js";
 
@@ -62,6 +64,10 @@ export type DeskSignal = {
   ai: AiDecision | null;
   volume: number | null;
   riskEngine: unknown;
+  prechecks?: ReturnType<ReturnType<typeof contextSession>["diagnostics"]>;
+  finalCheck?: RiskObservation;
+  execution?: EntryOutcome;
+  entryCheck?: RiskObservation;
   quality?: ReturnType<typeof signalQuality>;
   agentsConsulted: string[];
   missingAgents: string[];
@@ -86,11 +92,12 @@ export type DeskEvent =
 
 type ReadyPoll = Extract<PollSymbolState, { ok: true }>;
 type AnalysisProgress = {
+  recovery?: "queued" | "running" | "expired" | "cancelled" | "exhausted";
   completedAgents: string[];
   startedAt?: string;
   analyzedH1Close?: string;
   usage?: AiUsage;
-  result?: { at: string; final: Decision; displayStatus: DisplayStatus; duplicate: boolean; dataReason?: string };
+  result?: { at: string; final: Decision; displayStatus: DisplayStatus; duplicate: boolean; dataReason?: string; conditional?: true };
   failed?: boolean;
   failureReason?: string;
 };
@@ -320,11 +327,12 @@ export class ForexDeskRunner {
       const fingerprint = this.setupFingerprint(s);
       const ticket = this.recovery.get(symbol);
       if (ticket) {
-        const age = this.now() - ticket.at;
-        const expired = age < 0 || age > (this.deps.recoveryWindowMs ?? 90_000);
-        if (expired || ticket.permissions !== this.deps.permissionVersion?.() || !this.deps.allowDataRecovery?.()) {
+        const reason = this.recoveryStatus(ticket);
+        if (reason !== "queued") {
           this.recovery.delete(symbol);
-          this.deps.emit({ type: "recovery", at, symbol, reason: expired ? "expired" : "cancelled" });
+          const progress = this.progress.get(symbol);
+          if (progress) progress.recovery = reason;
+          this.deps.emit({ type: "recovery", at, symbol, reason });
         }
       }
       const recovering = this.recovery.has(symbol);
@@ -398,14 +406,25 @@ export class ForexDeskRunner {
     return `Chặn đặt lệnh: ${fee?.reason || "fee check unavailable"}`;
   }
 
+  private recoveryStatus(ticket: { at: number; permissions: number | undefined }) {
+    const age = this.now() - ticket.at;
+    if (age < 0 || age > (this.deps.recoveryWindowMs ?? 90_000)) return "expired" as const;
+    if (this.controller.signal.aborted || ticket.permissions !== this.deps.permissionVersion?.() || !this.deps.allowDataRecovery?.())
+      return "cancelled" as const;
+    return "queued" as const;
+  }
+
   analysisStatus() {
     return this.symbols.map((symbol) => {
       const p = this.progress.get(symbol);
       const dataIssue = this.dataIssue(symbol);
+      const ticket = this.recovery.get(symbol);
+      const recovery = ticket ? this.recoveryStatus(ticket) : p?.recovery;
       const open = this.ready.get(symbol)?.state.last_closed_h1_open_utc;
       return {
         symbol,
         ...(this.deps.watchOnly?.includes(symbol) ? { watchOnly: true } : {}),
+        ...(recovery ? { recovery } : {}),
         dataIssue,
         ...(this.deps.gate?.syncToH1 ? {
           analyzedH1Close: p?.analyzedH1Close ?? null,
@@ -458,7 +477,7 @@ export class ForexDeskRunner {
 
   private launch(symbol: string, trigger: string, state: ReadyPoll, recovering = false): void {
     this.recovery.delete(symbol); // a manual run also supersedes any queued recovery
-    const progress: AnalysisProgress = { completedAgents: [] };
+    const progress: AnalysisProgress = { completedAgents: [], ...(recovering ? {recovery: "running" as const} : {}) };
     this.progress.set(symbol, progress);
     this.pendingUsage++;
     const run = this.analyze(symbol, trigger, state, progress, recovering)
@@ -466,7 +485,10 @@ export class ForexDeskRunner {
         progress.failed = true;
         this.deps.emit({ type: "error", at: this.iso(), message: `${symbol} analysis failed` });
       })
-      .finally(() => this.running.delete(symbol));
+      .finally(() => {
+        if (progress.recovery === "running") delete progress.recovery;
+        this.running.delete(symbol);
+      });
     this.running.set(symbol, run);
   }
 
@@ -504,7 +526,7 @@ export class ForexDeskRunner {
     const turn = new AbortController();
     const signalForTurn = AbortSignal.any([this.controller.signal, turn.signal]);
     const session = contextSession(this.analysisReader, symbol, this.now,
-      this.deps.allowDataRecovery ? () => turn.abort() : undefined);
+      this.deps.allowDataRecovery ? () => turn.abort() : undefined, this.deps.verifiedAnalysisClock === true);
     const held = (lostPoll?: string) => {
       const at = this.iso();
       const reason = lostPoll ?? session.dataReason() ?? "Không lấy được dữ liệu thị trường.";
@@ -514,6 +536,7 @@ export class ForexDeskRunner {
         this.recovery.set(symbol, { at: Date.parse(at), permissions });
         this.deps.emit({ type: "recovery", at, symbol, reason: "queued" });
       } else if (recovering) {
+        progress.recovery = "exhausted";
         this.deps.emit({ type: "recovery", at, symbol, reason: "exhausted" });
       }
       progress.result = { at, final: "HOLD", displayStatus: "DATA_HOLD", duplicate: false, dataReason: reason };
@@ -577,6 +600,15 @@ export class ForexDeskRunner {
       this.deps.emit({ type: "error", at: this.iso(), message: `${symbol}: ${progress.failureReason}` });
       return;
     }
+    // A bad poll can evict ready while the agents run. Missing market data is
+    // not a fee rejection. Discard this turn before publishing or sizing it.
+    const pollIssue = this.dataIssue(symbol);
+    if (pollIssue) {
+      // Do not copy raw broker errors into the analysis result.
+      return held(pollIssue.includes("tick not fresh")
+        ? "Báo giá tick không còn hợp lệ khi kết thúc phân tích (STALE_TICK)."
+        : "Dữ liệu MT5 bị thiếu hoặc đã cũ khi kết thúc phân tích.");
+    }
     const ai = parseFinalDecision(result.answer, symbol);
     // Progress is a count, not proof: reject extra, repeated or substituted roles too.
     const roster = this.deps.requiredAgents;
@@ -584,9 +616,26 @@ export class ForexDeskRunner {
       result.agents.length === 8 && roster.every(name => result.agents.includes(name));
     let issue = session.issue(ai, result.challenger);
     const feeIssue = this.feeIssue(state) ?? this.feeIssue(this.ready.get(symbol)?.state);
+    const prechecks = session.diagnostics(ai, result.challenger);
     let issueReason = issue === "DATA_HOLD"
       ? session.dataReason() ?? "Dữ liệu MT5 bắt buộc không hợp lệ trong lúc phân tích."
       : session.rejectionReason(ai);
+    // Never attribute another trial's rejection to this proposal just because prices coincide.
+    if (issue === "BLOCKED" && ai && ai.decision !== "HOLD") {
+      const refused = prechecks.filter(c => c.status === "REJECTED");
+      const same = refused.filter(c => c.matches);
+      if (same.length) issueReason = "Kiểm tra sơ bộ từ chối đúng phương án này. " + same.flatMap(c => c.reasons).join(" • ");
+      else if (refused.length) issueReason = "Có lần kiểm tra sơ bộ bị từ chối nhưng không xác minh được là cùng đề xuất và lượt Risk Challenger. Chưa duyệt thực thi.";
+      else issueReason = "Chưa xác minh được phê duyệt rủi ro cho đúng phương án trong lượt này.";
+    }
+    if (issue === "BLOCKED") {
+      const unverified = prechecks.filter(c => c.status === "UNVERIFIED");
+      const matching = unverified.find(c => c.matches);
+      if (matching || (unverified.length && !prechecks.some(c => c.matches && c.status === "REJECTED"))) {
+        const scope = matching ? "đúng đề xuất này" : "một phương án thử trong lượt phân tích";
+        issueReason = `Không xác minh được kết quả tính khối lượng cho ${scope}. ${(matching ?? unverified[0])?.reasons.join(" • ")}`;
+      }
+    }
     if (!completeTeam && issue !== "DATA_HOLD") {
       issue = "BLOCKED";
       issueReason = "Cần đúng 8 chuyên gia, mỗi vai trò chỉ báo cáo một lần.";
@@ -659,6 +708,7 @@ export class ForexDeskRunner {
       }
     }
     const signal = await this.finalize(cycle_id, symbol, trigger, result, ai, issue, feeIssue, issueReason);
+    signal.prechecks = prechecks;
     const now = this.now();
     if (signal.displayStatus === "HOLD" && initial.watchlist.length && !this.dataIssue(symbol) &&
         !interrupted() && validContext(initial, symbol, now)) {
@@ -693,7 +743,8 @@ export class ForexDeskRunner {
     const previous = this.lastSignals.get(symbol);
     const window = this.deps.dedupMs ?? this.deps.gate?.cooldownMs ?? 60 * 60 * 1000;
     const duplicate = !!previous && previous.key === key && this.now() - previous.at < window;
-    progress.result = { at: signal.at, final: signal.final, displayStatus: signal.displayStatus, duplicate };
+    progress.result = { at: signal.at, final: signal.final, displayStatus: signal.displayStatus, duplicate,
+      ...(ai?.status === "CONDITIONAL" ? {conditional: true as const} : {}) };
     if (duplicate) {
       this.deps.emit({ type: "duplicate-suppressed", at: this.iso(), symbol, final: signal.final });
       return;
@@ -723,6 +774,7 @@ export class ForexDeskRunner {
     let final: Decision = issue || feeIssue || ai?.status !== "READY_TO_EXECUTE" ? "HOLD" : ai.decision;
     let volume: number | null = null;
     let riskEngine: unknown = null;
+    let finalCheck: RiskObservation = {status:"NOT_CHECKED", reasons:[]};
 
     if (result.status !== "completed") reasons.push(`AI run ended with status ${result.status}`);
     if (!ai) reasons.push("Không đọc được dòng quyết định cuối của AI (FINAL_DECISION).");
@@ -754,7 +806,9 @@ export class ForexDeskRunner {
             r.volume > 0
           ) {
             volume = r.volume;
+            finalCheck = sizingObservation(r, true);
           } else {
+            finalCheck = sizingObservation(r, false);
             const distanceReason = entryDistanceReason(r);
             if (distanceReason) reasons.push(distanceReason);
             const otherReasons = r.reasons?.filter(
@@ -764,8 +818,9 @@ export class ForexDeskRunner {
             else if (!distanceReason) reasons.push("Hệ thống kiểm tra rủi ro không duyệt phương án cuối cùng.");
             final = "HOLD";
           }
-        } catch (error) {
-          reasons.push(`Risk Engine unavailable: ${error instanceof Error ? error.message : String(error)}`);
+        } catch {
+          finalCheck = {status:"UNAVAILABLE", reasons:[]};
+          reasons.push("Không nhận được kết quả tính khối lượng hợp lệ từ Risk Engine.");
           final = "HOLD";
         }
       }
@@ -784,6 +839,7 @@ export class ForexDeskRunner {
       ai,
       volume,
       riskEngine,
+      finalCheck,
       agentsConsulted: result.agents,
       missingAgents,
       usage: result.usage,

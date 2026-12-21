@@ -55,6 +55,7 @@ $vars['TRADINGAGENTS_BASE_URL'] = 'https://api.vilao.ai/v1'
 $vars['TRADINGAGENTS_MODEL'] = 'chib/deepseek-v4.1-flash'
 if ($FullModels.Count -gt 0) { $vars['DESK_FULL_MODELS'] = $FullModels -join ',' }
 $vars['FOREX_WEB_PORT'] = '8795'
+if ($Live -and $env:DESK_SCANNER_SHADOW -ne '0') { $vars['DESK_SCANNER_SHADOW'] = '1' }
 $vars['FOREX_AI_MAX_RUNS_PER_DAY'] = 'unlimited'
 $vars['FOREX_AI_MAX_TOKENS_PER_DAY'] = 'unlimited'
 $vars['FOREX_MAX_RUNS_PER_SYMBOL_PER_DAY'] = 'unlimited'
@@ -79,7 +80,8 @@ if ($Live) {
             throw "Missing live build module: $module. Rebuild before starting: .\node_modules\.bin\tsc.cmd -p tsconfig.build.json --outDir .forex-desk/deepseek-live-build --noEmitOnError"
         }
     }
-    $start.Arguments = '"' + $entry + '" --live'
+    # The fixed V2 preload overlays only the two tested modules; never run a browser-supplied path.
+    $start.Arguments = '--import ./tools/desk-bootstrap.mjs "' + $entry + '" --live'
     if ($LiveLimits) {
         $vars['DESK_LIVE_LIMITS'] = '1'
         Write-Host 'LIMIT 60 min | Auto OFF | broker orders can fill after Desk stops'
@@ -97,11 +99,29 @@ if ($Live) {
 } else {
     Write-Host 'Full DeepSeek | REAL READ-ONLY | PAYG, no monetary cap | http://127.0.0.1:8795/ | Ctrl+C to stop'
 }
-$child = [System.Diagnostics.Process]::Start($start)
-try {
-    $child.WaitForExit()
-    if ($child.ExitCode -ne 0) { throw "Desk exited with code $($child.ExitCode). See the message above." }
-} finally {
-    if (-not $child.HasExited) { $child.Kill() }
-    $child.Dispose()
+while ($true) {
+    if ($Live) { $vars['DESK_LAUNCH_ID'] = [guid]::NewGuid().ToString('N') }
+    $child = [System.Diagnostics.Process]::Start($start)
+    try {
+        $child.WaitForExit()
+        $code = $child.ExitCode
+    } finally {
+        if (-not $child.HasExited) { $child.Kill() }
+        $child.Dispose()
+    }
+    if ($code -eq 0) { break }
+    if (-not $Live -or $code -ne 75) { throw "Desk exited with code $code. See the message above." }
+    # Only the just-exited process can request a handoff. The preload consumes it once.
+    $nonce = $vars['DESK_LAUNCH_ID']
+    $ticket = Join-Path $PSScriptRoot ".forex-desk\updates-v2\handoff-$nonce"
+    $now = @(Get-Process -Name terminal64 -ErrorAction SilentlyContinue)
+    if (-not (Test-Path -LiteralPath $ticket -PathType Leaf) -or $now.Count -ne 1 -or
+        $now[0].Id -ne $terminal.Id -or $now[0].Path -ne $vars['MT5_TERMINAL_PATH'] -or
+        -not $now[0].MainWindowHandle -or $now[0].MainWindowTitle -notmatch '^\s*(\d+)\s*[:\-]\s*(Exness-MT5Real\d+)\b' -or
+        $Matches[1] -ne $vars['MT5_LOGIN'] -or $Matches[2] -ne $vars['MT5_SERVER'] -or
+        [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners().Port -contains 8795) {
+        throw 'Desk restart refused. Check terminal, account, port and release.'
+    }
+    $vars['DESK_RESTART_FROM'] = $nonce
+    Write-Host 'Desk V2 | Restart confirmed | Paused | Auto OFF'
 }

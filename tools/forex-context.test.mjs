@@ -303,6 +303,80 @@ test("entry distance is shown in Vietnamese for both an exploratory and final re
     assert.match(signal.reasons.join(" "), /Điểm vào quá xa.*480 điểm, tối đa 300 điểm/);
     assert.equal(signal.reasons.join(" ").includes(detail), false);
     assert.equal(signal.reasons.join(" ").includes("Phương án thử gần nhất"), exploratory);
+    assert.equal(signal.finalCheck.status, exploratory ? 'NOT_CHECKED' : 'REJECTED');
+    assert.equal(signal.prechecks[0].matches,!exploratory);
+    assert.equal(signal.prechecks[0].status,exploratory ? 'REJECTED' : 'APPROVED');
+  }
+});
+
+test('conditional LIMIT: separate refused trials from the decision; no final sizing or proof reuse', async () => {
+  const p = {...ready(symbol, 'BUY', 11, 8), order_type:'LIMIT', status:'CONDITIONAL', trigger:null, conditions:['wait for close']};
+  const {runner,events,calls} = desk('risk', {
+    size: () => ({decision:'HOLD',approved:false, checks:[
+      {check:'spread',passed:false,detail:'spread 42 points (limit 20)'},
+      {check:'margin',passed:false,detail:'private text'},
+      {check:'unknown',passed:false,detail:'private text'}]}),
+    async analyze(tools) {
+      for (const [run,id,entry] of [['other',p.proposal_id,11],[riskRun,'trial',11],[riskRun,p.proposal_id,10]])
+        await tools.callTool('mt5_calculate_position_size',sizeArgs({...p,entry}),undefined,run,id);
+      return {agents:FOREX_AGENT_NAMES,status:'completed',usage:{inputTokens:1,outputTokens:1},
+        ...reportsFor(p),answer:'FINAL_DECISION: '+JSON.stringify(p)};
+    }
+  });
+  await runner.pollOnce();await runner.idle();
+  const {signal:s}=events.find(e=>e.type==='signal');
+  assert.equal(s.ai.status,'CONDITIONAL');assert.equal(s.final,'HOLD');assert.equal(s.displayStatus,'BLOCKED');
+  assert.equal(runner.analysisStatus()[0].result.conditional,true);
+  assert.equal(s.finalCheck.status,'NOT_CHECKED');assert.equal(s.riskEngine,null);assert.equal(s.volume,null);
+  assert.equal(calls.filter(n=>n==='mt5_calculate_position_size').length,3);
+  assert.deepEqual(s.prechecks.map(a=>a.matches),[false,false,false]);
+  assert.equal(s.prechecks[0].status,'REJECTED');
+  assert.match(s.prechecks[0].reasons.join(' '),/42 điểm.*20 điểm.*Ký quỹ/);
+  assert.doesNotMatch(JSON.stringify(s.prechecks),/private text/);
+});
+
+test('analysis precheck waits once for a small receipt lead only, never for a quote or a failed check', async () => {
+  const p = ready(symbol, 'BUY', 11, 8), args = sizeArgs(p);
+  const iso = delta => new Date(now + delta).toISOString();
+  for (const [lead, advance, opt, patch, reason] of [
+    [1, 1, true, {}, null], [16, 16, true, {}, null],
+    [1, 0, true, {}, 'FUTURE_AS_OF'], [17, 17, true, {}, 'FUTURE_AS_OF'],
+    [1, 1, false, {}, 'FUTURE_AS_OF'],
+    [1, 1, true, {tick:{fresh:true,time_utc:iso(1),age_seconds:0}}, 'FUTURE_TICK'],
+    [1, 1, true, {tick:{fresh:true,time_utc:iso(-30000),age_seconds:30}}, 'STALE_TICK'],
+    [1, 1, true, {entry_price:10}, 'SIZING_MISMATCH'],
+    [1, 1, true, {checks:[{passed:false,detail:'private text'}]}, 'INVALID_SIZING'],
+  ]) {
+    let reads=0, calls=0;
+    const raw={...sized(args,now),as_of_utc:iso(lead),...patch};
+    const session=contextSession({callTool:async()=>{calls++;return raw;}},symbol,()=>now+(reads++ ? advance : 0),undefined,opt);
+    const answer=await session.tools.callTool('mt5_calculate_position_size',args,undefined,riskRun,p.proposal_id);
+    const [trace]=session.diagnostics(p,reportsFor(p).challenger);
+    assert.equal(calls,1);assert.equal(trace.matches,true);
+    assert.equal(answer.approved,!reason);assert.equal(trace.status,reason?'UNVERIFIED':'APPROVED');
+    assert.equal(session.issue(p,reportsFor(p).challenger),reason?'BLOCKED':undefined);
+    if(reason) assert.ok(trace.reasons[0].includes(reason));
+    assert.doesNotMatch(JSON.stringify(trace),/private text/);
+  }
+});
+
+test('an unverified sizing cannot be reported to AI as approved or mistaken for a rejection', async () => {
+  for (const conditional of [true,false]) {
+    const p={...ready(symbol,'BUY',11,8),status:'CONDITIONAL',trigger:null,conditions:['wait']};
+    const {runner,events,calls}=desk('risk',{
+      size:args=>({...sized(args,now),side:'sell'}),
+      async analyze(tools){
+        const result=await tools.callTool('mt5_calculate_position_size',sizeArgs(p),undefined,riskRun,p.proposal_id);
+        assert.equal(result.approved,false);assert.equal(result.decision,'HOLD');
+        return {agents:FOREX_AGENT_NAMES,status:'completed',usage:{inputTokens:1,outputTokens:1},...reportsFor(p),
+          answer:'FINAL_DECISION: '+JSON.stringify(conditional?p:{symbol,decision:'HOLD'})};
+      }
+    });
+    await runner.pollOnce();await runner.idle();
+    const {signal:s}=events.find(e=>e.type==='signal');
+    assert.equal(s.final,'HOLD');assert.equal(s.displayStatus,'BLOCKED');assert.equal(s.finalCheck.status,'NOT_CHECKED');
+    assert.equal(s.prechecks[0].matches,conditional);assert.equal(calls.filter(n=>n==='mt5_calculate_position_size').length,1);
+    assert.match(s.reasons[0],conditional?/đúng đề xuất này.*SIZING_MISMATCH/:/phương án thử.*SIZING_MISMATCH/);
   }
 });
 
