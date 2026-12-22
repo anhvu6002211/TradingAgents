@@ -15,8 +15,12 @@ class LimitPlan:
     entry: float
     volume: float
     stop: float
-    target: float
+    target: float | None
     created_at_s: int  # UTC epoch seconds fixed by the Desk, not supplied by AI
+
+    @property
+    def broker_tp(self):
+        return 0.0 if self.target is None else self.target
 
     @property
     def expiration(self):
@@ -30,7 +34,8 @@ class LimitPlan:
         if (self.symbol not in LIVE_DESK_SYMBOLS
                 or self.side not in ('buy', 'sell') or not isinstance(self.cycle, str)
                 or type(self.created_at_s) is not int or self.created_at_s <= 0
-                or not all(positive(x) for x in (self.entry, self.volume, self.stop, self.target))):
+                or not all(positive(x) for x in (self.entry, self.volume, self.stop))
+                or (self.target is not None and not positive(self.target))):
             raise OrderRejectedError('invalid_limit')
         try:
             cycle = UUID(self.cycle)
@@ -52,7 +57,7 @@ class LimitPlan:
                 or not valid_volume(info, self.volume) or not positive(info.point)
                 or not positive(info.trade_tick_size) or info.trade_stops_level < 0):
             raise OrderRejectedError('unsupported_limit')
-        if any(Decimal(str(x)) % Decimal(str(info.trade_tick_size)) for x in (self.entry, self.stop, self.target)):
+        if any(Decimal(str(x)) % Decimal(str(info.trade_tick_size)) for x in (self.entry, self.stop, self.broker_tp)):
             raise OrderRejectedError('invalid_price_step')
         sizing, config, tick = risk['sizing'], risk['config'], risk['tick']
         if (risk['approved'] is not True or risk['decision'] != 'RISK_APPROVED' or sizing['approved'] is not True
@@ -73,13 +78,15 @@ class LimitPlan:
         maximum = config['max_entry_deviation_points'] * info.point
         if self.symbol == 'BTCUSDc':
             maximum = min(maximum, 250)
-        gaps = (distance, sign * (self.entry - self.stop), sign * (self.target - self.entry))
+        gaps = (distance, sign * (self.entry - self.stop))
+        if self.target is not None:
+            gaps += (sign * (self.target - self.entry),)
         if (tick['fresh'] is not True or not 0 <= tick['age_seconds'] <= 30 or tick['ask'] < tick['bid']
                 or not 0 <= tick['spread_points'] <= config['max_spread_points']
                 or not 0 < distance <= maximum or min(gaps) <= 0 or min(gaps) < info.trade_stops_level * info.point):
             raise OrderRejectedError('invalid_limit_quote')
         return dict(identity, action=constants.TRADE_ACTION_PENDING, price=self.entry, volume=self.volume,
-                    sl=self.stop, tp=self.target, type_time=constants.ORDER_TIME_SPECIFIED,
+                    sl=self.stop, tp=self.broker_tp, type_time=constants.ORDER_TIME_SPECIFIED,
                     expiration=self.expiration, type_filling=constants.ORDER_FILLING_RETURN)
 
     def removal(self, constants, *, journal_ticket, pending, positions, now):
@@ -94,7 +101,7 @@ class LimitPlan:
                 or not isinstance(pending, tuple) or len(pending) != 1):
             raise OrderRejectedError('unverified_limit')
         order = pending[0]
-        expected = dict(identity, ticket=journal_ticket, price_open=self.entry, sl=self.stop, tp=self.target,
+        expected = dict(identity, ticket=journal_ticket, price_open=self.entry, sl=self.stop, tp=self.broker_tp,
                         volume_initial=self.volume, volume_current=self.volume, time_expiration=self.expiration,
                         type_time=constants.ORDER_TIME_SPECIFIED, state=constants.ORDER_STATE_PLACED)
         if any(getattr(order, field, None) != value for field, value in expected.items()):
@@ -121,7 +128,7 @@ class LimitPlan:
             return 'UNCERTAIN'
         order = history[0]
         expected = dict(self._identity(constants), ticket=journal_ticket, price_open=self.entry,
-                        volume_initial=self.volume, sl=self.stop, tp=self.target,
+                        volume_initial=self.volume, sl=self.stop, tp=self.broker_tp,
                         type_time=constants.ORDER_TIME_SPECIFIED, time_expiration=self.expiration)
         if any(getattr(order, k, None) != v for k, v in expected.items()):
             return 'UNCERTAIN'
@@ -143,7 +150,7 @@ class LimitPlan:
         common = dict(symbol=self.symbol, magic=DESK_MAGIC, volume=self.volume)
         fill = dict(common, order=journal_ticket, position_id=identifier, entry=constants.DEAL_ENTRY_IN,
                     type=constants.DEAL_TYPE_BUY if buy else constants.DEAL_TYPE_SELL)
-        opened = dict(common, identifier=identifier, price_open=price, sl=self.stop, tp=self.target,
+        opened = dict(common, identifier=identifier, price_open=price, sl=self.stop, tp=self.broker_tp,
                       type=constants.POSITION_TYPE_BUY if buy else constants.POSITION_TYPE_SELL)
         for row, fields in ((deal, fill), (position, opened)):
             ticket = getattr(row, 'ticket', None)

@@ -171,6 +171,12 @@ for(const sell of [false,true])test(`one simulated ${sell?'SELL':'BUY'} at the c
   assert.equal(pos.stopLoss,sell?11:9);assert.equal(pos.takeProfit,sell?8:12);assert.equal(f.sizes.get(pos.symbol),sell?3:4);
   assert.equal(new AutoTradingController(f.path).canAutoEntry(),false);
 });
+for(const sell of [false,true])test(`paper ${sell?'SELL':'BUY'} MARKET without TP keeps SL and returns null takeProfit`,async t=>{
+  const f=fixture(t,{sell,patch:{order_type:'MARKET',take_profit:[]}});const pos=await f.run();
+  assert.equal(f.audit[0].status,'PAPER_OPEN');assert.equal(pos.mode,'PAPER');
+  assert.equal(pos.side,sell?'sell':'buy');assert.equal(pos.price,sell?10:10.01);assert.equal(pos.volume,0.1);
+  assert.equal(pos.stopLoss,sell?11:9);assert.equal(pos.takeProfit,null);
+});
 test('competing symbols share one reservation',async t=>{
   const f=fixture(t,{symbols:['BTCUSDc','GBPUSDc']});assert.ok(await f.run());assert.equal(f.audit.filter(r=>r.status==='PAPER_OPEN').length,1);
 });
@@ -179,7 +185,7 @@ test('emergency stop during the final check stays latched after restart',async t
 });
 for(const [name,opts] of Object.entries({
   'missing specialist':{agents:FOREX_AGENT_NAMES.slice(0,7)}, 'missing challenger proof':{missingProof:true},
-  'missing TP':{patch:{take_profit:[]}}, 'wrong TP':{patch:{take_profit:[9]}}, 'missing SL':{patch:{stop_loss:null}},
+  'omitted TP':{patch:{take_profit:undefined}}, 'malformed TP':{patch:{take_profit:[0]}}, 'wrong TP':{patch:{take_profit:[9]}}, 'missing SL':{patch:{stop_loss:null}},
   'wrong SL':{patch:{stop_loss:11}}, 'conditional setup':{patch:{status:'CONDITIONAL'}},
   'manual exposure':{manual:1}, 'position appeared after sizing':{manual:2}, 'unavailable bridge':{fail:true},
   'changed permissions':{toggle:true}, 'stale quote':{expire:true},

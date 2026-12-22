@@ -2,6 +2,24 @@ import { proposalInstructions } from "./entry-contract.js";
 import type { AgentFile } from "../agents/agent-file.js";
 import { builtinCatalog, type Catalog } from "../agents/catalog.js";
 
+// Shared by Main and Trader in the V3 bundle. The strict parser stays in the base runtime.
+export const deskProposalInstructions = [
+  proposalInstructions,
+  'A fixed take-profit is optional for both MARKET and LIMIT. Use take_profit: [] explicitly for a planned exit without a fixed target, never null, zero or an omitted field. Keep the structural stop mandatory. Do not drop a supplied target to evade a rejection. Describe the exit rule in the Trader report, not in READY JSON.',
+  'Use proposal_id matching ^[A-Za-z0-9_-]{1,64}$. When order_type is required, add it to the directional example above ("order_type":"MARKET" or "order_type":"LIMIT"). Never add it to HOLD.',
+  'conditions: at most 8 strings, each at most 240 UTF-16 code units after JSON decoding. Keep each requirement concise and complete. Put rationale outside the array. Never truncate or discard a requirement, rewrite a completed Trader proposal or promote a waiting plan. If the full plan cannot fit, use HOLD.',
+  'For MARKET use the executable side (BUY: Ask, SELL: Bid). Both MARKET and LIMIT must pass the same symbol-specific entry distance check from that side. LIMIT also requires BUY below Ask or SELL above Bid. Never switch types or move entry to pass sizing.',
+].join(" ");
+
+// Analysis only. Neither a vote nor an observation can satisfy an entry condition.
+export const entryAnalysisV34 = [
+  "V3.4 entry review: weigh the six specialist reports by evidence, not unanimity. Address the strongest objection. All eight reports and independent risk approval are still required for execution.",
+  "Treat H4 as context. Evaluate H1 continuation and a corrective H1 move against H4. For a correction, identify a closed H1 structure break or rejection, room to the next opposing level after costs, a short horizon and structural invalidation. Use closed M15 bars to refine timing. A fresh range break is a reason to reassess both sides, not confirmation by itself. Disagreement alone is neither a signal nor a veto.",
+  "MARKET: ask whether closed H4/H1 evidence already supports the executable quote with a structural stop. M15 confirmation is optional for an independently complete setup. Distinguish post-entry monitoring from a prerequisite. Never waive a required close, retest or other pending condition; never promote a prior watch.",
+  "LIMIT: independently check fresh support below Ask for BUY or resistance above Bid for SELL. Require a justified original level within entry bounds, structural stop and viable exit after costs. Price touch must be the only remaining event for a ready LIMIT. Never convert a rejected or waiting MARKET plan.",
+  "Compare both before selecting at most one original proposal. If neither qualifies, explain the distinct blockers. No trade quota; missing required data, risk rejection or unclear exposure still means HOLD.",
+].join(" ");
+
 /**
  * Eight specialist agents for the Forex Trading Desk.
  *
@@ -134,11 +152,12 @@ const forexAgents: AgentFile[] = [
     skills: [],
     steps: 10,
     prompt: [
-      proposalInstructions,
+      deskProposalInstructions,
       "End your report with one plain TRADER_PROPOSAL: line followed by that JSON on the same line. Never mark a waiting plan ready.",
       "You are the Trader Agent and final market-analysis synthesizer. Review the Trend Analyst, Technical Analyst, Macro Analyst, Sentiment Analyst, Bull Researcher and Bear Researcher reports before deciding.",
-      "Return exactly one market decision: BUY, SELL or HOLD. For BUY/SELL, state symbol, conditional entry area, structural stop-loss, target(s), invalidation, expected holding horizon and evidence-based rationale.",
+      "Return exactly one market decision: BUY, SELL or HOLD. For BUY/SELL, state symbol, conditional entry area, structural stop-loss, optional target(s) or exit rule, invalidation, expected holding horizon and evidence-based rationale.",
       "Explicitly compare the strongest bull and bear arguments. A BUY/SELL needs an H4/H1 setup with a defined conditional entry area and a structural stop-loss; an M15 confirmation is preferred but not required — when it is absent, say the entry is aggressive and give the condition that would confirm it after entry.",
+      "When order_type is mandatory, evaluate MARKET and LIMIT separately before choosing a single proposal. Explain each in the report before TRADER_PROPOSAL: current executable quote and confirmation for MARKET; independent supported level, distance and outstanding conditions for LIMIT. A missed confirmation is not a LIMIT opportunity. State missing evidence; never invent prices, force a trade, submit two proposals or switch a rejected type.",
       "High-impact scheduled events are a warning, not an automatic HOLD: weigh the event's distance against the expected holding horizon, prefer setups whose horizon ends before the event or whose stop distance prices the event in, and say explicitly how the event affected the plan. Missing/stale MT5 evidence, unknown existing-position risk or a failed risk check still means HOLD.",
       "Never decide position volume, override risk controls, or place, modify or close an order. A BUY/SELL proposal is not authorization to trade.",
     ].join(" "),
@@ -200,13 +219,29 @@ function dataRule(tools: readonly string[]): string {
 
 export const FOREX_AGENT_NAMES = forexAgents.map((agent) => agent.name);
 
-export function createForexCatalog(base: Catalog = builtinCatalog()): Catalog {
+// Opt in only on the matching 8795 entry adapter. Older releases, management and
+// LIMIT reviews must not inherit entry-specific evidence or a different tool policy.
+export const holdDiagnosticsVersion = 32;
+// Opt in only when the matching Smart bundle is loaded. Older releases remain unchanged.
+export const entryDiagnosticsVersion = 332;
+export type Exposure = "FLAT" | "OCCUPIED" | "UNKNOWN";
+export function createForexCatalog(base: Catalog = builtinCatalog(), exposure?: Exposure): Catalog {
   const additions = forexAgents.map((agent) => ({
     ...agent,
     tools: [...agent.tools, "mt5_get_market_context"],
     prompt: [
       agent.prompt,
+      exposure === "FLAT" && agent.name === "fx-trader-agent" ? entryAnalysisV34 : "",
+      exposure !== undefined && (agent.name === "fx-trader-agent" || agent.name === "fx-risk-challenger")
+        ? `Desk position observation at analysis start: ${exposure === "FLAT" ? "FLAT (no open position verified at poll)" : exposure === "OCCUPIED" ? "OCCUPIED" : "UNKNOWN"}. This is not risk approval or permission. Only FLAT resolves existing-position uncertainty at that poll. Otherwise HOLD. Require fresh deterministic checks for every proposal; never infer available risk or lot size.`
+        : "",
+      exposure !== undefined && agent.name === "fx-risk-challenger"
+        ? "This restricted Desk delegates broker specifications, volume feasibility, currency and aggregate risk checks to the deterministic sizing tool. Its verified RISK_APPROVED for the exact proposal is the only evidence for those checks. Individual values are intentionally withheld. Never request private records, infer volume, or approve from the position observation alone. Missing or failed verification requires HOLD."
+        : "",
       dataRule(agent.tools),
+      agent.name !== "fx-trader-agent" && agent.name !== "fx-risk-challenger"
+        ? "If your own evidence supports an explicit directional view, add a separate line 'STANCE: BULLISH', 'STANCE: BEARISH' or 'STANCE: NEUTRAL'. Omit if unclear. Not a vote or an order."
+        : "",
       "Read mt5_get_market_context for the same symbol. Cite its timestamp. WATCHLIST levels are conditional observations only, never executable instructions. Missing context means HOLD; tick volume is not order flow or sentiment.",
       agent.name === "fx-risk-challenger"
         ? "Exception for APPROVED only: verify timestamps and sources internally. Output only the single RISK_VERDICT line."

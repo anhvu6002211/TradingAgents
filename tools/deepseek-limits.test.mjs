@@ -69,7 +69,16 @@ for(const sell of [false,true])test(`${sell?'SELL':'BUY'} LIMIT waits for correc
   await f.move(sell?11:8.99);assert.equal(f.desk.pending(),undefined);assert.equal(f.desk.position().price,sell?11:9);
   assert.deepEqual(f.audit,['PAPER_PENDING','PAPER_OPEN']);
 });
-for (const outcome of ['cancel','filled','lost']) test(`private LIMIT transport: ${outcome}`,async t=>{
+for(const sell of [false,true])test(`${sell?'SELL':'BUY'} LIMIT without TP waits then fills with null takeProfit and keeps SL`,async()=>{
+  const f=await fixture({sell,patch:{take_profit:[]}});assert.equal(f.audit[0],'PAPER_PENDING');
+  const order=f.desk.pending();assert.equal(order.stopLoss,sell?12:8);assert.equal(order.takeProfit,null);
+  await f.move(sell?10.99:9);assert.ok(f.desk.pending());assert.equal(f.desk.position(),undefined);
+  await f.move(sell?11:8.99);assert.equal(f.desk.pending(),undefined);
+  const pos=f.desk.position();assert.equal(pos.price,sell?11:9);assert.equal(pos.stopLoss,sell?12:8);assert.equal(pos.takeProfit,null);
+  assert.deepEqual(f.audit,['PAPER_PENDING','PAPER_OPEN']);
+});
+for (const outcome of ['cancel','filled','lost','filled-no-target']) test(`private LIMIT transport: ${outcome}`,async t=>{
+  const noTarget=outcome==='filled-no-target';
   const dir=mkdtempSync(join(tmpdir(),'desk-limit-'));
   t.after(()=>rmSync(dir,{recursive:true,force:true}));
   const file=join(dir,'pending.json'),lock=join(dir,'lock');
@@ -93,13 +102,14 @@ for (const outcome of ['cancel','filled','lost']) test(`private LIMIT transport:
         }
         if(outcome==='lost') return child.stdout.end('UNCERTAIN\n');
         const result={order:7,state:op==='--limit-cancel'?'CANCELED':'PENDING'};
-        if(read && outcome==='filled') Object.assign(result,{state:'FILLED',fill:{ticket:8,identifier:7,price:9,deal:31}});
+        if (noTarget) assert.equal(request.target,null);
+        if(read && (outcome==='filled'||noTarget)) Object.assign(result,{state:'FILLED',fill:{ticket:8,identifier:7,price:9,deal:31}});
         child.stdout.end('LIMIT '+JSON.stringify(result)+'\n');
       });
       return child;
     }};
   const port=limitPort(config);
-  const f=await fixture({live:true,submitLimit:port.place});
+  const f=await fixture({live:true,submitLimit:port.place,patch:noTarget?{take_profit:[]}:{} });
   assert.deepEqual(f.sent,[]);
   assert.equal(existsSync(lock),outcome==='lost');
   if(outcome==='lost') {
@@ -130,6 +140,8 @@ for (const outcome of ['cancel','filled','lost']) test(`private LIMIT transport:
     assert.deepEqual(calls,['--limit-place','--limit-status','--limit-cancel']);
   } else {
     assert.equal(fills[0][1].deal,31);
+    assert.equal(fills[0][0].take_profit,noTarget?null:11);
+    assert.deepEqual(fills[0][2].targets,noTarget?[]:[11]);
     assert.deepEqual(calls,['--limit-place','--limit-status']);
   }
   assert.equal(restored.receiptFor(cycle),outcome==='cancel'?'CANCELED':'FILLED');

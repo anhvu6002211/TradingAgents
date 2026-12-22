@@ -9,7 +9,25 @@ import {join} from 'node:path';
 import {bundleFrom,releaseQueue,releaseStore,updateGate} from './desk-release.mjs';
 import {deskUpdates,readDeskPage} from './desk-updates.mjs';
 import {dashboard} from './forex-web-fixture.mjs';
+import {spawnSync} from 'node:child_process';
 const nonce='a'.repeat(32);
+test('restart exits promptly with a lingering handle only after a successful handoff',()=>{
+  const url=JSON.stringify(new URL('./desk-release.mjs',import.meta.url).href);
+  const child=spawnSync(process.execPath,['--input-type=module','-e',`
+    import {finishHandoff} from ${url};
+    import assert from 'node:assert/strict';
+    let writes=0;
+    const boot={handoff:()=>{writes++;}};
+    await finishHandoff(boot,null,()=>true);
+    await assert.rejects(finishHandoff(boot,{},()=>false),/not confirmed/);
+    await assert.rejects(finishHandoff({handoff(){throw Error('not written')}},{},()=>true),/not written/);
+    assert.equal(writes,0);
+    setInterval(()=>{},1000);
+    process.on('exit',()=>{if(writes!==1) process.exitCode=1;});
+    await finishHandoff(boot,{},()=>true);
+  `],{timeout:14000,encoding:'utf8'});
+  assert.ifError(child.error);assert.equal(child.status,75,child.stderr);
+});
 test('hard locks override queueable work; require fresh confirmed flat exposure and both switches OFF',()=>{
   const flags={autoEntry:false,autoPositionManagement:false,emergencyStop:false};
   const input={flags,checked:1000,now:26000,positions:[],locked:false,analyzing:false,scanning:false};
@@ -46,6 +64,36 @@ function fixture(t){
   const act=kind=>queue.action(kind,queue.status().revision);
   return {root,store,current,id,queue,act,stage,state};
 }
+test('Optional TP release covers the entry module, with rollback and tamper rejection',t=>{
+  const {root,store,current}=fixture(t);
+  const dir=mkdtempSync(join(root,'entry-'));
+  for(const name of ['desk-runner.js','web.js','catalog.js','desk-review.js','auto-entry.js'])writeFileSync(join(dir,name),name);
+  const {id}=bundleFrom(dir,'v332');
+  assert.notEqual(id,bundleFrom(dir,true).id);
+  writeFileSync(join(dir,'tested'),id);renameSync(dir,join(root,id));store.stage(id);
+  store.selectOffline(current,id);
+  const boot=store.open(undefined,Date.now(),true);assert.equal(boot.bundle.source[4],'auto-entry.js');
+  boot.commit();assert.equal(store.active().previous,current);
+  store.handoff(nonce,id,'restore',current);store.open(nonce).commit();assert.equal(store.active().current,current);
+  writeFileSync(join(root,id,'auto-entry.js'),'changed');assert.throws(()=>store.get(id));
+});
+
+test('Smart Update: one offline attempt, V2 fallback, verified V3 commit and tamper rejection',t=>{
+  const {root,store,current,id}=fixture(t);
+  assert.throws(()=>store.selectOffline(current,id));
+  const dir=mkdtempSync(join(root,'smart-'));
+  for(const name of ['desk-runner.js','web.js','catalog.js','desk-review.js'])writeFileSync(join(dir,name),name);
+  const smart=bundleFrom(dir,true).id;
+  writeFileSync(join(dir,'tested'),smart);renameSync(dir,join(root,smart));store.stage(smart);
+  const start=()=>store.open(undefined,Date.now(),true);
+  store.selectOffline(current,smart);assert.throws(()=>store.selectOffline(current,smart));
+  assert.equal(store.open().bundle.id,current);
+  assert.equal(start().changing,true);assert.equal(start().bundle.id,current);
+  store.selectOffline(current,smart);const next=start();assert.equal(next.bundle.source.length,4);
+  assert.equal(store.active().current,current);next.commit();assert.deepEqual(store.active(),{current:smart,previous:current});
+  store.handoff(nonce,smart,'restore',current);store.open(nonce).commit();assert.equal(store.active().current,current);
+  writeFileSync(join(root,smart,'catalog.js'),'oops');assert.throws(()=>store.get(smart));
+});
 test('approved handoff is one use, commits only on verified startup, restores exactly one prior bundle',t=>{
   const {store,current,id,queue,act}=fixture(t);
   assert.equal(act('install'),false);assert.ok(act('check'));assert.ok(act('install'));

@@ -13,8 +13,10 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type { AiBudgetGuard, AiUsage } from "./ai-budget.js";
+import * as catalog from "./catalog.js";
+import { closeSlot, instructions, observe, priorEvidence, rangeBreak, reconcile, watching, type Observation, type M15Failure } from "./opportunity.js";
 import { BalancedAnalysisGate, type AnalysisGateOptions } from "./balanced-policy.js";
-import { limitInstructions, matchesTrader, proposalInstructions, readDecision, triggerConfirmed, type AiDecision } from "./entry-contract.js";
+import { challengerApproves, limitInstructions, matchesTrader, proposalInstructions, readDecision, triggerConfirmed, type AiDecision } from "./entry-contract.js";
 export type { AiDecision } from "./entry-contract.js";
 import { approvedSizing, freshTick, checkFinalQuote, contextSession, entryDistanceReason, validContext, type MarketContext } from "./market-context.js";
 import { sizingObservation, type RiskObservation } from "./market-context.js";
@@ -45,9 +47,16 @@ export type PollSymbolState = { fee_check?: FeeCheck } & (
   | { ok: false; error: string }
 );
 
+type Exposure = "FLAT" | "OCCUPIED" | "UNKNOWN";
+type GapSample = { count: number; close: number; hint: "WEEKEND_POSSIBLE" | "SESSION_POSSIBLE" | "UNEXPLAINED" };
 export type AnalysisResult = {
+  exposure?: Exposure;
+  exposureAfter?: Exposure;
+  entryTrials?: {proposal:string; side:string; entry:number; stop:number; type:"MARKET"|"LIMIT"|null}[];
+  gapSamples?: Partial<Record<"H4" | "H1" | "M15", GapSample>>;
   answer: string; usage: AiUsage; agents: string[]; status: string; modelDenied?: boolean;
   traderReport?: string;
+  opinions?: Record<string, string>;
   challenger?: { run: string; report: string };
 };
 
@@ -64,7 +73,7 @@ export type DeskSignal = {
   ai: AiDecision | null;
   volume: number | null;
   riskEngine: unknown;
-  prechecks?: ReturnType<ReturnType<typeof contextSession>["diagnostics"]>;
+  prechecks?: (ReturnType<ReturnType<typeof contextSession>["diagnostics"]>[number] & {orderType?: "MARKET" | "LIMIT"})[];
   finalCheck?: RiskObservation;
   execution?: EntryOutcome;
   entryCheck?: RiskObservation;
@@ -86,12 +95,95 @@ export type DeskEvent =
   | { type: "recovery"; at: string; symbol: string; reason: "queued" | "expired" | "cancelled" | "exhausted" }
   | { type: "budget-exhausted"; at: string; reason: string }
   | { type: "analysis-started"; at: string; symbol: string; trigger: string; cycle_id: string }
-  | { type: "signal"; at: string; signal: DeskSignal }
-  | { type: "duplicate-suppressed"; at: string; symbol: string; final: Decision }
+  | { type: "signal"; at: string; signal: DeskSignal; holdTrace?: HoldTrace }
+  | { type: "duplicate-suppressed"; at: string; symbol: string; final: Decision; holdTrace?: HoldTrace }
   | { type: "error"; at: string; message: string };
 
 type ReadyPoll = Extract<PollSymbolState, { ok: true }>;
+type WatchRecord = { observation: Observation; permissions: number | undefined; retryAt: number };
+// Observation only: keep explanations out of DeskSignal, sizing, dedup and order ports.
+type HoldStage = "DATA" | "EXPOSURE" | "INTERRUPTED" | "TEAM" | "FORMAT" | "ORDER_TYPE" | "TRADER" | "CHALLENGER"
+  | "PREFLIGHT" | "PRECHECK_REJECTED" | "LEVELS" | "M15" | "FEE" | "SIZING" | "SIZING_UNAVAILABLE"
+  | "CONDITIONAL" | "WATCHLIST" | "AI_HOLD";
+
+function observeFrames(context: MarketContext, signal: DeskSignal, samples?: AnalysisResult["gapSamples"]) {
+  const { H4, H1, M15 } = context.regime;
+  // Use only the original closed bars. Never infer the regime of a newer M15 bar.
+  const gap = context.quality.gaps;
+  const frames = {
+    H4: gap.H4 ? "UNAVAILABLE" : H4.regime,
+    H1: gap.H1 ? "UNAVAILABLE" : H1.regime,
+    M15: gap.M15 || signal.quality?.regimes.M15 === "UNAVAILABLE" ? "UNAVAILABLE" : M15.regime,
+  };
+  const trend = (state: string) => state === "TRENDING_UP" ? 1 : state === "TRENDING_DOWN" ? -1 : 0;
+  const h4 = trend(frames.H4), h1 = trend(frames.H1), m15 = trend(frames.M15);
+  const side = signal.ai?.decision === "BUY" ? 1 : signal.ai?.decision === "SELL" ? -1 : 0;
+  const pattern = Object.values(frames).includes("UNAVAILABLE") ? "MISSING"
+    : !h4 || !h1 || !m15 ? "MIXED"
+    : h4 === h1 ? (h4 === m15 ? "ALIGNED" : "PULLBACK_CANDIDATE")
+    : h1 === m15 ? "REVERSAL_CANDIDATE" : "H1_CONFLICT";
+  const gapHints: Record<string, string> = {};
+  for (const tf of ["H4", "H1", "M15"] as const) {
+    if (!gap[tf]) continue;
+    const sample = samples?.[tf];
+    gapHints[tf] = sample && sample.count === gap[tf] && sample.close === Date.parse(context.regime[tf].as_of_utc)
+      && (sample.hint === "WEEKEND_POSSIBLE" || sample.hint === "UNEXPLAINED" ||
+        (sample.hint === "SESSION_POSSIBLE" && (tf === "H1" || tf === "M15") && signal.symbol === "XAUUSDc")) ? sample.hint : "UNKNOWN";
+  }
+  return { frames, gaps: { ...gap }, gapHints, pattern, asOf: M15.as_of_utc,
+    counterTrend: !!side && h4 === -side && h1 === -side ? signal.ai?.decision : null };
+}
+
+const reasonCodes = ["TREND_CONFLICT", "WAIT_SETUP", "WAIT_CONFIRMATION", "LOW_NET_RR", "HIGH_COST", "UNCERTAIN", "EXPOSURE_UNKNOWN", "RISK_UNVERIFIED", "DATA_GAP",
+  "BREAK_ABOVE", "BREAK_BELOW", "RETEST_REQUIRED", "NO_STRUCTURE", "NO_LEVEL", "OUTSIDE_BOUNDS", "NO_STOP"];
+const waitCodes = ["M15_CLOSE_ABOVE", "M15_CLOSE_BELOW", "RETEST", "SETUP", "TREND_ALIGNMENT", "CONFIRMATION", "RISK_VERIFICATION", "OTHER"];
+type HoldTrace = { h1: string; stage: HoldStage; reason: string | null; wait: string | null };
+type HoldRecord = HoldTrace & { at: string; duplicate: boolean; exposure?: string };
+
+const entryComparison = [
+  "Before deciding, compare MARKET at the executable quote against LIMIT at an independently justified level. Assess confirmation, costs, net reward/risk and missing evidence separately. A watch is not an order. Never force a trade, invent a price or substitute a different proposal.",
+  `Only on HOLD, provide exactly one MARKET_REASON: line and one LIMIT_REASON: line before FINAL_DECISION, each with one code from ${reasonCodes.join(", ")}. Use UNCERTAIN if evidence is insufficient. Never add these to JSON or a directional decision.`,
+  "Use the most specific evidenced blocker for each route, not a generic wait by default. BREAK_ABOVE/BELOW means a required close beyond resistance/support, RETEST_REQUIRED a necessary retest, NO_STRUCTURE no actionable pattern, NO_LEVEL no independent LIMIT level, OUTSIDE_BOUNDS a verified distance violation and NO_STOP no structural stop. Name the missing evidence for each route in the analysis. Never invent a watch to explain HOLD.",
+].join(" ");
+
+// Evidence from this turn only. Never copy raw reports or guess a vote from a role.
+function holdEvidence(result: AnalysisResult, signal: DeskSignal, compareEntries: boolean) {
+  const trader = result.traderReport && readDecision(result.traderReport, signal.symbol, "TRADER_PROPOSAL");
+  const opinions = Object.fromEntries(Object.entries(result.opinions ?? {}).filter(([role, tag]) =>
+    result.agents.includes(role) && ["BUY", "SELL", "HOLD", "NEUTRAL", "BULLISH", "BEARISH"].includes(tag)));
+  const main = signal.ai;
+  const matched = signal.prechecks?.filter(c => c.matches) ?? [];
+  const lines = result.answer.trim().split(/\r?\n/).slice(0, -1).map(line => line.trim().toUpperCase());
+  const label = (prefix: string, values: readonly string[]) => {
+    const tags = lines.filter(line => line.startsWith(prefix));
+    const value = tags.length === 1 ? tags[0]!.slice(prefix.length).trim() : "";
+    return main?.decision === "HOLD" && values.includes(value) ? value : null;
+  };
+  const wait = label("WAIT_FOR:", waitCodes);
+  const exposure = result.exposure === "FLAT" || result.exposure === "OCCUPIED" ? result.exposure : "UNKNOWN";
+  return { main: main?.decision ?? null, trader: trader ? trader.decision : null, opinions,
+    ...(result.exposure !== undefined ? {exposure} : {}),
+    reason: label("HOLD_REASON:", reasonCodes),
+    ...(compareEntries && main?.decision === "HOLD" ? {
+      marketReason: label("MARKET_REASON:", reasonCodes),
+      limitReason: label("LIMIT_REASON:", reasonCodes),
+    } : {}),
+    wait: main && main.decision !== "HOLD" && main.status !== "READY_TO_EXECUTE"
+      ? (main.trigger?.kind === "M15_CLOSE_ABOVE" || main.trigger?.kind === "M15_CLOSE_BELOW" ? main.trigger.kind : main.conditions.length ? "OTHER" : null)
+      : wait,
+    challenger: !!(main && main.decision !== "HOLD" && result.challenger && challengerApproves(result.challenger.report, main.proposal_id)),
+    trials: (signal.prechecks?.length ?? 0) - matched.length,
+    trialRejected: signal.prechecks?.filter(c => !c.matches && c.status === "REJECTED").length ?? 0,
+    rejected: matched.filter(c => c.status === "REJECTED").length,
+    matching: matched.length, finalCheck: signal.finalCheck?.status ?? "NOT_CHECKED" };
+}
+
 type AnalysisProgress = {
+  // A completed, flat AI HOLD may request one fresh review, never an order.
+  discovery?: { lastSlot: number; permissions: number | undefined; pauseVersion: number };
+  evidence?: ReturnType<typeof holdEvidence>;
+  holdStage?: HoldStage;
+  shadow?: ReturnType<typeof observeFrames>;
   recovery?: "queued" | "running" | "expired" | "cancelled" | "exhausted";
   completedAgents: string[];
   startedAt?: string;
@@ -109,6 +201,7 @@ export type DeskDeps = {
     signal: AbortSignal,
     progress?: (agents: string[]) => void,
     marketTools?: Mt5Caller,
+    priorObservation?: string,
   ): Promise<AnalysisResult>;
   budget: AiBudgetGuard;
   emit(event: DeskEvent): void;
@@ -122,6 +215,8 @@ export type DeskDeps = {
   /** Duplicate-signal window; defaults to the gate cooldown (60 min). */
   dedupMs?: number;
   gate?: AnalysisGateOptions;
+  /** V3.3: session-only observations; never an execution permission. */
+  trackOpportunities?: () => boolean;
   /** Symbols that may be analyzed but must never reach an execution port. */
   watchOnly?: readonly string[];
   /** Continuous feeds can wait up to three minutes for a fresh poll, still one retry. */
@@ -152,9 +247,11 @@ export function deskPrompt(
     "Indicators come from fx_indicators, scheduled macro events from fx_economic_calendar, institutional positioning from fx_cot_positioning. No headlines, actual release values or retail sentiment are supplied: agents must report those as DATA UNAVAILABLE rather than infer.",
     "Delegate to all eight Forex agents (trend, technical, macro, sentiment, bull, bear, trader, risk challenger). Cite MT5 source and as_of_utc timestamps in analyses, not in machine-only approvals.",
     "Do not choose a lot size. The application will re-run the deterministic Risk Engine on your entry and stop-loss; a rejection makes the result HOLD.",
-    proposalInstructions,
+    // Legacy two-module releases still load the base catalog.
+    catalog.deskProposalInstructions ?? proposalInstructions,
     "Give the exact completed TRADER_PROPOSAL to the Risk Challenger. Repeat WATCHLIST or CONDITIONAL unchanged or use HOLD. Never upgrade a waiting plan. Only repeat a READY_TO_EXECUTE proposal unchanged after a single APPROVED RISK_VERDICT for its proposal_id from that Challenger, otherwise HOLD.",
     "For READY_TO_EXECUTE the entire response is the FINAL_DECISION line alone. Put no prose, citations or other text before or after it. If any entry condition remains, use CONDITIONAL or HOLD instead.",
+    `Only for an already-decided HOLD, if supported, add separate lines before FINAL_DECISION: HOLD_REASON: followed by one of ${reasonCodes.join(", ")}; WAIT_FOR: followed by one of ${waitCodes.join(", ")}. Omit unknown labels. Never change the decision for reporting.`,
     "End with exactly one plain-text line FINAL_DECISION: followed by the JSON on that same line. No Markdown or code fences.",
   ].join("\n");
 }
@@ -172,6 +269,12 @@ export class ForexDeskRunner {
   /** Only the latest poll is eligible; a bad poll invalidates the previous good one. */
   private readonly ready = new Map<string, { at: number; state: ReadyPoll }>();
   private readonly progress = new Map<string, AnalysisProgress>();
+  // Per symbol and process, one sample per completed analysis (including deduplicated runs).
+  private readonly frameCounts = new Map<string, Record<string, number>>();
+  private readonly holdHistory = new Map<string, HoldRecord[]>();
+  private readonly watches = new Map<string, WatchRecord>();
+  private readonly sampling = new Set<string>();
+  private readonly m15Checks = new Map<string, (M15Failure & {at:number; slot:number; recovered:boolean})[]>();
   private readonly symbols: string[];
   private pendingUsage = 0;
   private budgetNoticeDay: string | undefined;
@@ -189,6 +292,7 @@ export class ForexDeskRunner {
     if (value) {
       this.pauseVersion++;
       this.recovery.clear();
+      this.watches.clear();
     }
   }
 
@@ -260,8 +364,68 @@ export class ForexDeskRunner {
     return gate;
   }
 
+  private tracking(symbol: string) {
+    return this.deps.gate?.syncToH1 === true && !this.deps.watchOnly?.includes(symbol) &&
+      /^(EURUSD|GBPUSD|XAUUSD|BTCUSD|ETHUSD)c$/.test(symbol) && this.deps.trackOpportunities?.() === true;
+  }
+
+  private currentWatch(symbol: string) {
+    const record = this.watches.get(symbol);
+    return record && record.permissions === this.deps.permissionVersion?.() ? record : undefined;
+  }
+
+  // Read only after a new M15 boundary. Never use an old sample after a manual run,
+  // another poll, a permission change or a pause. No model calls on missing data.
+  private async sample(symbol: string, record: WatchRecord) {
+    const before = record.observation;
+    const now = this.now();
+    if (!watching(before) || closeSlot(now) <= before.lastClose || now < record.retryAt) return;
+    if (closeSlot(now) > before.expires) {
+      record.observation = {...before,phase:"EXPIRED"};
+      return;
+    }
+    this.sampling.add(symbol);
+    try {
+      const timeout = AbortSignal.timeout(2000);
+      const current = () => this.currentWatch(symbol) === record && record.observation === before &&
+        !this.controller.signal.aborted && !this.paused && !this.running.has(symbol) && !this.dataIssue(symbol);
+      let raw: unknown, failure: M15Failure | undefined;
+      try {
+        raw = await this.analysisReader.callTool("mt5_get_closed_candles", {symbol,timeframe:"M15",count:10},
+          AbortSignal.any([this.controller.signal, timeout]));
+      } catch {
+        failure = {reason:timeout.aborted ? "TIMEOUT" : "READ_ERROR"};
+      }
+      if (!current()) return;
+      if (!this.tracking(symbol)) { this.watches.delete(symbol); return; }
+      const at = this.now(), slot = closeSlot(at);
+      const rejected: M15Failure[] = [];
+      if (timeout.aborted) failure = {reason:"TIMEOUT"};
+      let next: Observation = failure ? {...before,issue:"NO_DATA"} : observe(before,raw,at,f=>rejected.push(f));
+      failure ??= rejected[0];
+      // Wait once for a small envelope lead. Never shift the clock, reuse a past slot or
+      // waive any candle check. A stopped clock must still fail after the real timer fires.
+      if (failure?.reason === "FUTURE" && failure.leadMs && failure.leadMs <= 16 && slot === closeSlot(now)) {
+        await delay(failure.leadMs + 1);
+        if (!current()) return;
+        if (!this.tracking(symbol)) { this.watches.delete(symbol); return; }
+        const after = this.now();
+        if (closeSlot(after) === slot && after >= at) next = observe(before,raw,after);
+      }
+      const history = this.m15Checks.get(symbol) ?? [];
+      const recovered = next.lastClose === slot && !next.issue;
+      if (recovered) for (const item of history) if (item.slot === slot) item.recovered = true;
+      if (failure) {
+        history.unshift({at,slot,...failure,recovered});
+        this.m15Checks.set(symbol,history.slice(0,32));
+      }
+      record.observation = next;
+      record.retryAt = this.now() + 30_000;
+    } finally { this.sampling.delete(symbol); }
+  }
+
   /** One poll. Never calls the AI unless every precondition holds. */
-  async pollOnce(): Promise<void> {
+  async pollOnce(refreshOnly = false): Promise<void> {
     const at = this.iso();
     // A context check can invalidate readiness while the poll is awaiting the bridge.
     const readyAtStart = new Map(this.ready);
@@ -312,7 +476,7 @@ export class ForexDeskRunner {
       }
       this.lastDataStatus.delete(symbol);
       this.ready.set(symbol, { at: Date.parse(at), state: s });
-      if (this.running.has(symbol) || this.paused || this.controller.signal.aborted || this.feeIssue(s)) continue;
+      if (refreshOnly || this.running.has(symbol) || this.paused || this.controller.signal.aborted || this.feeIssue(s)) continue;
 
       const h1 = this.deps.gate?.syncToH1 ? new Date(s.last_closed_h1_open_utc!).toISOString()
         : s.last_closed_h1_open_utc as string;
@@ -337,10 +501,48 @@ export class ForexDeskRunner {
       }
       const recovering = this.recovery.has(symbol);
       if (recovering && ticket && Date.parse(at) - ticket.at < 10_000) continue;
-      if (!recovering && h1 === start && !fingerprint) continue;
+      if (this.watches.has(symbol) && (!this.currentWatch(symbol) || !this.tracking(symbol))) this.watches.delete(symbol);
+      const record = this.currentWatch(symbol);
+      if (this.sampling.has(symbol)) continue;
+      if (record && !recovering && watching(record.observation) && closeSlot(this.now()) > record.observation.lastClose) {
+        const progress = this.progress.get(symbol);
+        await this.sample(symbol, record);
+        if (this.currentWatch(symbol) !== record || this.progress.get(symbol) !== progress ||
+            this.ready.get(symbol)?.state !== s || this.paused || this.controller.signal.aborted ||
+            this.running.has(symbol) || this.dataIssue(symbol) || this.feeIssue(s)) continue;
+      }
+      const confirmed = record?.observation.phase === "CONFIRMED" && !record.observation.issue &&
+        record.observation.lastClose === closeSlot(this.now()) && !recovering ? record.observation : undefined;
+      // Look between hourly runs only after a clean HOLD without a pending watch.
+      // Use the same one-review allowance as watch confirmation. Never replay a slot.
+      const progress = this.progress.get(symbol), discovery = progress?.discovery;
+      const slot = closeSlot(this.now()), h1Close = Date.parse(h1) + 3_600_000;
+      let breakout: number | undefined;
+      if (!recovering && !record && discovery && slot > discovery.lastSlot &&
+          slot > h1Close && slot < h1Close + 3_600_000 && progress?.analyzedH1Close &&
+          Date.parse(progress.analyzedH1Close) === h1Close && this.now() - slot < 90_000 &&
+          discovery.permissions === this.deps.permissionVersion?.() && discovery.pauseVersion === this.pauseVersion &&
+          this.tracking(symbol) && this.deps.budget.check().allowed && !this.slotsFull()) {
+        discovery.lastSlot = slot;
+        this.sampling.add(symbol);
+        const timeout = AbortSignal.timeout(2000);
+        try {
+          const bars = await this.analysisReader.callTool('mt5_get_closed_candles', {symbol,timeframe:'M15',count:10},
+            AbortSignal.any([this.controller.signal, timeout]));
+          if (!timeout.aborted && rangeBreak(symbol,bars,this.now())) breakout = slot;
+        } catch { /* A failed optional read is never an analysis trigger. */ }
+        finally { this.sampling.delete(symbol); }
+        if (this.progress.get(symbol) !== progress || this.ready.get(symbol)?.state !== s ||
+            this.running.has(symbol) || this.paused || this.controller.signal.aborted || this.dataIssue(symbol) ||
+            this.feeIssue(s) || !this.tracking(symbol) || discovery.pauseVersion !== this.pauseVersion ||
+            discovery.permissions !== this.deps.permissionVersion?.() || closeSlot(this.now()) !== slot ||
+            this.now() - slot >= 90_000) continue;
+      }
+      if (!recovering && !confirmed && !breakout && h1 === start && !fingerprint) continue;
 
       const budget = this.deps.budget.check();
       if (!budget.allowed) {
+        if (confirmed) confirmed.issue = "BUDGET";
         if (this.budgetNoticeDay !== budget.state.day) {
           this.budgetNoticeDay = budget.state.day;
           this.deps.emit({
@@ -352,13 +554,18 @@ export class ForexDeskRunner {
         continue;
       }
 
-      if (this.slotsFull()) continue;
+      if (this.slotsFull()) {
+        if (confirmed) confirmed.issue = "BUDGET";
+        continue;
+      }
       const decision = this.gate(symbol).shouldAnalyze({
         closedH1CandleTime: h1,
         ...(fingerprint ? { setupFingerprint: fingerprint } : {}),
+        ...(confirmed || breakout ? { confirmedM15Close: confirmed?.lastClose ?? breakout! } : {}),
         nowMs: this.now(),
       }, recovering);
       if (!decision.analyze) {
+        if (confirmed) confirmed.issue = "LIMIT";
         if (
           decision.reason !== "no-new-information" &&
           this.lastGateSkip.get(symbol) !== `${h1}:${decision.reason}`
@@ -368,13 +575,18 @@ export class ForexDeskRunner {
         }
         continue;
       }
-      const trigger =
-        decision.reason === "new-h1-candle" && h1 !== start
+      if (confirmed) confirmed.phase = "REVIEWED";
+      const discoverySlot = decision.reason === "m15-review" ? breakout : undefined;
+      const trigger = discoverySlot !== undefined
+        ? `fresh M15 range break ${new Date(discoverySlot).toISOString()} (review only, not an entry signal)`
+        : decision.reason === "m15-review"
+        ? `fresh review after M15 confirmation ${new Date(confirmed!.lastClose).toISOString()}`
+        : decision.reason === "new-h1-candle" && h1 !== start
           ? `new closed H1 candle ${h1}`
           : fingerprint
             ? `price broke the last closed H1 range (${fingerprint})`
             : `analysis on start (H1 ${h1})`;
-      this.launch(symbol, recovering ? `fresh analysis after data recovery (H1 ${h1})` : trigger, s, recovering);
+      this.launch(symbol, recovering ? `fresh analysis after data recovery (H1 ${h1})` : trigger, s, recovering, discoverySlot);
     }
   }
 
@@ -421,8 +633,11 @@ export class ForexDeskRunner {
       const ticket = this.recovery.get(symbol);
       const recovery = ticket ? this.recoveryStatus(ticket) : p?.recovery;
       const open = this.ready.get(symbol)?.state.last_closed_h1_open_utc;
+      const observation = this.currentWatch(symbol)?.observation;
       return {
         symbol,
+        ...(observation ? {opportunity: structuredClone(observation)} : {}),
+        m15Checks: this.m15Checks.get(symbol)?.map(check => ({...check})) ?? [],
         ...(this.deps.watchOnly?.includes(symbol) ? { watchOnly: true } : {}),
         ...(recovery ? { recovery } : {}),
         dataIssue,
@@ -440,6 +655,11 @@ export class ForexDeskRunner {
         failed: p?.failed ?? false,
         failureReason: p?.failureReason ?? null,
         result: p?.result ?? null,
+        ...(p?.holdStage ? { holdStage: p.holdStage } : {}),
+        ...(p?.evidence ? { holdEvidence: { ...p.evidence, opinions: { ...p.evidence.opinions } } } : {}),
+        holdHistory: this.holdHistory.get(symbol)?.map(record => ({ ...record })) ?? [],
+        ...(p?.shadow ? { frameShadow: { ...p.shadow, frames: { ...p.shadow.frames }, gaps: { ...p.shadow.gaps },
+          gapHints: { ...p.shadow.gapHints }, counts: { ...this.frameCounts.get(symbol) } } } : {}),
       };
     });
   }
@@ -475,12 +695,12 @@ export class ForexDeskRunner {
     return undefined;
   }
 
-  private launch(symbol: string, trigger: string, state: ReadyPoll, recovering = false): void {
+  private launch(symbol: string, trigger: string, state: ReadyPoll, recovering = false, discoverySlot?: number): void {
     this.recovery.delete(symbol); // a manual run also supersedes any queued recovery
     const progress: AnalysisProgress = { completedAgents: [], ...(recovering ? {recovery: "running" as const} : {}) };
     this.progress.set(symbol, progress);
     this.pendingUsage++;
-    const run = this.analyze(symbol, trigger, state, progress, recovering)
+    const run = this.analyze(symbol, trigger, state, progress, recovering, discoverySlot)
       .catch(() => {
         progress.failed = true;
         this.deps.emit({ type: "error", at: this.iso(), message: `${symbol} analysis failed` });
@@ -516,6 +736,7 @@ export class ForexDeskRunner {
     state: ReadyPoll,
     progress: AnalysisProgress,
     recovering: boolean,
+    discoverySlot?: number,
   ): Promise<void> {
     const update = (agents: string[]) => {
       progress.completedAgents = this.deps.requiredAgents.filter((name) => agents.includes(name));
@@ -539,6 +760,7 @@ export class ForexDeskRunner {
         progress.recovery = "exhausted";
         this.deps.emit({ type: "recovery", at, symbol, reason: "exhausted" });
       }
+      progress.holdStage = "DATA";
       progress.result = { at, final: "HOLD", displayStatus: "DATA_HOLD", duplicate: false, dataReason: reason };
       this.dataHold(symbol, [reason], at, "context");
     };
@@ -558,6 +780,7 @@ export class ForexDeskRunner {
       ) {
         const at = this.iso();
         const reason = "BLOCKED: analysis interrupted";
+        progress.holdStage = "INTERRUPTED";
         progress.result = { at, final: "HOLD", displayStatus: "BLOCKED", duplicate: false };
         this.dataHold(symbol, [reason], at, "context");
         return;
@@ -569,14 +792,30 @@ export class ForexDeskRunner {
         }
         progress.analyzedH1Close = close;
       }
+      const tracking = this.tracking(symbol);
+      const prior = tracking ? this.currentWatch(symbol)?.observation : undefined;
+      if (discoverySlot !== undefined && (!tracking || prior && watching(prior) ||
+          closeSlot(this.now()) !== discoverySlot || this.now() - discoverySlot >= 90_000 ||
+          Date.parse(initial.regime.M15.as_of_utc) !== discoverySlot || initial.quality.gaps.M15 ||
+          !this.deps.budget.check().allowed || this.feeIssue(this.ready.get(symbol)?.state))) {
+        return held("Không xác minh được nến M15 mới hoặc trạng thái Desk.");
+      }
+      if (trigger.startsWith("fresh review after M15") && (!prior || prior.phase !== "REVIEWED" ||
+          prior.lastClose !== closeSlot(this.now()) || Date.parse(initial.regime.M15.as_of_utc) !== prior.lastClose ||
+          initial.quality.gaps.M15 || !this.deps.budget.check().allowed || this.feeIssue(this.ready.get(symbol)?.state))) {
+        return held("Không xác minh được điều kiện đánh giá M15 trong lượt mới.");
+      }
       const at = this.iso();
       progress.startedAt = at;
       this.deps.emit({ type: "analysis-started", at, symbol, trigger, cycle_id });
       result = await this.deps.analyze(
-        deskPrompt(symbol, trigger, state, at) + (this.deps.limitOrders ? `\n${limitInstructions}` : ""),
+        deskPrompt(symbol, trigger, state, at) + (this.deps.limitOrders ? `\n${limitInstructions}\n${entryComparison}` : "") +
+          (tracking && this.deps.limitOrders ? `\n${catalog.entryAnalysisV34}` : "") +
+          (tracking ? `\n${instructions(prior)}` : ""),
         signalForTurn,
         update,
         session.tools,
+        prior ? priorEvidence(prior) : undefined,
       );
     } catch (error) {
       this.deps.budget.record({ inputTokens: 0, outputTokens: 0 });
@@ -636,15 +875,24 @@ export class ForexDeskRunner {
         issueReason = `Không xác minh được kết quả tính khối lượng cho ${scope}. ${(matching ?? unverified[0])?.reasons.join(" • ")}`;
       }
     }
+    let stage: HoldStage | undefined;
     if (!completeTeam && issue !== "DATA_HOLD") {
+      stage = "TEAM";
       issue = "BLOCKED";
       issueReason = "Cần đúng 8 chuyên gia, mỗi vai trò chỉ báo cáo một lần.";
     } else if (ai && ai.decision !== "HOLD" && ai.status === "READY_TO_EXECUTE" && issue !== "DATA_HOLD") {
-      if ((this.deps.limitOrders && !ai.order_type) || (!this.deps.limitOrders && ai.order_type === "LIMIT")) {
+      if ((result.exposure !== undefined || result.exposureAfter !== undefined) &&
+          (result.exposure !== "FLAT" || result.exposureAfter !== "FLAT")) {
+        stage = "EXPOSURE";
         issue = "BLOCKED";
+        issueReason = "Chưa xác nhận không có vị thế ở cả đầu và cuối lượt phân tích.";
+      } else if ((this.deps.limitOrders && !ai.order_type) || (!this.deps.limitOrders && ai.order_type === "LIMIT")) {
+        issue = "BLOCKED";
+        stage = "ORDER_TYPE";
         issueReason = "Thiếu loại lệnh hoặc Desk chưa cho phép LIMIT.";
       } else if (!matchesTrader(ai, result.traderReport)) {
         issue = "BLOCKED";
+        stage = "TRADER";
         issueReason = "Đề xuất không khớp báo cáo Trader.";
       } else if (issue) {
         issueReason ??= "Thiếu phê duyệt sizing hợp lệ của Risk Challenger cho đúng đề xuất.";
@@ -653,6 +901,7 @@ export class ForexDeskRunner {
         const sign = ai.decision === "BUY" ? 1 : -1;
         if (sign * (ai.entry - ai.stop_loss) <= 0 || ai.take_profit.some(tp => sign * (tp - ai.entry) <= 0)) {
           issue = "BLOCKED";
+          stage = "LEVELS";
           issueReason = "Mức dừng lỗ hoặc chốt lời không phù hợp với hướng giao dịch.";
         }
       }
@@ -683,6 +932,7 @@ export class ForexDeskRunner {
         if (checked.ok) {
           if (!triggerConfirmed(ai, snapshot)) {
             issue = "BLOCKED";
+            stage = "M15";
             issueReason = "Chưa xác nhận được điều kiện vào lệnh trên nến M15 đã đóng.";
             break;
           }
@@ -695,12 +945,14 @@ export class ForexDeskRunner {
       }
       if (interrupted()) {
         issue = "BLOCKED";
+        stage = "INTERRUPTED";
         issueReason = "Quyền giao dịch đã thay đổi hoặc Desk đã dừng. Cần phân tích lại.";
       } else if (this.dataIssue(symbol)) {
         issue = "DATA_HOLD";
         issueReason = "Kiểm tra H1 và tick không còn hợp lệ khi xác nhận giá cuối.";
       } else if (this.feeIssue(this.ready.get(symbol)?.state)) {
         issue = "BLOCKED";
+        stage = "FEE";
         issueReason = "Không xác nhận được phí giao dịch khi kiểm tra giá cuối.";
       } else if (!quote && !issue) {
         issue = "DATA_HOLD";
@@ -708,7 +960,19 @@ export class ForexDeskRunner {
       }
     }
     const signal = await this.finalize(cycle_id, symbol, trigger, result, ai, issue, feeIssue, issueReason);
-    signal.prechecks = prechecks;
+    // Descriptive only. Never infer LIMIT from side or price. A nonmatching trial can
+    // still be identified by the original Trader's exact proposal, even after Main holds.
+    const traderPlan = result.traderReport && readDecision(result.traderReport, symbol, "TRADER_PROPOSAL");
+    signal.prechecks = prechecks.map(c => {
+      const tags = (result.entryTrials ?? []).filter(t => c.proposal && t.proposal === c.proposal &&
+        t.side === c.side && t.entry === c.entry && t.stop === c.stop).map(t => t.type);
+      if (traderPlan && traderPlan.decision !== "HOLD" && traderPlan.proposal_id === c.proposal &&
+          traderPlan.decision.toLowerCase() === c.side && traderPlan.entry === c.entry &&
+          traderPlan.stop_loss === c.stop && traderPlan.order_type) tags.push(traderPlan.order_type);
+      const orderType = tags[0];
+      return (orderType === "LIMIT" || orderType === "MARKET") && tags.every(t => t === orderType)
+        ? {...c, orderType} : c;
+    });
     const now = this.now();
     if (signal.displayStatus === "HOLD" && initial.watchlist.length && !this.dataIssue(symbol) &&
         !interrupted() && validContext(initial, symbol, now)) {
@@ -727,11 +991,65 @@ export class ForexDeskRunner {
       signal.final = "HOLD";
       signal.volume = null;
       signal.displayStatus = "BLOCKED";
+      stage = "INTERRUPTED";
       signal.reasons.push("Permissions changed or desk stopped during analysis; a fresh run is required");
     }
     // Attach diagnostics only after all vetoes. They cannot change approval, sizing or deduplication.
     if (signal.final !== "HOLD" && ai && ai.decision !== "HOLD") {
       signal.quality = signalQuality(initial, finalSnapshot, ai, signal.riskEngine, now);
+    }
+    if (signal.final === "HOLD") {
+      if (signal.displayStatus === "DATA_HOLD") stage = "DATA";
+      else if (!stage) {
+        if (feeIssue) stage = "FEE";
+        else if (!ai) stage = "FORMAT";
+        else if (issue) {
+          if (prechecks.some(c => c.matches && c.status === "REJECTED")) stage = "PRECHECK_REJECTED";
+          else if (ai.decision !== "HOLD" && ai.status === "READY_TO_EXECUTE" &&
+            (!result.challenger || !challengerApproves(result.challenger.report, ai.proposal_id))) stage = "CHALLENGER";
+          else stage = "PREFLIGHT";
+        } else if (signal.finalCheck?.status === "REJECTED") stage = "SIZING";
+        else if (signal.finalCheck?.status !== "NOT_CHECKED") stage = "SIZING_UNAVAILABLE";
+        else if (signal.displayStatus === "CONDITIONAL" || signal.displayStatus === "WATCHLIST") stage = signal.displayStatus;
+        else stage = "AI_HOLD";
+      }
+      progress.holdStage = stage;
+      if (completeTeam && stage !== "DATA" && stage !== "INTERRUPTED") {
+        progress.evidence = holdEvidence(result, signal, this.deps.limitOrders === true);
+      }
+    }
+    // A watch is never a signal. Reconcile before deduplication: two identical HOLDs
+    // can still carry different levels. Do not inherit evidence across a permission change.
+    if (this.tracking(symbol)) {
+      const eligible = (stage === "AI_HOLD" || stage === "WATCHLIST") && ai?.decision === "HOLD" &&
+        completeTeam && !issue && !feeIssue && !interrupted() && pauseVersion === this.pauseVersion &&
+        result.exposure === "FLAT" && result.exposureAfter === "FLAT" && !initial.quality.gaps.M15 &&
+        !this.dataIssue(symbol) && !this.feeIssue(this.ready.get(symbol)?.state);
+      if (eligible) {
+        const observation = reconcile(this.currentWatch(symbol)?.observation, result.answer, symbol, now);
+        // An expired or reviewed plan must not prevent discovery forever. Retire it only
+        // after a fresh hourly HOLD with no replacement, never during an active wait.
+        const noPlan = !/M15_WATCH|WATCH_CHANGE/i.test(result.answer);
+        const retired = observation && !watching(observation) && observation.phase !== 'CONFIRMED' &&
+          noPlan && trigger.startsWith('new closed H1 candle');
+        if (retired) this.watches.delete(symbol);
+        else if (observation) this.watches.set(symbol, {observation, permissions, retryAt:0});
+        if (this.deps.limitOrders && stage === 'AI_HOLD' && discoverySlot === undefined &&
+            (!observation || retired) && noPlan && !prechecks.length &&
+            !initial.quality.gaps.H1 && !initial.quality.gaps.H4) {
+          progress.discovery = {lastSlot:closeSlot(now), permissions, pauseVersion};
+        }
+      } else this.watches.delete(symbol);
+    }
+    if (signal.displayStatus !== "DATA_HOLD" && completeTeam && ai && stage !== "INTERRUPTED") {
+      const observation = observeFrames(initial, signal, result.gapSamples);
+      progress.shadow = observation;
+      const counts = this.frameCounts.get(symbol) ?? {};
+      const increment = (key: string) => { counts[key] = (counts[key] ?? 0) + 1; };
+      increment("total");
+      increment(observation.pattern);
+      if (observation.counterTrend) increment("counterTrend");
+      this.frameCounts.set(symbol, counts);
     }
     const key = [
       signal.displayStatus,
@@ -745,12 +1063,20 @@ export class ForexDeskRunner {
     const duplicate = !!previous && previous.key === key && this.now() - previous.at < window;
     progress.result = { at: signal.at, final: signal.final, displayStatus: signal.displayStatus, duplicate,
       ...(ai?.status === "CONDITIONAL" ? {conditional: true as const} : {}) };
+    let holdTrace: HoldTrace | undefined;
+    if (stage && signal.final === "HOLD") {
+      const history = this.holdHistory.get(symbol) ?? [];
+      const e = progress.evidence;
+      holdTrace = { h1: initial.regime.H1.as_of_utc, stage, reason: e?.reason ?? null, wait: e?.wait ?? null };
+      history.unshift({ ...holdTrace, at: signal.at, duplicate, ...(e?.exposure ? { exposure: e.exposure } : {}) });
+      this.holdHistory.set(symbol, history.slice(0, 10));
+    }
     if (duplicate) {
-      this.deps.emit({ type: "duplicate-suppressed", at: this.iso(), symbol, final: signal.final });
+      this.deps.emit({ type: "duplicate-suppressed", at: this.iso(), symbol, final: signal.final, ...(holdTrace ? {holdTrace} : {}) });
       return;
     }
     this.lastSignals.set(symbol, { key, at: this.now() });
-    const event: DeskEvent = { type: "signal", at: this.iso(), signal };
+    const event: DeskEvent = { type: "signal", at: this.iso(), signal, ...(holdTrace ? {holdTrace} : {}) };
     this.signalLog.push(event);
     if (this.signalLog.length > 200) this.signalLog.shift();
     await this.deps.emit(event);

@@ -35,11 +35,11 @@ function withinBudget(raw: unknown, currency: string, volume: number) {
 
 export type PaperOrder = Readonly<{
   mode: "PAPER"; cycle: string; symbol: string; side: "buy" | "sell";
-  price: number; volume: number; stopLoss: number; takeProfit: number;
+  price: number; volume: number; stopLoss: number; takeProfit: number | null;
 }>;
 export type LiveEntry = {
   cycle: string; symbol: string; side: "buy" | "sell"; entry_price: number;
-  volume: number; stop_loss: number; take_profit: number; expires_ms: number;
+  volume: number; stop_loss: number; take_profit: number | null; expires_ms: number;
 };
 export const limitProtocol = 1;
 export const watchOnlyProtocol = 1;
@@ -81,7 +81,15 @@ export function createLiveAutoDesk(deps: Inputs, controller: AutoTradingControll
   return { runner, stop };
 }
 
-function autoDesk(deps: Inputs, controller: AutoTradingController, currency: string, audit: Audit, submit?: LivePort, submitLimit?: LivePort) {
+/** A single, fresh scanner candidate. No LIMIT port or access to the primary Desk's transport. */
+export function createScannerDemoReview(deps: Inputs, controller: AutoTradingController, currency: string, audit: Audit, submitDemo: LivePort) {
+  if (deps.symbols.length !== 1 || !/^[A-Z]{3}$/.test(currency) || typeof submitDemo !== "function")
+    throw new Error("Invalid scanner review");
+  const { runner, stop } = autoDesk({ ...deps, limitOrders: true }, controller, currency, audit, submitDemo, undefined, true);
+  return { runner, stop };
+}
+
+function autoDesk(deps: Inputs, controller: AutoTradingController, currency: string, audit: Audit, submit?: LivePort, submitLimit?: LivePort, requireTarget = false) {
   const now = deps.now ?? Date.now;
   let position: PaperOrder | undefined;
   let pending: PaperLimit | undefined;
@@ -116,7 +124,10 @@ function autoDesk(deps: Inputs, controller: AutoTradingController, currency: str
     if (!p || p.decision === "HOLD" || p.status !== "READY_TO_EXECUTE" || p.decision !== s.final ||
         s.displayStatus !== s.final || p.proposal_id !== s.proposal_id || s.reasons.length ||
         roster.length !== 8 || s.missingAgents.length || s.agentsConsulted.length !== 8 ||
-        !roster.every(name => s.agentsConsulted.includes(name)) || !s.volume || !p.take_profit.length) return "NOT_READY";
+        !roster.every(name => s.agentsConsulted.includes(name)) || !s.volume) return "NOT_READY";
+    // A validated, explicit [] means no fixed TP. Missing/invalid fields fail readDecision.
+    const target = p.take_profit[0] ?? null;
+    if (requireTarget && target === null) return "NOT_READY";
     const isLimit = p.order_type === "LIMIT";
     if (deps.limitOrders && !p.order_type) return "NOT_READY";
     if (isLimit && (!deps.limitOrders || p.trigger?.kind !== "IMMEDIATE")) return "NOT_READY";
@@ -178,7 +189,7 @@ function autoDesk(deps: Inputs, controller: AutoTradingController, currency: str
           const port = isLimit ? submitLimit : submit;
           if (!port) return "LIMIT_ADVISORY";
           const result = await port({ cycle: s.cycle_id, symbol: s.symbol, side, entry_price: p.entry,
-            volume: s.volume, stop_loss: p.stop_loss, take_profit: p.take_profit[0]!, expires_ms: deadline }, authorized,
+            volume: s.volume, stop_loss: p.stop_loss, take_profit: target, expires_ms: deadline }, authorized,
             { trigger: p.trigger, targets: p.take_profit });
           if (result === "CONFIRMED") return "LIVE_CONFIRMED";
           if (result === "REFUSED") return "LIVE_REFUSED";
@@ -191,7 +202,7 @@ function autoDesk(deps: Inputs, controller: AutoTradingController, currency: str
       }
       // Synchronous reservation across ALL symbols. Only a paper position can be created here.
       const paper: PaperOrder = { mode: "PAPER", cycle: s.cycle_id, symbol: s.symbol, side, price,
-        volume: s.volume, stopLoss: p.stop_loss, takeProfit: p.take_profit[0]! };
+        volume: s.volume, stopLoss: p.stop_loss, takeProfit: target };
       if (isLimit) {
         pending = Object.freeze({ ...paper, expires: now() + limitMinutes * 60_000 });
         return "PAPER_PENDING";

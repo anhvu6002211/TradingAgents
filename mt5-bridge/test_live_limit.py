@@ -95,6 +95,15 @@ class LimitWorkerTests(unittest.TestCase):
         self.assertEqual(self.worker().execute(self.plan, 7, self.deadline)['state'], 'CANCELED')
         self.assertEqual([r['symbol'] for r in self.mt.sent], [symbol, symbol])
 
+    def test_limit_without_fixed_target_keeps_stop_and_reconciles(self):
+        from dataclasses import replace
+        self.plan = replace(self.plan, target=None)
+        self.place()
+        self.assertEqual(self.mt.sent[-1]['tp'], 0.0)
+        self.assertEqual(self.mt.sent[-1]['sl'], self.plan.stop)
+        self.assertEqual(self.worker().inspect(self.plan, 7)['state'], 'PENDING')
+        self.assertEqual(self.worker().execute(self.plan, 7, self.deadline)['state'], 'CANCELED')
+
     def test_place_inspect_cancel(self):
         self.place()
         self.assertEqual(self.worker().inspect(self.plan, 7)['state'], 'PENDING')

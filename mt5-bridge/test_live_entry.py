@@ -114,6 +114,13 @@ class LiveEntryTests(unittest.TestCase):
         self.authorize.assert_called_once_with()
         self.fake.order_check.assert_called_once_with(request)
 
+    def test_explicit_no_fixed_tp_keeps_stop(self):
+        self.assert_rejected(OrderRejectedError, no_fixed_tp=True)
+        self.assert_rejected(OrderRejectedError, take_profit=None, no_fixed_tp=True, stop_loss=0)
+        self.assertEqual(self.entry.open(**(self.params | {'take_profit': None, 'no_fixed_tp': True})), 12345)
+        self.assertEqual(self.fake.sent[-1]['tp'], 0.0)
+        self.assertEqual(self.fake.sent[-1]['sl'], self.params['stop_loss'])
+
     def test_missing_take_profit_is_rejected(self):
         for tp in (None, 0, 0.0, -1):
             with self.subTest(tp=tp):

@@ -8,9 +8,9 @@ import {tradingSymbols} from './deepseek-profile.mjs';
 
 const id=z.int().positive(), price=z.number().positive();
 const planSchema=z.strictObject({cycle:z.uuid(),symbol:z.enum(tradingSymbols),
-  side:z.enum(['buy','sell']),entry:price,stop:price,target:price,volume:price,created_at_s:id});
-const recordSchema=z.strictObject({plan:planSchema,ticket:id,targets:z.array(price).min(1)})
-  .refine(r=>r.targets[0]===r.plan.target);
+  side:z.enum(['buy','sell']),entry:price,stop:price,target:price.nullable(),volume:price,created_at_s:id});
+const recordSchema=z.strictObject({plan:planSchema,ticket:id,targets:z.array(price)})
+  .refine(r=>(r.targets[0] ?? null)===r.plan.target);
 const receipt=z.strictObject({order:id,state:z.enum(['PENDING','FILLED','EXPIRED','CANCELED']),
   fill:z.strictObject({ticket:id,identifier:id,price,deal:id}).optional()})
   .refine(r=>(r.state==='FILLED')===!!r.fill);
@@ -96,10 +96,11 @@ export function limitPort({file,lock,journal,report,launch=spawn,now=Date.now}) 
     pending:()=>pending,
     receiptFor:cycle=>receipts.get(cycle),
     async place(order,authorized,plan) {
-      if (current || plan?.trigger?.kind!=='IMMEDIATE' || plan.targets?.[0]!==order.take_profit) return 'REFUSED';
+      if (current || plan?.trigger?.kind!=='IMMEDIATE' || !z.array(price).safeParse(plan.targets).success ||
+          (plan.targets[0] ?? null)!==order.take_profit) return 'REFUSED';
       const record={plan:planSchema.parse({cycle:order.cycle,symbol:order.symbol,side:order.side,entry:order.entry_price,
         stop:order.stop_loss,target:order.take_profit,volume:order.volume,created_at_s:Math.floor(now()/1000)}),
-        targets:z.array(price).min(1).parse(plan.targets)};
+        targets:z.array(price).parse(plan.targets)};
       const state=await run('place',record,order.expires_ms,authorized);
       return state==='PENDING'||state==='FILLED'?'CONFIRMED':'REFUSED';
     },

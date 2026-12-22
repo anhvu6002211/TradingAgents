@@ -4,7 +4,7 @@ import {mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {tradingSymbols} from './deepseek-profile.mjs';
-import {allHold,readerEnv,shadowScanner} from './desk-scanner.mjs';
+import {allHold,readerEnv,shadowScanner,roster} from './desk-scanner.mjs';
 import {dashboard,flush} from './forex-web-fixture.mjs';
 const H=3600000, start=Date.parse('2026-12-01T10:00:00Z');
 const markets=()=>tradingSymbols.map(symbol=>({symbol,failed:false,running:false,dataIssue:null,feeIssue:null,
@@ -19,6 +19,63 @@ function fixture(t) {
     read:(req,signal)=>{ctx.requests.push(req);return ctx.read(req,signal);}});
   return ctx;
 }
+function intelligenceFixture(ctx, onTop) {
+  const diagnostics=roster.split(',').map(symbol=>({symbol,valid:false,reason:'STALE_TICK'}));
+  const row=diagnostics.find(r=>r.symbol==='AUDJPYc');
+  Object.assign(row,{valid:true,reason:'LOW_NET_RR',side:-1,h4:'TRENDING_DOWN',h1:'RANGING',m15:'UNCLEAR',
+    spread:1,setup:'BREAKOUT',rr:1.2,entry:100,fee:0.01,outcomes:{1:999}});
+  const data={diagnostics,valid:1,rows:[],funnel:{extras:1,setup:0,score:0,shortlist:0}};
+  const create=()=>shadowScanner({file:ctx.file,allowed:()=>true,markets,now:()=>ctx.time,intelligence:true,onTop,
+    read:async req=>{ctx.requests.push(req);return {...data,at:ctx.time,quotes:{AUDJPYc:{time:ctx.time,bid:98,ask:99}}};}});
+  return {create,data,row};
+}
+test('V3.1.1 keeps frame ages and retry flags across reloads, never enables recovery for Top 1',async t=>{
+  for(const onTop of [undefined,()=>assert.fail('no selection')]) {
+    const ctx=fixture(t),{data,row}=intelligenceFixture(ctx);
+    Object.assign(data.diagnostics[0],{reason:'STALE_BARS',retry:true,ages:{H4:300,H1:-5,M15:900,raw:'ignored'}});
+    Object.assign(row,{retry:true,ages:{H4:300,H1:300,M15:300}});
+    const reads=[];
+    const open=()=>shadowScanner({file:ctx.file,allowed:()=>true,markets,now:()=>start,intelligence:true,recovery:true,onTop,
+      read:async(req,signal,detailed,recovery)=>{reads.push([detailed,recovery]);return {...data,at:start,quotes:{}};}});
+    await open().poll();const view=open().view(); assert.deepEqual(reads,[[!onTop,!onTop]]);
+    if(onTop){assert.equal(view.diagnostics,undefined);continue;}
+    assert.deepEqual(view.diagnostics[0].ages,{H4:300,M15:900});
+    const d=dashboard();await d.send({liveSession:'fixture',markets:markets(),signals:[],positions:[],paused:false,
+      tradingEnabled:true,autoTrade:false,autoPositionManagement:false,emergencyStop:false,shadow:view});
+    assert.match(d.el('shadow-freshness').textContent,/Đọc lại: 2 mã.*Hợp lệ sau đọc lại: 1/);
+    assert.match(d.el('shadow-diagnostics').textContent,/15 phút · quá hạn/);assert.deepEqual(d.posts,[]);
+  }
+});
+test('V3.1 rejected setups are separate, timed, fee-adjusted and never backfilled',async t=>{
+  const ctx=fixture(t), {create}=intelligenceFixture(ctx), first=create();await first.poll();
+  const v=first.view(); assert.equal(v.status,'HOLD');assert.deepEqual(v.history,[]);
+  assert.equal(v.diagnostics.length,29);assert.deepEqual(v.replay[0].rows[0].outcomes,{});
+  assert.doesNotMatch(JSON.stringify(v),/"entry"|"fee"|999/);
+  const d=dashboard();await d.send({liveSession:'fixture',markets:markets(),signals:[],positions:[],paused:false,
+    tradingEnabled:true,autoTrade:false,autoPositionManagement:false,emergencyStop:false,shadow:v});
+  assert.match(d.el('shadow-diagnostics').textContent,/AUDJPYc.*R\/R sau phí/);
+  assert.match(d.el('shadow-replay').textContent,/AUDJPYc.*Giảm.*Chờ/);
+  d.tick();d.requests.at(-1).reject(Error());await flush();assert.equal(d.el('shadow-replay').textContent,'');
+  assert.deepEqual(d.posts,[]);
+  const next=create();for(const dt of [H,H+15000,4*H+31000,8*H]) {ctx.time=start+dt;await next.poll();}
+  assert.equal(next.view().diagnostics,undefined);
+  const page=dashboard();
+  await page.send({liveSession:'fixture',markets:markets(),signals:[],positions:[],paused:false,
+    tradingEnabled:true,autoTrade:false,autoPositionManagement:false,emergencyStop:false,shadow:next.view()});
+  page.el('replay-slip').value='3';page.el('replay-slip').onchange();
+  assert.match(page.el('replay-stats').textContent,/1h: 1\/1 dương, TB 96\.00 bp.*4h: chưa đủ giá/);
+  assert.deepEqual(page.posts,[]);
+  assert.deepEqual(next.view().replay[0].rows[0].outcomes,{1:99,4:null,8:99});
+  assert.deepEqual(ctx.requests.slice(1),[1,8].map(()=>({scan:false,quotes:['AUDJPYc']})));
+});
+test('malformed optional details and Top 1 profile cannot create replay or change a shortlist',async t=>{
+  for(const onTop of [undefined,()=>assert.fail('never select a rejection')]) {
+    const ctx=fixture(t), {row,create}=intelligenceFixture(ctx,onTop);
+    if(!onTop) row.symbol='EURUSDc';
+    const scanner=create(); await scanner.poll();assert.equal(scanner.view().status,'HOLD');
+    assert.equal(scanner.view().replay,undefined);ctx.time+=H;await scanner.poll();assert.equal(ctx.requests.length,1);
+  }
+});
 test('requires 5 distinct completed holds in this hour',()=>{
   const m=markets(); assert.ok(allHold(m,start));
   for(const delta of [{running:true},{failed:true},{dataIssue:'old'},{feeIssue:'missing'},{completed:7},{symbol:m[1].symbol},

@@ -30,6 +30,13 @@ test('parallel analysts and researchers may finish in either order; proof belong
   });
 });
 
+test('observation records only explicit unique opinions and never copies research prose', () => {
+  const events=turn.map(e=>e.event.type!=='agent.completed'?e:e.run==='run-2'?finish(2,'private prose\nBias: bearish'):
+    e.run==='run-1'?finish(1,'view: BUY\nview: SELL'):e);
+  assert.deepEqual(summarize(events).opinions,{[FOREX_AGENT_NAMES[2]]:'BEARISH'});
+  assert.equal(summarize(events.slice(0,-1)).opinions,undefined);
+});
+
 test('all eight completions cannot repair a premature start at any stage boundary', () => {
   invalid([...analysts.slice(0, -1), start(4), finish(0), ...debate.slice(1), ...final]);
   invalid([...research.slice(0, -1), start(6), finish(4), ...final.slice(1)]);

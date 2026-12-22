@@ -99,6 +99,7 @@ def rank(markets, cutoff):
     moves = {c: [] for c in base.CURRENCIES}
     choices = {}
     valid = 0
+    extras = 0
     for name, market in markets.items():
         try:
             features = base._features(market, cutoff)
@@ -106,6 +107,8 @@ def rank(markets, cutoff):
         except InvalidData:
             continue
         valid += 1
+        if name not in FIVE:
+            extras += 1
         if name[:6] in base.FX:
             moves[name[:3]].append(features[3])
             moves[name[3:6]].append(-features[3])
@@ -131,7 +134,8 @@ def rank(markets, cutoff):
         rows.append(dict(symbol=r['symbol'], side=r['side'], score=r['score'], rr=r['net_rr'],
                          entry=snap['tick']['ask' if r['side'] == 1 else 'bid'],
                          fee=market['fee_points'] * snap['specs']['point']))
-    return {'valid': valid, 'rows': rows}
+    return {'valid': valid, 'rows': rows,
+            'funnel': {'extras': extras, 'setup': len(choices), 'score': len(ranked), 'shortlist': len(rows)}}
 
 
 def observe(api, request, now=time.time):
@@ -153,7 +157,8 @@ def observe(api, request, now=time.time):
 
 
 def main():
-    if (sys.argv[1:] != ['--shadow-readonly'] or os.getenv('MT5_READONLY_ACCOUNT') != 'real'
+    demo = sys.argv[1:] == ['--scanner-demo-readonly']
+    if ((not demo and sys.argv[1:] != ['--shadow-readonly']) or os.getenv('MT5_READONLY_ACCOUNT') != ('demo' if demo else 'real')
             or os.getenv('MT5_ALLOWED_SYMBOLS') != ','.join(NAMES) or os.getenv('MT5_TRADING_ENABLED') != '0'):
         raise InvalidData('READ_ONLY_REQUIRED')
     request = json.loads(sys.stdin.buffer.readline(4096))
@@ -166,8 +171,10 @@ def main():
         api = conn.ensure()
         if not isinstance(api, ReadOnlyMt5) or Path(api.terminal_info().path) != Path(os.environ['MT5_TERMINAL_PATH']).parent:
             raise InvalidData('TERMINAL_MISMATCH')
+        if demo and api.account_info().server != os.environ['MT5_SERVER']:
+            raise InvalidData('DEMO_SERVER_MISMATCH')
         result = observe(api, request)
-        if not conn._healthy()[0] or conn.reconnects:
+        if not conn._healthy()[0] or conn.reconnects or (demo and api.account_info().server != os.environ['MT5_SERVER']):
             raise InvalidData('CONNECTION_CHANGED')
     finally:
         conn.shutdown()

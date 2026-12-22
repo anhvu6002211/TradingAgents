@@ -1,8 +1,10 @@
 // Same staged engine and evidence store as the isolated 8795 Desk. No model has a write tool.
+import { z } from 'zod';
 import { Engine } from '../.forex-desk/historical-smoke-hj1Cr2/snapshot/dist/engine/engine.js';
 import { ToolRegistry } from '../.forex-desk/historical-smoke-hj1Cr2/snapshot/dist/tools/index.js';
 import { DeskReports, deskResearch } from '../.forex-desk/historical-smoke-hj1Cr2/snapshot/dist/forex/desk-research.js';
-import { createForexCatalog } from '../.forex-desk/deepseek-live-build/forex/catalog.js';
+import * as catalog from '../.forex-desk/deepseek-live-build/forex/catalog.js';
+import { readExposure, gapSamples } from './desk-hold.mjs';
 import { DeskReview } from '../.forex-desk/deepseek-live-build/forex/desk-review.js';
 import { createMt5Tools } from '../.forex-desk/deepseek-live-build/forex/mt5-tools.js';
 import { createFxIndicatorTool } from '../.forex-desk/deepseek-live-build/forex/fx-indicators.js';
@@ -17,9 +19,12 @@ import { writeFileSync, unlinkSync } from 'node:fs';
 const market = new Set(['mt5_get_market_snapshot','mt5_get_market_context','mt5_get_closed_candles',
   'mt5_get_tick','mt5_calculate_position_size']);
 
-export function fullDesk({client, controller, audit, submit, submitLimit, ...deps}) {
-  const analyze = deskAnalyzer(client, deps.symbols, deps.limitOrders === true);
+export function fullDesk({client, controller, audit, submit, submitLimit, exposureReader, ...deps}) {
+  const entry = deskAnalyzer(client, deps.symbols, deps.limitOrders === true, exposureReader);
+  // Keep the position/LIMIT management argument separate from entry observations.
+  const analyze = (prompt,signal,progress,tools,prior) => entry(prompt,signal,progress,tools,undefined,prior);
   return createLiveAutoDesk({...deps, analyze,
+    trackOpportunities: () => typeof exposureReader === 'function' && readExposure(exposureReader) === 'FLAT',
     verifiedAnalysisClock: true,
     allowDataRecovery: () => !controller.snapshot().emergencyStop,
   }, controller, audit, submit, submitLimit);
@@ -34,11 +39,16 @@ function recoverSplitHold(answer, symbol) {
   return readDecision(candidate, symbol, 'FINAL_DECISION')?.decision === 'HOLD' ? candidate : answer;
 }
 
-export function deskAnalyzer(sourceClient, symbols, limits = false) {
-  return async function analyze(prompt, signal, progress, tools, review) {
+export function deskAnalyzer(sourceClient, symbols, limits = false, exposureReader) {
+  return async function analyze(prompt, signal, progress, tools, review, prior) {
     const client = typeof sourceClient === 'function' ? sourceClient() : sourceClient;
     const symbol = review?.symbol ?? /^Read-only Forex desk run for ([A-Za-z0-9]+)\./.exec(prompt)?.[1];
     if (!symbol || !symbols.includes(symbol) || !tools) throw new Error('Invalid Desk symbol');
+    const diagnostic = !review && catalog.holdDiagnosticsVersion === 32 && typeof exposureReader === 'function';
+    const exposure = diagnostic ? readExposure(exposureReader) : undefined;
+    const explain = diagnostic && catalog.entryDiagnosticsVersion === 332;
+    const entryTrials = [];
+    let gaps;
     const source = { async callTool(name, args, abort, run, id) {
       if (!market.has(name) || args.symbol !== symbol) throw new Error('Unavailable market tool');
       let raw;
@@ -51,7 +61,13 @@ export function deskAnalyzer(sourceClient, symbols, limits = false) {
       if (name !== 'mt5_get_market_snapshot') return raw;
       const { source, as_of_utc, analysis_allowed, tick, timeframes } = raw;
       if (raw.symbol !== symbol) throw new Error('Wrong snapshot symbol');
-      return {symbol, source, as_of_utc, analysis_allowed, tick,
+      if (diagnostic && !gaps) gaps = gapSamples(raw);
+      // Only the executable distance and point size are public. Never pass the specs object.
+      const cap = raw.limits_points?.max_entry_deviation, point = raw.specs?.point;
+      const bounds = explain && analysis_allowed === true && tick?.fresh === true &&
+        Number.isFinite(cap) && cap > 0 && Number.isFinite(point) && point > 0 && Number.isFinite(cap * point)
+        ? {entry_bounds:{point,market_max_points:cap,limit_max_points:cap}} : {};
+      return {symbol, source, as_of_utc, analysis_allowed, tick, ...bounds,
         timeframes: Object.fromEntries(Object.entries(timeframes).map(([tf, frame]) =>
           [tf, {...frame, rows:frame.rows?.slice(-24)}]))};
     }};
@@ -61,9 +77,40 @@ export function deskAnalyzer(sourceClient, symbols, limits = false) {
     }};
     const registry = [...createMt5Tools(compact).filter(t => market.has(t.name)),createFxIndicatorTool(source),
       createFxCalendarTool(),createFxCotTool()];
-    const agents = createForexCatalog({agents:[],skills:[],notices:[]}).agents.map(a => ({
+    if (diagnostic) {
+      for (const tool of registry) {
+        if (tool.name === 'mt5_get_market_snapshot') tool.description = 'Closed H4/H1/M15 bars, tick and analysis_allowed. HOLD unless valid. Contract and account fields withheld.';
+        if (tool.name === 'mt5_calculate_position_size') {
+          tool.description = 'Mandatory deterministic sizing check for the exact proposal. Returns approved and decision only. No account, lot or order data. HOLD unless RISK_APPROVED.';
+          const run = tool.run;
+          if (explain) {
+            tool.input = tool.input.extend({order_type:z.enum(['MARKET','LIMIT']).optional()});
+            tool.description += ' Label each trial with order_type MARKET or LIMIT; check entry_bounds in the original snapshot before sizing.';
+          }
+          tool.run = async (input, context) => {
+            // Type is diagnostic only. Strip it before calling the original strict sizing tool.
+            const {order_type, ...args} = input;
+            if (explain) entryTrials.push({proposal:args.proposal_id,side:args.side,entry:args.entry_price,
+              stop:args.stop_loss_price,type:order_type ?? null});
+            const answer = await run(args, context);
+            return {...answer, summary:answer.payload.approved ? 'Sizing verified; not order authorization.' : 'Sizing not verified or rejected; HOLD.'};
+          };
+        }
+      }
+      prompt += `\nDesk position state at start: ${exposure}. Only FLAT indicates no open positions at that poll. Otherwise HOLD. This is not a sizing approval or trade authorization.`;
+    }
+    const agents = catalog.createForexCatalog({agents:[],skills:[],notices:[]}, exposure).agents.map(a => ({
       ...a, model:client.model, tools:a.tools.filter(name => registry.some(t => t.name === name)),
     }));
+    if (explain) {
+      const rule = 'Before proposing or sizing, read entry_bounds from the current snapshot. Distance points = abs(entry - executable quote) / point (BUY Ask, SELL Bid). Respect market_max_points or limit_max_points for the original type. Missing bounds or excessive distance means HOLD; never move the price or change type to fit. Include order_type in every sizing trial. Only the Risk Engine calculates volume.';
+      prompt += '\n' + rule;
+      for (const a of agents) if (['fx-trader-agent','fx-risk-challenger'].includes(a.name)) a.prompt += ' '+rule;
+    }
+    if (diagnostic && prior) {
+      const trader = agents.find(a=>a.name==='fx-trader-agent');
+      if (trader) trader.prompt += ' ' + prior;
+    }
     if (limits && !review) {
       const {limitInstructions} = await import('../.forex-desk/deepseek-live-build/forex/entry-contract.js');
       for (const agent of agents) if (['fx-trader-agent','fx-risk-challenger'].includes(agent.name)) {
@@ -93,7 +140,8 @@ export function deskAnalyzer(sourceClient, symbols, limits = false) {
     const {valid, ...evidence} = team.summary();
     const status = reports.summary().diagnostics.length || !valid ? 'failed' : outcome.status;
     const answer = !review && status === 'completed' ? recoverSplitHold(outcome.answer, symbol) : outcome.answer;
-    return {...evidence, usage:outcome.usage, answer, status};
+    return {...evidence, usage:outcome.usage, answer, status, ...(explain ? {entryTrials} : {}),
+      ...(diagnostic ? {exposure, exposureAfter:readExposure(exposureReader), gapSamples:gaps} : {})};
   };
 
 }
@@ -105,6 +153,8 @@ export function livePort(lock, report, launch = spawn, journal) {
     const managing = Object.hasOwn(order, 'action');
     if (Object.hasOwn(order, 'order_type')) return 'REFUSED';
     if (managing && !journal) return 'REFUSED';
+    const noFixedTp = !managing && order.take_profit === null;
+    if (noFixedTp && (!journal || !Array.isArray(plan?.targets) || plan.targets.length !== 0)) return 'REFUSED';
     const mode = managing ? '--live-manage' : journal ? '--live-plan' : '--live-entry';
     if (!authorized()) return 'REFUSED';
     const env = Object.fromEntries(Object.entries(process.env).filter(([k]) =>
@@ -122,7 +172,7 @@ export function livePort(lock, report, launch = spawn, journal) {
     child.on('error', () => lines.close());
     child.stdin.on('error', () => lines.close());
     try {
-      child.stdin.write(JSON.stringify(order)+'\n');
+      child.stdin.write(JSON.stringify(noFixedTp ? {...order,no_fixed_tp:true} : order)+'\n');
       for await (const line of replies) {
         if (line === 'READY' && !committed) {
           if (!authorized()) return 'REFUSED';

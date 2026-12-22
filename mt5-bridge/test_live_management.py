@@ -130,6 +130,14 @@ class LiveManagementTests(unittest.TestCase):
                 self.add_fill()
                 self.assert_rejected(action="TP", level=level)
 
+    def test_no_target_stays_unset_while_tightening_stop(self):
+        self.add_fill(tp=0.0)
+        self.assert_rejected(action='TP', level=1.105, tp=None)
+        self.assert_rejected(action='SL', level=1.097, tp=None)
+        self.manage(action='SL', level=1.099, tp=None)
+        self.assertEqual(self.fake.sent[-1]['tp'], 0.0)
+        self.assertEqual(self.fake.sent[-1]['sl'], 1.099)
+
     def test_stop_loss_tightens_sl(self):
         self.add_fill()
         mgr, ticket = self.manage(action="SL", level=1.09900)

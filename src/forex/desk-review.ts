@@ -12,6 +12,7 @@ export class DeskReview {
   private readonly started = new Set<string>();
   private readonly completed = new Set<string>();
   private invalid = false;
+  private readonly opinions = new Map<string, string>();
   private proposal?: string;
   private verdict?: { run: string; report: string };
 
@@ -38,6 +39,12 @@ export class DeskReview {
       return;
     }
     this.completed.add(name);
+    // Only explicit, unambiguous labels. The researcher's role isn't a vote.
+    if (name !== trader && name !== risk) {
+      const labels = event.report.split(/\r?\n/).filter(line => /^\s*(stance|bias|view|decision|quan điểm)\s*:/i.test(line));
+      const tag = labels.length === 1 && /:\s*(BUY|SELL|HOLD|NEUTRAL|BULLISH|BEARISH)\s*$/i.exec(labels[0]!)?.[1];
+      if (tag) this.opinions.set(name, tag.toUpperCase());
+    }
     if (name === trader) this.proposal = event.report;
     if (name === risk) this.verdict = { run, report: event.report };
   }
@@ -45,6 +52,7 @@ export class DeskReview {
   summary() {
     const agents = FOREX_AGENT_NAMES.filter(name => this.completed.has(name));
     const valid = !this.invalid && agents.length === 8 && !!this.proposal && !!this.verdict;
-    return { agents, valid, ...(valid ? { traderReport: this.proposal!, challenger: this.verdict! } : {}) };
+    return { agents, valid, ...(valid ? { traderReport: this.proposal!, challenger: this.verdict! } : {}),
+      ...(valid && this.opinions.size ? { opinions: Object.fromEntries(this.opinions) } : {}) };
   }
 }

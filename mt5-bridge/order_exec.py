@@ -96,6 +96,10 @@ def valid_volume(info, value):
 class LiveEntry:
     """One disposable worker per validated signal. No general-purpose request or edit API."""
 
+    # Fixed by the worker class, never by order fields, the model or the environment.
+    _trade_mode = 2
+    _account_type = 'real'
+
     def __init__(self, module, service, pin, authorize):
         self.module = module
         self.service = service
@@ -111,7 +115,8 @@ class LiveEntry:
         terminal = mt.terminal_info()
         account = mt.account_info()
         if (not terminal or terminal.connected is not True or terminal.trade_allowed is not True
-                or terminal.tradeapi_disabled is not False or not account or account.trade_mode != 2
+                or terminal.tradeapi_disabled is not False or not account
+                or type(account.trade_mode) is not int or account.trade_mode != self._trade_mode
                 or account.trade_allowed is not True or account.trade_expert is not True
                 or (str(getattr(account, 'login', '')), account.server, account.currency) != self.pin):
             raise TradingDisabledError("account_or_algo")
@@ -119,10 +124,13 @@ class LiveEntry:
             raise OrderRejectedError("exposure")
         return account
 
-    def open(self, *, symbol, side, entry_price, volume, stop_loss, take_profit, expires_ms):
-        if self.attempted or side not in ('buy', 'sell') or not all(
-                positive(x) for x in (entry_price, volume, stop_loss, take_profit)):
+    def open(self, *, symbol, side, entry_price, volume, stop_loss, take_profit, expires_ms, no_fixed_tp=False):
+        if (self.attempted or side not in ('buy', 'sell') or type(no_fixed_tp) is not bool
+                or not all(positive(x) for x in (entry_price, volume, stop_loss))
+                or (no_fixed_tp and (take_profit is not None or self._trade_mode != 2))
+                or (not no_fixed_tp and not positive(take_profit))):
             raise OrderRejectedError("invalid_entry")
+        broker_tp = 0.0 if no_fixed_tp else float(take_profit)
         mt = self.module
         self.service.conn.ensure()
         self._ready(expires_ms)
@@ -132,13 +140,15 @@ class LiveEntry:
             raise OrderRejectedError("market")
         buy = side == 'buy'
         price = snapshot['tick']['ask' if buy else 'bid']
-        if not positive(price) or not all((stop_loss < p < take_profit if buy else take_profit < p < stop_loss)
+        sign = 1 if buy else -1
+        if not positive(price) or not all(sign * (p - stop_loss) > 0 and
+                                          (no_fixed_tp or sign * (broker_tp - p) > 0)
                                           for p in (entry_price, price)):
             raise OrderRejectedError("protection")
         risk = self.service.position_size(symbol, side, price, stop_loss)
         config = risk['config']
         if (risk['decision'] != 'RISK_APPROVED' or risk['approved'] is not True
-                or risk['account_type'] != 'real' or risk['account_currency'] != self.pin[2]
+                or risk['account_type'] != self._account_type or risk['account_currency'] != self.pin[2]
                 or config['costs_currency'] != self.pin[2] or not positive(risk['volume'])
                 or volume > risk['volume'] or not 0 < config['per_trade_risk_pct'] <= 0.01
                 or not 0 < config['max_total_risk_pct'] <= 0.01
@@ -154,7 +164,7 @@ class LiveEntry:
             raise OrderRejectedError("filling")
         request = dict(action=mt.TRADE_ACTION_DEAL, symbol=symbol, volume=float(volume),
                        type=mt.ORDER_TYPE_BUY if buy else mt.ORDER_TYPE_SELL, price=float(price),
-                       sl=float(stop_loss), tp=float(take_profit), magic=DESK_MAGIC, comment='forex-desk',
+                       sl=float(stop_loss), tp=broker_tp, magic=DESK_MAGIC, comment='forex-desk',
                        deviation=0, type_time=mt.ORDER_TIME_GTC, type_filling=filling)
         check = mt.order_check(request)
         if check is None or check.retcode != 0:
@@ -170,6 +180,8 @@ class LiveEntry:
                 or tick['spread_points'] > risk['tick']['spread_points']
                 or self.service.clock() * 1000 >= expires_ms):
             raise OrderRejectedError("quote_changed")
+        if self._trade_mode == 0:
+            self._ready(expires_ms)  # Last DEMO identity/exposure check after the tick read.
         self.attempted = True
         result = mt.order_send(request)
         if not result or result.retcode != mt.TRADE_RETCODE_DONE or not result.deal or not result.order:
@@ -179,11 +191,23 @@ class LiveEntry:
             raise OrderRejectedError("unconfirmed")
         p = positions[0]
         if (p.magic != DESK_MAGIC or p.symbol != symbol or p.type != request['type'] or p.volume != volume
-                or p.sl != stop_loss or p.tp != take_profit or p.identifier != result.order
+                or p.sl != stop_loss or p.tp != broker_tp or p.identifier != result.order
                 or (p.price_open > price if buy else p.price_open < price)):
             raise OrderRejectedError("unconfirmed")
         self.fill = dict(ticket=int(p.ticket), identifier=int(p.identifier), price=float(p.price_open))
         return int(result.deal)
+
+
+class ScannerDemoEntry(LiveEntry):
+    """Market entries only. Never instantiated by the LIVE worker or MCP server."""
+    _trade_mode = 0
+    _account_type = 'demo'
+
+    def open(self, *, symbol, **order):
+        from scanner_hourly import FIVE, NAMES
+        if symbol not in NAMES or symbol in FIVE:
+            raise OrderRejectedError('outside_scanner')
+        return super().open(symbol=symbol, **order)
 
 
 class LiveLimit:
@@ -291,9 +315,12 @@ class LiveManagement:
                volume, sl, tp, action, level, expires_ms, m15):
         if (self.attempted or action not in ('TP', 'SL', 'HALF', 'CLOSE') or side not in ('buy', 'sell')
                 or not all(type(v) is int and v > 0 for v in (ticket, identifier, deal))
-                or not all(positive(v) for v in (open_price, initial_sl, initial_volume, volume, sl, tp))
+                or not all(positive(v) for v in (open_price, initial_sl, initial_volume, volume, sl))
+                or (tp is None and action == 'TP') or (tp is not None and not positive(tp))
                 or (not positive(level) if action in ('TP', 'SL') else level is not None)):
             raise OrderRejectedError('invalid_management')
+        # The read bridge reports a missing TP as null, MT5 itself as zero.
+        tp = 0.0 if tp is None else tp
         mt, service = self.guard.module, self.guard.service
         service.conn.ensure()
         self.guard._ready(expires_ms, managing=True)
@@ -317,7 +344,7 @@ class LiveManagement:
             if tick['fresh'] is not True or not 0 <= tick['spread_points'] <= config.max_spread_points:
                 raise OrderRejectedError('quote')
             price = tick['bid' if buy else 'ask']
-            if not positive(price) or not sign * (price - sl) > 0 or not sign * (tp - price) > 0:
+            if not positive(price) or not sign * (price - sl) > 0 or (tp and not sign * (tp - price) > 0):
                 raise OrderRejectedError('protection')
             rows = mt.positions_get()
             if not rows or len(rows) != 1:
@@ -348,7 +375,7 @@ class LiveManagement:
                 new_sl, new_tp = (sl, level) if action == 'TP' else (level, tp)
                 margin = max(info.trade_stops_level, info.trade_freeze_level) * info.point
                 if (not positive(info.trade_tick_size) or Decimal(str(level)) % Decimal(str(info.trade_tick_size))
-                        or sign * (price - new_sl) <= margin or sign * (new_tp - price) <= margin
+                        or sign * (price - new_sl) <= margin or (new_tp and sign * (new_tp - price) <= margin)
                         or (action == 'SL' and sign * (new_sl - sl) <= 0)
                         or (action == 'TP' and (tp == new_tp or not protected(new_tp)))
                         or (action == 'TP' and sign * (new_tp - tp) > 0 and not protected(sl))):

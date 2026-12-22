@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { parseFinalDecision } from "../dist/forex/desk-runner.js";
-import { challengerApproves, matchesTrader } from "../dist/forex/entry-contract.js";
+import { challengerApproves, matchesTrader, readDecision, triggerConfirmed } from "../dist/forex/entry-contract.js";
 import { contextSession } from "../dist/forex/market-context.js";
 import { createMt5Tools } from "../dist/forex/mt5-tools.js";
 import { ToolRegistry } from "../dist/tools/registry.js";
@@ -108,4 +108,73 @@ test("M15 may advance on refresh with unchanged H4/H1", async () => {
   const next = await session.load();
   assert.notEqual(first.regime.M15.as_of_utc, next.regime.M15.as_of_utc);
   assert.equal(session.issue(), undefined);
+});
+
+test("C06: readDecision accepts both markers only for the matching marker", () => {
+  const payload = JSON.stringify(buy);
+  const expected = readDecision(`FINAL_DECISION: ${payload}`, symbol, "FINAL_DECISION");
+  assert.ok(expected);
+  for (const marker of ["FINAL_DECISION", "TRADER_PROPOSAL"])
+    assert.deepEqual(readDecision(`${marker}: ${payload}`, symbol, marker), expected);
+  assert.equal(readDecision(`TRADER_PROPOSAL: ${payload}`, symbol, "FINAL_DECISION"), null);
+  assert.equal(readDecision(`FINAL_DECISION: ${payload}`, symbol, "TRADER_PROPOSAL"), null);
+  assert.equal(readDecision(`FINAL_DECISION: ${payload}`, "OTHER", "FINAL_DECISION"), null);
+});
+
+test("C07: BTCUSDc SELL LIMIT CONDITIONAL keeps six conditions and enforces length and count bounds", () => {
+  const closeUtc = new Date(Date.UTC(2026, 1, 2, 12, 15)).toISOString();
+  const base = {
+    symbol: "BTCUSDc", decision: "SELL", proposal_id: "btc-sell-1", order_type: "LIMIT",
+    entry: 96000, stop_loss: 97000, take_profit: [94000], status: "CONDITIONAL",
+    trigger: { kind: "M15_CLOSE_BELOW", level: 95000, close_utc: closeUtc },
+    conditions: ["c1", "c2", "c3", "c4", "c5", "x".repeat(240)],
+  };
+  const read = (proposal) => {
+    const payload = JSON.stringify(proposal);
+    const parsed = readDecision(`FINAL_DECISION: ${payload}`, base.symbol, "FINAL_DECISION");
+    assert.deepEqual(readDecision(`TRADER_PROPOSAL: ${payload}`, base.symbol, "TRADER_PROPOSAL"), parsed);
+    return parsed;
+  };
+  const parsed = read(base);
+  assert.deepEqual(parsed, base);
+  assert.equal(parsed.conditions.length, 6);
+  assert.equal(parsed.conditions[5].length, 240);
+  for (const length of [241, 315])
+    assert.equal(read({ ...base, conditions: [...base.conditions.slice(0, 5), "y".repeat(length)] }), null);
+  const eight = read({ ...base, conditions: Array.from({ length: 8 }, (_, i) => `condition ${i + 1}`) });
+  assert.equal(eight.conditions.length, 8);
+  assert.equal(read({ ...base, conditions: Array.from({ length: 9 }, (_, i) => `condition ${i + 1}`) }), null);
+  assert.equal(read({ ...base, status: "READY_TO_EXECUTE" }), null);
+});
+
+test("C08: matchesTrader requires an exact proposal and triggerConfirmed never promotes CONDITIONAL", () => {
+  const closeUtc = new Date(Date.UTC(2026, 1, 2, 12, 15)).toISOString();
+  const openUtc = new Date(Date.UTC(2026, 1, 2, 12, 0)).toISOString();
+  const base = {
+    symbol: "BTCUSDc", decision: "SELL", proposal_id: "btc-sell-1", order_type: "LIMIT",
+    entry: 96000, stop_loss: 97000, take_profit: [94000], status: "CONDITIONAL",
+    trigger: { kind: "M15_CLOSE_BELOW", level: 95000, close_utc: closeUtc },
+    conditions: ["c1", "c2", "c3", "c4", "c5", "x".repeat(240)],
+  };
+  const proposal = readDecision(`TRADER_PROPOSAL: ${JSON.stringify(base)}`, "BTCUSDc", "TRADER_PROPOSAL");
+  assert.deepEqual(proposal, base);
+  assert.equal(matchesTrader(proposal, `TRADER_PROPOSAL: ${JSON.stringify(base)}`), true);
+  assert.equal(matchesTrader(proposal, `TRADER_PROPOSAL: ${JSON.stringify({ ...base, entry: 96001 })}`), false);
+  assert.equal(matchesTrader(proposal, `TRADER_PROPOSAL: ${JSON.stringify({ ...base, order_type: "MARKET" })}`), false);
+  assert.equal(matchesTrader(proposal, `TRADER_PROPOSAL: ${JSON.stringify({ ...base, conditions: [...base.conditions.slice(0, 5), "x".repeat(239)] })}`), false);
+  assert.equal(matchesTrader(proposal, `TRADER_PROPOSAL: ${JSON.stringify({ ...base, conditions: [...base.conditions.slice(0, 5), "x".repeat(241)] })}`), false);
+  assert.equal(matchesTrader(proposal, undefined), false);
+  const snapshot = {
+    timeframes: { M15: {
+      columns: ["time_utc", "open", "high", "low", "close"],
+      rows: [[openUtc, 95050, 95100, 94850, 94900]],
+      quality: { last_closed_close_utc: closeUtc },
+    } },
+  };
+  assert.equal(triggerConfirmed(proposal, snapshot), false);
+  const ready = { ...base, status: "READY_TO_EXECUTE", conditions: [] };
+  assert.equal(triggerConfirmed(ready, snapshot), true);
+  assert.equal(triggerConfirmed({ ...ready, trigger: { ...ready.trigger, level: 94800 } }, snapshot), false);
+  assert.equal(triggerConfirmed({ ...ready, trigger: { kind: "IMMEDIATE" } }, snapshot), true);
+  assert.equal(triggerConfirmed(ready, { timeframes: { M15: { ...snapshot.timeframes.M15, quality: { last_closed_close_utc: openUtc } } } }), false);
 });

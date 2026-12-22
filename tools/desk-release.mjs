@@ -8,6 +8,10 @@ import {registerHooks} from 'node:module';
 export const releaseRoot=fileURLToPath(new URL('../.forex-desk/updates-v2/',import.meta.url));
 export const liveBuild=fileURLToPath(new URL('../.forex-desk/deepseek-live-build/',import.meta.url));
 const modules=['desk-runner.js','web.js'];
+export const smartModules=Object.freeze([...modules,'catalog.js','desk-review.js']);
+// Separate format so rollback retains the original four-module entry policy.
+export const entryModules=Object.freeze([...smartModules,'auto-entry.js']);
+const smartBundle = bundle => [smartModules.length,entryModules.length].includes(bundle.source.length);
 const valid=id=>typeof id==='string' && /^[a-f0-9]{64}$/.test(id);
 function requireValid(value){ if(!value) throw Error('Invalid local Desk release'); }
 function read(file,max=2048){
@@ -20,15 +24,19 @@ function atomic(file,text){
   writeFileSync(temp,text,{flag:'wx',flush:true});
   renameSync(temp,file);
 }
-export function bundleFrom(dir){
-  const source=modules.map(name=>read(join(dir,name),1024*1024));
-  const id=createHash('sha256').update(JSON.stringify(['desk-v2',...source])).digest('hex');
+export function bundleFrom(dir,smart=false){
+  const names=smart==='v332' ? entryModules : smart ? smartModules : modules;
+  const source=names.map(name=>read(join(dir,name),1024*1024));
+  const format=smart==='v332'?'desk-v332':smart?'desk-v3':'desk-v2';
+  const id=createHash('sha256').update(JSON.stringify([format,...source])).digest('hex');
   return {id,source};
 }
-// Override only the two exact ESM URLs, from verified bytes in memory. All relative
-// dependencies continue to resolve against the unchanged installed Desk build.
+// Only these exact ESM URLs can change. V2 uses the original base catalog/review.
 export function loadBundle(bundle){
-  const sources=new Map(modules.map((name,i)=>[pathToFileURL(join(liveBuild,'forex',name)).href,bundle.source[i]]));
+  const names=bundle.source.length===entryModules.length ? entryModules :
+    bundle.source.length===smartModules.length ? smartModules : modules;
+  requireValid(bundle.source.length===names.length);
+  const sources=new Map(names.map((name,i)=>[pathToFileURL(join(liveBuild,'forex',name)).href,bundle.source[i]]));
   return registerHooks({load(url,context,next){
     if(sources.has(url)) return {format:'module',source:sources.get(url),shortCircuit:true};
     return next(url,context);
@@ -38,7 +46,8 @@ export function releaseStore(root=releaseRoot){
   const file=name=>join(root,name);
   function get(id){
     requireValid(valid(id) && lstatSync(root).isDirectory() && lstatSync(file(id)).isDirectory());
-    const bundle=bundleFrom(file(id));
+    const smart=smartModules.slice(modules.length).some(name=>existsSync(join(root,id,name)));
+    const bundle=bundleFrom(file(id),existsSync(join(root,id,'auto-entry.js'))?'v332':smart);
     requireValid(bundle.id===id && read(join(root,id,'tested'))===id);
     return bundle;
   }
@@ -61,7 +70,16 @@ export function releaseStore(root=releaseRoot){
     get(current);
     writeFileSync(ticket(nonce),JSON.stringify({current,kind,id,at:now}),{flag:'wx',flush:true});
   }
-  function open(nonce,now=Date.now()){
+  // Local offline maintenance only. Never exposed as an HTTP action. Keep the
+  // confirmed release until the candidate actually passes the startup checks.
+  const offline=file('next-start.json');
+  function selectOffline(current,id){
+    requireValid(current && current!==id && active().current===current && staged()===id);
+    get(current);
+    requireValid(smartBundle(get(id)));
+    writeFileSync(offline,JSON.stringify({current,id}),{flag:'wx',flush:true});
+  }
+  function open(nonce,now=Date.now(),consumeOffline=false){
     const {current}=active();
     let target=current;
     if(nonce){
@@ -70,9 +88,17 @@ export function releaseStore(root=releaseRoot){
       requireValid(current && current===request.current && Number.isSafeInteger(request.at) &&
         now>=request.at && now-request.at<=30000 && request.id===select(request.kind,current));
       target=request.id;
+    } else if(consumeOffline && existsSync(offline)){
+      const request=JSON.parse(read(offline));
+      requireValid(current && current===request.current && current!==request.id && request.id===staged());
+      get(current);
+      requireValid(smartBundle(get(request.id)));
+      // Single attempt. If verification fails, the next manual start uses current.
+      unlinkSync(offline);
+      target=request.id;
     } else if(!target) target=staged();
     const bundle=get(target);
-    return {bundle,commit(){
+    return {bundle,changing:!!current && target!==current,commit(){
       requireValid(active().current===current);
       if(target!==current){
         get(target);
@@ -80,7 +106,20 @@ export function releaseStore(root=releaseRoot){
       }
     }};
   }
-  return {get,active,staged,select,handoff,open,stage(id){get(id);atomic(file('staged'),id);}};
+  return {get,active,staged,select,selectOffline,handoff,open,stage(id){get(id);atomic(file('staged'),id);}};
+}
+
+// Only after the runner, manager and journal have drained and the bridge has
+// been asked to close. Its shutdown watchdog needs up to 1.5 s. Do not spend
+// the launcher's one-use ticket lifetime waiting for idle HTTP handles to die.
+export async function finishHandoff(boot, restart, stillSafe) {
+  if (!restart) return;
+  await new Promise(resolve=>setTimeout(resolve,2000));
+  if (!stillSafe() || process.getActiveResourcesInfo().includes('ProcessWrap')) {
+    throw Error('Desk restart cancelled: shutdown not confirmed');
+  }
+  boot.handoff(restart); // synchronous, flushed; a failure must never signal success
+  process.exit(75);
 }
 
 // Both update paths use the same exposure gate. Only analysis and scanning may wait.

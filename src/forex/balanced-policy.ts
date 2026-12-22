@@ -3,12 +3,14 @@ export type BalancedAnalysisInput = {
   closedH1CandleTime: string;
   /** Stable fingerprint of a materially changed setup; empty when no setup is present. */
   setupFingerprint?: string;
+  /** Only an independently verified, newly closed M15 may request a fresh review. */
+  confirmedM15Close?: number;
   /** Injectable clock for deterministic tests. */
   nowMs?: number;
 };
 
 export type BalancedAnalysisDecision =
-  | { analyze: true; reason: "new-h1-candle" | "setup-changed" | "data-recovery"; callsToday: number }
+  | { analyze: true; reason: "new-h1-candle" | "setup-changed" | "data-recovery" | "m15-review"; callsToday: number }
   | {
       analyze: false;
       reason: "no-new-information" | "cooldown" | "daily-call-limit" | "invalid-candle-time";
@@ -38,6 +40,7 @@ export class BalancedAnalysisGate {
   private lastAnalysisAt: number | undefined;
   private lastH1CandleTime: string | undefined;
   private lastSetupFingerprint: string | undefined;
+  private lastReviewH1: number | undefined;
   private currentUtcDay: string | undefined;
   private callsToday = 0;
 
@@ -67,7 +70,13 @@ export class BalancedAnalysisGate {
     const newCandle = this.options.syncToH1 ? previous === undefined || candleTime > previous
       : input.closedH1CandleTime !== this.lastH1CandleTime;
     const changedSetup = setup.length > 0 && setup !== this.lastSetupFingerprint;
-    if (!recovery && !newCandle && !changedSetup) {
+    // One exceptional review per already analysed H1, not a general cooldown reduction.
+    const close = input.confirmedM15Close;
+    const review = !recovery && !newCandle && this.options.syncToH1 === true &&
+      close !== undefined && close === Math.floor(now / 900_000) * 900_000 &&
+      close > candleTime + 3_600_000 && close < candleTime + 7_200_000 &&
+      this.lastReviewH1 !== candleTime && this.lastAnalysisAt !== undefined && close > this.lastAnalysisAt;
+    if (!recovery && !newCandle && !changedSetup && !review) {
       return { analyze: false, reason: "no-new-information", callsToday: this.callsToday };
     }
 
@@ -80,10 +89,11 @@ export class BalancedAnalysisGate {
     const cooldown = recovery ? BALANCED_POLICY_DEFAULTS.pollIntervalMs
       : this.options.cooldownMs ?? BALANCED_POLICY_DEFAULTS.cooldownMs;
     const freshClose = this.options.syncToH1 && newCandle && !recovery;
-    if (!freshClose && this.lastAnalysisAt !== undefined && now - this.lastAnalysisAt < cooldown) {
+    if (!freshClose && !review && this.lastAnalysisAt !== undefined && now - this.lastAnalysisAt < cooldown) {
       return { analyze: false, reason: "cooldown", callsToday: this.callsToday };
     }
 
+    if (review) this.lastReviewH1 = candleTime;
     this.lastAnalysisAt = now;
     this.lastH1CandleTime = input.closedH1CandleTime;
     if (setup) this.lastSetupFingerprint = setup;
@@ -91,7 +101,7 @@ export class BalancedAnalysisGate {
 
     return {
       analyze: true,
-      reason: recovery ? "data-recovery" : newCandle ? "new-h1-candle" : "setup-changed",
+      reason: recovery ? "data-recovery" : newCandle ? "new-h1-candle" : review ? "m15-review" : "setup-changed",
       callsToday: this.callsToday,
     };
   }

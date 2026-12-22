@@ -57,6 +57,23 @@ class ShadowTests(unittest.TestCase):
             q = markets[r['symbol']]['snapshot']['tick']
             self.assertEqual(r['entry'], q['ask' if r['side']==1 else 'bid'])
 
+    def test_funnel_counts_are_monotonic(self):
+        markets = {m['snapshot']['symbol']: m for m in demo()['markets'] if m['snapshot']['symbol'] in shadow.NAMES}
+        result = shadow.rank(markets, END)
+        f = result['funnel']
+        self.assertEqual(set(f), {'extras', 'setup', 'score', 'shortlist'})
+        self.assertGreaterEqual(f['extras'], f['setup'])
+        self.assertGreaterEqual(f['setup'], f['score'])
+        self.assertGreaterEqual(f['score'], f['shortlist'])
+        self.assertEqual(f['shortlist'], len(result['rows']))
+        self.assertLessEqual(f['extras'], result['valid'])
+
+    def test_funnel_empty_markets(self):
+        result = shadow.rank({}, END)
+        self.assertEqual(result['valid'], 0)
+        self.assertEqual(result['rows'], [])
+        self.assertEqual(result['funnel'], {'extras': 0, 'setup': 0, 'score': 0, 'shortlist': 0})
+
     def test_quote_only_and_stale(self):
         src = Source()
         api = ReadOnlyMt5(src)

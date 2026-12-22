@@ -141,6 +141,7 @@ const PAGE = `<!doctype html>
     <h2>Vị thế đang mở (của desk)</h2>
     <p class="muted">Đang chờ xác nhận chế độ hoạt động.</p>
     <div id="positions-list" class="muted">Chưa có dữ liệu vị thế.</div>
+    <div id="manual-advice" hidden></div>
   </section>
   <section>
     <div id="capital-panel" hidden>
@@ -161,7 +162,7 @@ const PAGE = `<!doctype html>
   <section id="desk-updates" aria-labelledby="updates-title" hidden>
     <h2 id="updates-title">Cập nhật · Desk 8795</h2>
     <div id="release-panel" hidden>
-      <h3>Cập nhật V2 · Desk Runner và web</h3>
+      <h3>Smart Update V3 · Phân tích, chuyên gia và giao diện</h3>
       <p id="release-version"></p>
       <div class="row">
         <button type="button" id="release-check" disabled>Kiểm tra gói</button>
@@ -191,6 +192,19 @@ const PAGE = `<!doctype html>
     <p id="shadow-status" role="status"></p>
     <p class="muted">Quét mỗi giờ nếu 5 mã đều HOLD. Tối đa 3 ứng viên mới, không đặt lệnh. Các mốc là biến động sau phí giả định (bp), không phải PnL.</p>
     <div id="shadow-rows" class="scroll" tabindex="0" role="region" aria-label="Các lượt theo dõi gần nhất"></div>
+    <details id="shadow-intelligence" hidden>
+      <summary>V3.1.1 · Vì sao từng mã bị loại?</summary>
+      <p id="shadow-summary"></p>
+      <p class="muted" id="shadow-freshness"></p>
+      <div id="shadow-diagnostics" class="scroll" tabindex="0" role="region" aria-label="Chi tiết lượt quét hiện tại"></div>
+    </details>
+    <details id="shadow-replay-panel" hidden>
+      <summary>Đánh giá lại các cơ hội bị loại · 1 / 4 / 8 giờ</summary>
+      <p class="muted">Chỉ mã bổ sung có mẫu V3 và hướng xác định. Đã tính spread và phí giả định. Không mô phỏng SL/TP hay khớp lệnh. Đơn vị bp (100 bp = 1%).</p>
+      <label>Trượt giá giả định cả lượt (bp) <select id="replay-slip"><option value="0">0 · không cộng thêm</option><option value="1">1</option><option value="3">3</option><option value="5">5</option></select></label>
+      <p id="replay-stats" aria-live="polite"></p>
+      <div id="shadow-replay" class="scroll" tabindex="0" role="region" aria-label="Biến động giả định của các mẫu bị loại"></div>
+    </details>
   </section>
   <section id="scanner" aria-labelledby="scanner-title">
     <h2 id="scanner-title">Market Scanner · Ngoại tuyến</h2>
@@ -349,7 +363,62 @@ for(const action of ['check','apply','queue','cancel','restore']) $('update-'+ac
     void poll();
   } finally { clearTimeout(timer); updating=false; renderUpdates(updateInfo); }
 };
+const scanReasons = {
+  PRIMARY:'Mã chính · không xét Top 3', WATCHLIST:'Được theo dõi', DISPLAY_FILTER:'Bộ lọc hiển thị',
+  NO_H4_TREND:'H4 chưa có hướng', H1_STRUCTURE:'Cấu trúc H1 chưa khớp', FRAME_CONFLICT:'H1/M15 xung đột hoặc biến động mạnh',
+  M15_MOMENTUM:'Động lượng M15 chưa xác nhận', WAIT_SETUP:'Chưa có mẫu V3', LOW_NET_RR:'R/R sau phí dưới 1,5',
+  LOW_SCORE:'Điểm dưới 70', OUTSIDE_TOP_5:'Ngoài Top 5', TOP_3_FULL:'Đủ 3 mã', CORRELATED:'Tương quan cao',
+  UNKNOWN_CORRELATION:'Chưa đo được tương quan', SPREAD_LIMIT:'Spread vượt giới hạn', STALE_TICK:'Tick thiếu hoặc cũ',
+  PRICE_MOVED:'Giá lệch quá 1 ATR', STALE_BARS:'Nến quá hạn', SHORT_HISTORY:'Thiếu lịch sử', NO_BARS:'Thiếu nến',
+  NO_MOVEMENT:'ATR bằng 0', NO_TICKS:'Nến thiếu tick', UNAVAILABLE:'Mã không khả dụng', CONTRACT_CHANGED:'Thông số hợp đồng thay đổi',
+  GAP_M15:'Thiếu nến M15', GAP_H1:'Thiếu nến H1', GAP_H4:'Thiếu nến H4', MISSING_COST:'Thiếu phí', MIN_VOLUME:'Khối lượng tối thiểu quá lớn'
+};
+function renderIntelligence(s) {
+  const diagnostics=Array.isArray(s?.diagnostics) ? s.diagnostics : [];
+  const reason=d=>scanReasons[d.reason] || d.reason;
+  const counts=new Map();
+  const rows=diagnostics.map(d=>{
+    const label=reason(d);
+    counts.set(label,(counts.get(label)||0)+1);
+    const frames=['H4','H1','M15'].map((tf,i)=>{
+      const age=d.ages?.[tf], trend=frameLabels[d[tf.toLowerCase()]]||'—';
+      if (!Number.isSafeInteger(age) || age<0) return trend;
+      return trend+' · '+Math.floor(age/60)+' phút'+(age>=[14400,3600,900][i]?' · quá hạn':'');
+    });
+    return [d.symbol,label,d.retry===true?'Có':d.retry===false?'Không':'—',...frames,d.setup||'—',
+      Number.isFinite(d.spread)?d.spread.toFixed(1):'—',Number.isFinite(d.rr)?d.rr.toFixed(4):'—',d.score??'—'];
+  });
+  $('shadow-intelligence').hidden=!rows.length;
+  $('shadow-summary').textContent=rows.length ? new Date(s.at).toLocaleString('vi-VN')+' · '+
+    [...counts].sort((a,b)=>b[1]-a[1]).map(([k,n])=>k+': '+n).join(' · ') : '';
+  const show=(id,head,data)=>{
+    const el=$(id), html=data.length ? table(head,data) : '';
+    if (el.innerHTML!==html) el.innerHTML=html;
+  };
+  const retried=diagnostics.filter(d=>d.retry===true);
+  $('shadow-freshness').textContent=diagnostics.some(d=>typeof d.retry==='boolean') ?
+    'Tuổi nến tính từ lúc đóng đến lúc quét. Đọc lại: '+retried.length+' mã · Hợp lệ sau đọc lại: '+retried.filter(d=>d.valid).length+'.' : '';
+  show('shadow-diagnostics',['Mã','Kết quả','Đọc lại','H4','H1','M15','Mẫu','Spread (điểm)','R/R ước tính','Điểm'],rows);
+  const replay=[], samples={1:[],4:[],8:[]};
+  const slip=Number($('replay-slip').value)||0;
+  $('replay-slip').onchange=()=>renderIntelligence(s);
+  for (const run of s?.replay||[]) for (const r of run.rows) {
+    replay.push([r.symbol,new Date(run.at).toLocaleString('vi-VN'),reason(r),r.side===1?'Tăng':'Giảm',...[1,4,8].map(h=>{
+      const x=r.outcomes[h];
+      if (!Number.isFinite(x)) return x===null?'Thiếu giá':'Chờ';
+      samples[h].push(x-slip);
+      return (x-slip).toFixed(2);
+    })]);
+  }
+  $('replay-stats').textContent=replay.length ? 'Trong các lượt hiển thị: '+[1,4,8].map(h=>{
+    const xs=samples[h];
+    return h+'h: '+(xs.length ? xs.filter(x=>x>0).length+'/'+xs.length+' dương, TB '+(xs.reduce((a,b)=>a+b,0)/xs.length).toFixed(2)+' bp' : 'chưa đủ giá');
+  }).join(' · ') : '';
+  $('shadow-replay-panel').hidden=!replay.length;
+  show('shadow-replay',['Mã','Ghi nhận','Lý do loại','Hướng','1h','4h','8h'],replay);
+}
 function renderShadow(s) {
+  renderIntelligence(s);
   const panel=$('shadow'), note=$('shadow-status'), output=$('shadow-rows');
   panel.hidden = !s;
   if (!s) { note.textContent=''; output.textContent=''; return; }
@@ -364,6 +433,11 @@ function renderShadow(s) {
     (s.status === 'WAIT' && Number.isInteger(s.attemptCount) ? ' · Số lượt quét đã lưu: '+s.attemptCount : '') +
     (s.status === 'WAIT' && s.lastAttempt && Number.isFinite(s.lastAttempt.at) && ['WATCH','HOLD','FAILED','NO_DATA'].includes(s.lastAttempt.status)
       ? ' · Lần gần nhất: '+new Date(s.lastAttempt.at).toLocaleString('vi-VN')+' · '+messages[s.lastAttempt.status] : '');
+  const f = s.funnel;
+  if (f && ['HOLD','WATCH','NO_DATA'].includes(s.status)) {
+    note.textContent += ' · Ngoài 5 mã chính: hợp lệ ' + f.extras + '/24 → đạt mẫu V3 và R/R ' + f.setup +
+      ' → đạt điểm ' + f.score + ' → danh sách rút gọn ' + f.shortlist + ' → hiển thị ' + f.shown;
+  }
   const rows=[];
   for (const run of Array.isArray(s.history) ? s.history : []) {
     if (!Array.isArray(run?.rows) || !Number.isFinite(run.at)) continue;
@@ -408,7 +482,45 @@ function renderCapital(c) {
   } else rows.push('Mốc +1R / +2R: chưa có vị thế khớp kế hoạch Desk.');
   node.textContent = rows.join('\\n');
 }
+function renderManual(s) {
+  const node=$('manual-advice');
+  node.replaceChildren(); node.hidden=true;
+  if (!s?.liveSession || s.scannerDemo || !s.positions?.some(p=>p.magic===0)) return;
+  const p=s.positions[0], a=s.manualAdvice, pct=s.capital?.riskPct;
+  node.hidden=false;
+  const riskLabel=n=>Number.isFinite(n) && n>=0
+    ? n.toFixed(2)+'% equity'+(n>1?' · Vượt ngưỡng 1%':'') : 'Chưa xác minh';
+  const info=document.createElement('p');
+  info.textContent='Lệnh tay · Desk không tự sửa lệnh hoặc lot. Tổng rủi ro đến SL: '+riskLabel(pct);
+  node.appendChild(info);
+  if (s.positions.length>1) {
+    const known=s.positions.every(r=>r.risk_known===true && Number.isFinite(r.risk_to_stop_account_currency) && r.risk_to_stop_account_currency>=0);
+    const total=known?s.positions.reduce((sum,r)=>sum+r.risk_to_stop_account_currency,0):null;
+    for (const r of s.positions) {
+      const share=Number.isFinite(pct) && Number.isFinite(total) && total>0
+        ? pct*(r.risk_to_stop_account_currency/total) : total===0 && pct===0 ? 0 : null;
+      const line=document.createElement('div');
+      line.textContent=r.symbol+' #'+r.ticket+' · '+r.volume+' lot · Rủi ro đến SL: '+riskLabel(share);
+      node.appendChild(line);
+    }
+    node.appendChild(document.createTextNode('Đang có nhiều vị thế. Chỉ hỗ trợ tư vấn SL khi còn đúng một vị thế thủ công đủ điều kiện.'));
+    return;
+  }
+  if (!a || a.ticket!==p.ticket || s.paused || s.emergencyStop) return;
+  const button=document.createElement('button');
+  button.textContent=a.selected?'Ngừng AI theo dõi':'Giao AI theo dõi · chỉ tư vấn SL';
+  button.onclick=async()=>{
+    if (!a.selected && !confirm('Cho AI đánh giá '+p.symbol+' #'+p.ticket+' theo M15 trong phiên này? Gửi hướng và các mức giá cho mô hình. Chỉ tư vấn siết SL, không tự sửa lệnh.')) return;
+    button.disabled=true;
+    try { await api('/api/manual-advice',{ticket:a.ticket,revision:a.revision,on:!a.selected}); }
+    catch { info.textContent='Không cập nhật được lựa chọn. Kiểm tra lại vị thế.'; }
+    poll();
+  };
+  node.appendChild(button);
+  if (a.selected) node.appendChild(document.createTextNode(' · '+a.message+' · Không tự thực hiện.'));
+}
 function disconnected() {
+  renderManual(null);
   renderCapital(null);
   renderShadow(null);
   renderUpdates(null);
@@ -454,6 +566,8 @@ async function poll() {
     state.signals = s.signals ?? state.signals; state.bridgeOk = s.mt5Ok;
     if (state.session && state.session !== s.liveSession) { location.reload(); return; }
     state.session = s.liveSession;
+    state.scannerDemo = !!state.session && s.scannerDemo === true;
+    $('shadow-title').textContent = state.scannerDemo ? 'Scanner V3 · Top 1 → Main + 8 · DEMO' : 'Market Scanner V3 · Chỉ theo dõi';
     renderCapital(state.session ? s.capital : null);
     renderShadow(state.session ? s.shadow : null);
     state.auto = s.autoTrade === true; state.tradingEnabled = s.tradingEnabled === true;
@@ -463,7 +577,7 @@ async function poll() {
     if (state.session) {
       $('mc-save').closest('section').hidden = true;
       $('auto-pm').hidden = !state.managementAvailable;
-      $('positions').querySelector('h2').textContent = 'Vị thế toàn tài khoản · LIVE';
+      $('positions').querySelector('h2').textContent = state.scannerDemo ? 'Vị thế DEMO · Không tự quản' : 'Vị thế toàn tài khoản · LIVE';
       const liveP = $('positions').querySelector('p');
       liveP.textContent = [s.liveStatus, s.limitStatus].filter(Boolean).join(' · ');
       const mgmtStatus = document.createElement("span");
@@ -475,6 +589,7 @@ async function poll() {
     }
     state.autoPm = s.autoPositionManagement === true; state.estop = s.emergencyStop === true;
     state.positions = s.positions ?? [];
+    renderManual(s);
     const w = s.worker;
     state.budgetBlocked = w?.usage?.limits?.maxRunsPerDay === 0;
     const logLines = (w?.events ?? []).join('\\n');
@@ -482,7 +597,7 @@ async function poll() {
     const age = Date.now() - Date.parse(w?.lastPollAt);
     const heartbeat = !Number.isFinite(age) ? 'Đang chờ' : age > (w.pollSeconds * 2 + 10) * 1000 ? 'Trễ nhịp' : 'Đang chạy';
     const spend = w?.usage?.cost;
-    $('worker').textContent = (state.session ? 'LIVE · Tiền thật · tối đa 1% / 1 vị thế · ' : 'Chỉ phân tích · Worker: ') + heartbeat + (w?.lastPollAt ? ' · ' + new Date(w.lastPollAt).toLocaleTimeString('vi-VN') : '')
+    $('worker').textContent = (state.scannerDemo ? 'DEMO · Chỉ Top 1 · tối đa 1% / 1 vị thế · ' : state.session ? 'LIVE · Tiền thật · tối đa 1% / 1 vị thế · ' : 'Chỉ phân tích · Worker: ') + heartbeat + (w?.lastPollAt ? ' · ' + new Date(w.lastPollAt).toLocaleTimeString('vi-VN') : '')
       + ' · API hôm nay (ước tính): ' + (Number.isFinite(spend) ? spend.toFixed(4) + ' ' + w.usage.limits.currency : 'chưa có giá');
     state.markets = s.markets;
     renderTeam(s.markets);
@@ -994,11 +1109,14 @@ function explainSignal(s) {
   let html=line('AI',status+' · Desk: '+s.final);
   if (ai?.conditions?.length) html+=line('Điều kiện AI nêu',ai.conditions.join(' • '));
   if (checks.length) {
-    const rejected=checks.filter(c=>c.status==='REJECTED');
-    html+='<details><summary>Kiểm tra sơ bộ: '+checks.length+' lượt · '+rejected.length+' bị từ chối'+' · '+checks.filter(c=>c.status==='UNVERIFIED').length+' chưa xác minh</summary>';
+    const summary=items=>items.length+' lượt · '+items.filter(c=>c.status==='REJECTED').length+' bị từ chối · '+items.filter(c=>c.status==='UNVERIFIED').length+' chưa xác minh';
+    const matched=checks.filter(c=>c.matches===true), trials=checks.filter(c=>c.matches!==true);
+    html+='<details><summary>Kiểm tra sơ bộ khớp: '+summary(matched)+
+      (trials.length?' | Thử nghiệm / chưa đối chiếu: '+summary(trials):'')+'</summary>';
     for (const c of checks) {
-      const label=(c.matches?'Trùng đề xuất và lượt Challenger':'Thử nghiệm / chưa đối chiếu')+' · lượt '+(c.run ?? '—')+' · '+(c.proposal || '—');
-      html+=line(label,c.side+' '+c.entry+' · SL '+c.stop+' · '+describe(c));
+      const label=(c.matches===true?'Trùng đề xuất và lượt Challenger':'Thử nghiệm / chưa đối chiếu')+' · lượt '+(c.run ?? '—')+' · '+(c.proposal || '—');
+      const kind=['MARKET','LIMIT'].includes(c.orderType)?c.orderType:'Chưa rõ loại';
+      html+=line(label,kind+' · '+c.side+' '+c.entry+' · SL '+c.stop+' · '+describe(c));
     }
     html+='</details>';
   } else html+=line('Kiểm tra sơ bộ','Không có kết quả ghi nhận');
@@ -1009,7 +1127,8 @@ function explainSignal(s) {
 }
 function fmtSignal(s) {
   const kv = (k, v) => '<span class="kv">' + k + ' <b>' + esc(v ?? "—") + '</b></span>';
-  const tp = s.ai && s.ai.take_profit && s.ai.take_profit.length ? s.ai.take_profit.join(", ") : null;
+  const tp = s.ai?.take_profit?.length ? s.ai.take_profit.join(", ") :
+    ['BUY','SELL'].includes(s.ai?.decision) && Array.isArray(s.ai.take_profit) ? 'Không đặt TP cố định' : null;
   const q = s.quality;
   const rr = Number.isFinite(q?.netR) ? q.netR : null;
   const label = s.ai?.status === 'CONDITIONAL' && s.displayStatus === 'BLOCKED' ? 'Chờ điều kiện · chặn thực thi' : s.displayStatus || s.final;
@@ -1098,7 +1217,7 @@ function render() {
           + '<span class="badge ' + esc(p.direction) + '">' + esc(p.direction) + '</span>'
           + '<b>' + esc(p.symbol) + ' #' + esc(p.ticket) + '</b>'
           + k("Vol", p.volume) + k("Vào", p.open_price) + k("Giờ", p.current_price)
-          + k("SL", p.stop_loss ?? "—") + k("TP", p.take_profit ?? "—")
+          + k("SL", p.stop_loss ?? "—") + k("TP", p.take_profit === null ? "Không đặt TP cố định" : p.take_profit ?? "—")
           + k("L/L thả nổi", p.floating_profit)
           + k("Đánh giá gần nhất", p.lastEvaluatedAt ? new Date(p.lastEvaluatedAt).toLocaleTimeString("vi-VN") : "chưa")
           + '</span></div>'
@@ -1128,6 +1247,99 @@ $("toggle").onclick = async () => {
 };
 
 let requesting = false;
+const holdLabels = {
+  EXPOSURE:'Chưa xác nhận không có vị thế ở cả đầu và cuối lượt',
+  DATA:'Dữ liệu chưa hợp lệ', INTERRUPTED:'Lượt phân tích bị gián đoạn', TEAM:'Chưa đủ đúng 8 báo cáo riêng biệt',
+  FORMAT:'Không đọc được quyết định cuối', ORDER_TYPE:'Loại lệnh thiếu hoặc không được phép',
+  TRADER:'Đề xuất không khớp Trader', CHALLENGER:'Chưa có phê duyệt khớp từ Risk Challenger',
+  PREFLIGHT:'Chưa xác minh được kiểm tra rủi ro sơ bộ', PRECHECK_REJECTED:'Kiểm tra sơ bộ từ chối đúng đề xuất này',
+  LEVELS:'SL/TP không phù hợp với hướng đề xuất', M15:'Nến M15 đóng chưa xác nhận điểm vào',
+  FEE:'Chưa xác nhận phí', SIZING:'Risk Engine từ chối khối lượng cuối', SIZING_UNAVAILABLE:'Không xác minh được khối lượng cuối',
+  CONDITIONAL:'Còn điều kiện vào lệnh', WATCHLIST:'Chỉ theo dõi, chưa có điểm vào được duyệt', AI_HOLD:'AI chọn HOLD, không đề xuất vào lệnh'
+};
+const patternLabels = {ALIGNED:'Ba khung cùng hướng', PULLBACK_CANDIDATE:'M15 ngược H4 và H1, có thể là nhịp hồi',
+  REVERSAL_CANDIDATE:'H1 và M15 ngược H4, chưa xác nhận đảo chiều', H1_CONFLICT:'H1 ngược H4 và M15',
+  MISSING:'Thiếu dữ liệu đồng bộ', MIXED:'Chưa đủ ba xu hướng để phân loại'};
+function renderObservation(status, m) {
+  if (!m.result || m.running || m.failed) return;
+  const line = text => { status.appendChild(document.createElement('small')).textContent = text; };
+  if (m.result.final === 'HOLD' && holdLabels[m.holdStage] && !m.result.dataReason)
+    line('Lượt vừa rồi: ' + holdLabels[m.holdStage]);
+  const e = m.holdEvidence;
+  const reasons = {TREND_CONFLICT:'Xung đột xu hướng',WAIT_SETUP:'Chờ mẫu giá',WAIT_CONFIRMATION:'Chờ xác nhận',
+    LOW_NET_RR:'R/R thấp',HIGH_COST:'Chi phí cao',UNCERTAIN:'Chưa đủ chắc chắn',EXPOSURE_UNKNOWN:'Chưa rõ vị thế',
+    RISK_UNVERIFIED:'Chưa xác minh rủi ro',DATA_GAP:'Khoảng trống dữ liệu',
+    BREAK_ABOVE:'Chờ nến đóng trên kháng cự',BREAK_BELOW:'Chờ nến đóng dưới hỗ trợ',
+    RETEST_REQUIRED:'Cần kiểm tra lại vùng giá',NO_STRUCTURE:'Chưa có cấu trúc giá rõ ràng',
+    NO_LEVEL:'Chưa có vùng đặt LIMIT độc lập',OUTSIDE_BOUNDS:'Giá vào ngoài khoảng cho phép',
+    NO_STOP:'Chưa xác định được SL theo cấu trúc'};
+  const waits = {M15_CLOSE_ABOVE:'M15 đóng trên ngưỡng',M15_CLOSE_BELOW:'M15 đóng dưới ngưỡng',RETEST:'kiểm tra lại vùng giá',
+    SETUP:'mẫu giá',TREND_ALIGNMENT:'xu hướng đồng thuận',CONFIRMATION:'xác nhận',RISK_VERIFICATION:'xác minh rủi ro',OTHER:'điều kiện khác'};
+  const exposure = {FLAT:'không có vị thế',OCCUPIED:'đã có vị thế',UNKNOWN:'chưa xác minh'};
+  const time = stamp => Number.isFinite(Date.parse(stamp)) ? new Date(stamp).toLocaleTimeString('vi-VN',{hour:'2-digit',minute:'2-digit'}) : '—';
+  if (e && m.result.final === 'HOLD') {
+    line('V3.5 · Chẩn đoán HOLD' + (exposure[e.exposure] ? ' · Đầu lượt: '+exposure[e.exposure]+' (không phải phê duyệt)' : ''));
+    if (e.main==='HOLD' && ('marketReason' in e || 'limitReason' in e)) {
+      const market=reasons[e.marketReason], limit=reasons[e.limitReason];
+      line('MARKET: '+(market||'Thiếu lý do')+' · LIMIT: '+(limit||'Thiếu lý do'));
+      if (!market || !limit) line('So sánh chưa đủ · vẫn giữ HOLD');
+    }
+    if (waits[e.wait]) line('Đang chờ: '+waits[e.wait]+' · chỉ theo dõi');
+    const votes=roles.slice(0,6).filter(([id])=>e.opinions?.[id]).map(([id,label])=>label+': '+e.opinions[id]);
+    line('Main: '+(e.main||'—')+(e.main==='HOLD'?' · '+(reasons[e.reason]||'Không có lý do có cấu trúc'):'')+
+      ' · Trader: '+(e.trader||'không rõ')+' · Challenger: '+(e.main==='HOLD' ? 'không có đề xuất để duyệt từ Main' : e.challenger?'duyệt đúng mã đề xuất':'chưa có phê duyệt khớp'));
+    line('Quan điểm ghi rõ ('+votes.length+'/6): '+(votes.join(' · ')||'không có nhãn; không suy đoán từ vai trò'));
+    if (e.trials) line('Thử nghiệm / chưa đối chiếu: '+e.trials+' · từ chối: '+e.trialRejected+
+      ' · không phải kết quả của đề xuất cuối');
+    line('Kiểm tra sơ bộ khớp: '+e.matching+' · từ chối: '+e.rejected+' · Khối lượng cuối: '+
+      (e.finalCheck==='NOT_CHECKED'?'chưa kiểm tra':e.finalCheck));
+  }
+  const o=m.opportunity;
+  if (o?.plan) {
+    const labels={WAIT_CLOSE:'Chờ đóng nến',WAIT_RETEST:'Chờ kiểm tra lại vùng',CONFIRMED:'Đã xác nhận điều kiện',
+      INVALIDATED:'Đã vô hiệu',EXPIRED:'Hết hạn',GAP:'Thiếu nến liên tiếp',REVIEWED:'Đã yêu cầu đánh giá lại',WITHDRAWN:'Đã rút kế hoạch'};
+    const p=o.plan;
+    line('Theo dõi M15 · '+(labels[o.phase]||'—')+' · không phải lệnh');
+    line(p.side+' · vùng '+p.low+'–'+p.high+' · đóng '+(p.side==='BUY'?'trên '+p.high:'dưới '+p.low)+
+      (p.retest?' rồi kiểm tra lại':'')+' · vô hiệu khi chạm '+p.invalidation+' · hết hạn '+time(new Date(o.expires).toISOString()));
+    if (o.previous) line('Vùng trước: '+o.previous.low+'–'+o.previous.high);
+    if (o.change) line('Thay đổi: '+o.change);
+    if (Number.isFinite(o.lastClose)) line('Mốc M15 đã xử lý: '+time(new Date(o.lastClose).toISOString()));
+    if (o.issue === 'NO_DATA') line(['WAIT_CLOSE','WAIT_RETEST'].includes(o.phase)
+      ? 'Chưa xác nhận được nến M15 · NO_DATA' : 'Lỗi trước khi ngừng theo dõi: NO_DATA');
+    else if (o.issue) line('Theo dõi: '+o.issue);
+  }
+  if (m.m15Checks?.length) {
+    const causes = {FUTURE:'Thời gian mẫu đi trước đồng hồ Desk', STALE:'Dữ liệu cũ', MISSING:'Thiếu hoặc lệch mốc nến',
+      FORMAT:'Dữ liệu sai định dạng', QUALITY:'Không đạt kiểm tra chất lượng', WRONG_SERIES:'Sai mã hoặc khung thời gian',
+      TIMEOUT:'Quá thời gian đọc nến', READ_ERROR:'Không đọc được nến', GAP:'Bỏ lỡ một hoặc nhiều nến'};
+    line('Lịch sử kiểm tra M15 · tối đa 3 lần gần nhất gặp lỗi');
+    for (const check of m.m15Checks.slice(0,3)) {
+      line(time(new Date(check.at).toISOString())+' · nến '+time(new Date(check.slot).toISOString())+' · '+
+        (causes[check.reason]||'Chưa rõ nguyên nhân')+(Number.isFinite(check.leadMs)?' '+check.leadMs+' ms':'')+
+        (check.recovered?' · đã nhận lại nến':''));
+    }
+  }
+  if (m.holdHistory?.length > 1) {
+    line('HOLD gần nhất trong phiên (kể cả lượt trùng):');
+    for (const h of m.holdHistory.slice(0,3)) {
+      line(time(h.at)+' · H1 '+time(h.h1)+(h.duplicate?' · trùng':'')+' · '+
+        (h.stage==='AI_HOLD' && reasons[h.reason] || holdLabels[h.stage] || '—') + (waits[h.wait]?' · chờ '+waits[h.wait]:''));
+    }
+  }
+  const s = m.frameShadow;
+  if (m.dataIssue || !s?.frames || !s.counts || !patternLabels[s.pattern]) return;
+  const gaps = ['H4','H1','M15'].filter(tf=>s.gaps?.[tf]>0).map(tf=>tf+': '+s.gaps[tf]+' ('+
+    (s.gapHints?.[tf]==='SESSION_POSSIBLE'?'khớp lịch nghỉ tham chiếu, chưa xác nhận từ broker':
+      s.gapHints?.[tf]==='WEEKEND_POSSIBLE'?'có thể nghỉ cuối tuần':s.gapHints?.[tf]==='UNEXPLAINED'?'chưa rõ nguyên nhân':'chưa đủ mốc nến')+')');
+  if (gaps.length) line('Khoảng trống nến · '+gaps.join(' · ')+' · không tự bỏ qua');
+  const states = ['H4','H1','M15'].map(tf => tf + ' ' + (frameLabels[s.frames[tf]] || '—'));
+  line('Chỉ quan sát · ' + states.join(' · ') + ' — ' + patternLabels[s.pattern]);
+  if (s.counterTrend) line('Đề xuất ' + s.counterTrend + ' ngược cả H4 và H1.');
+  const c = s.counts;
+  line('Từ khi mở Desk: ' + c.total + ' lượt · có thể hồi ' + (c.PULLBACK_CANDIDATE || 0) +
+    ' · có thể đảo chiều ' + (c.REVERSAL_CANDIDATE || 0) + ' · đề xuất ngược hai khung lớn ' + (c.counterTrend || 0));
+}
 function renderMarkets() {
   const rows = state.markets;
   const active = rows.filter((m) => m.running).length;
@@ -1148,7 +1360,7 @@ function renderMarkets() {
   $("analysis-note").textContent = state.budgetBlocked ? "Chỉ theo dõi dữ liệu. AI đang khóa vì chưa có ngân sách cho chu kỳ."
     : state.paused ? "Desk đang tạm dừng. Bấm Tiếp tục để phân tích."
     : state.auto && state.tradingEnabled && !state.estop
-      ? "⚠ Tự động đặt lệnh đang bật. Mỗi mã có thể tạo lệnh thật."
+      ? state.scannerDemo ? 'Auto DEMO chỉ áp dụng cho Top 1 mới. Năm mã chính chỉ phân tích.' : "⚠ Tự động đặt lệnh đang bật. Mỗi mã có thể tạo lệnh thật."
       : "Desk kiểm tra đủ H4/H1/M15 trước khi gọi AI cho từng mã.";
   const list = $("market-list");
   if (!rows.length) { list.textContent = "Chưa lấy được danh sách mã."; return; }
@@ -1203,6 +1415,7 @@ function renderMarkets() {
       result.appendChild(document.createElement("small")).textContent = new Date(m.result.at).toLocaleTimeString("vi-VN")
         + (m.result.duplicate ? " · Trùng, không gửi lại" : "");
     }
+    renderObservation(status, m);
     button.disabled = locked || m.running || !!m.dataIssue;
     button.setAttribute("aria-label", "Phân tích " + m.symbol);
     button.onclick = () => requestAnalysis({ symbol: m.symbol });
@@ -1211,7 +1424,7 @@ function renderMarkets() {
 
 async function requestAnalysis(target) {
   if (!connected || requesting || state.paused || state.budgetBlocked) return;
-  if (state.tradingEnabled && state.auto && !state.estop &&
+  if (!state.scannerDemo && state.tradingEnabled && state.auto && !state.estop &&
       !confirm("Tự động đặt lệnh đang bật. Phân tích " + (target.symbol || "tất cả mã sẵn sàng") + " có thể tạo lệnh thật. Tiếp tục?")) return;
   requesting = true;
   renderMarkets();
@@ -1231,8 +1444,8 @@ $("analyze-now").onclick = () => requestAnalysis({ all: true });
 
 $("auto").onclick = async () => {
   const next = !state.auto;
-  const msg = next
-    ? "BẬT giao dịch TIỀN THẬT? Tín hiệu mới đủ 8/8, SL/TP và kiểm tra rủi ro sẽ được gửi không hỏi lại. Tối đa 1 vị thế hoặc 1 lệnh chờ, rủi ro ước tính ≤ 1%." + (state.liveLimits ? " Bao gồm cả MARKET và LIMIT thật. LIMIT có thể khớp trong 60 phút dù Desk đã dừng hoặc Auto đã tắt." : "")
+  const msg = next && state.scannerDemo ? 'BẬT Auto DEMO cho Top 1 mới? Chỉ MARKET sau 5 HOLD, Main + 8 và Risk Engine. Tối đa 1% / 1 vị thế. Không tự quản vị thế.' : next
+    ? "BẬT giao dịch TIỀN THẬT? Tín hiệu mới đủ 8/8, có SL và qua kiểm tra rủi ro sẽ được gửi không hỏi lại. TP tùy chọn: nếu không đặt TP, broker không tự chốt ở mức lợi nhuận cố định. Tối đa 1 vị thế hoặc 1 lệnh chờ, rủi ro ước tính ≤ 1%." + (state.liveLimits ? " Bao gồm cả MARKET và LIMIT thật. LIMIT có thể khớp trong 60 phút dù Desk đã dừng hoặc Auto đã tắt." : "")
     : "Tắt Auto? Không gửi lệnh mới, không hủy lệnh đã gửi hoặc đóng vị thế.";
   if (!confirm(msg)) return;
   try { await api("/api/auto-trade", { auto: next }); } catch (e) { alert("Lỗi: " + e.message); }
@@ -1253,7 +1466,7 @@ $("estop").onclick = async () => {
 $("auto-pm").onclick = async () => {
   const next = !state.autoPm;
   const msg = next
-    ? "BẬT AI tự quản vị thế trên tài khoản THẬT? Desk sẽ TỰ THỰC HIỆN trên vị thế đang mở: đặt/sửa TP thật cả hai chiều, siết SL, chốt 50% một lần khi đạt ≥ 1R nếu hợp lệ, và đóng toàn bộ kể cả khi đang lỗ. Chỉ áp dụng khi vị thế có kế hoạch quản lý. Hoạt động độc lập với Tự động đặt lệnh. Không thể hoàn tác." + (state.liveLimits ? " AI cũng có thể hủy sớm lệnh LIMIT chưa khớp của Desk." : "")
+    ? "BẬT AI tự quản vị thế trên tài khoản THẬT? Desk sẽ TỰ THỰC HIỆN trên vị thế đang mở: điều chỉnh TP nếu đã có, siết SL, chốt 50% một lần khi đạt ≥ 1R nếu hợp lệ, và đóng toàn bộ kể cả khi đang lỗ. Chỉ áp dụng khi vị thế có kế hoạch quản lý. Hoạt động độc lập với Tự động đặt lệnh. Không thể hoàn tác." + (state.liveLimits ? " AI cũng có thể hủy sớm lệnh LIMIT chưa khớp của Desk." : "")
     : "Tắt AI tự quản vị thế? Thao tác tự động tiếp theo sẽ dừng; thao tác đã thực hiện không thể hoàn tác.";
   if (!confirm(msg)) return;
   try { await api("/api/position-mgmt", { on: next }); } catch (e) { alert("Lỗi: " + e.message); }
@@ -1418,7 +1631,9 @@ export type WebDeps = {
   runner: ForexDeskRunner;
   worker?: () => { lastPollAt: string | null; pollSeconds: number; usage: unknown; events: string[] };
   queue: Pick<OrderQueue, "snapshot" | "dismiss" | "clear">;
-  live?: { session: string; status(): string; blocked(): boolean; managementStatus?(): string; limitStatus?(): string; liveLimits?: boolean;
+  live?: { session: string; scannerDemo?: true; status(): string; blocked(): boolean; managementStatus?(): string; limitStatus?(): string; liveLimits?: boolean;
+    manual?: { view(): {ticket:number;revision:number;selected:boolean;message:string} | null;
+      action(ticket:number, revision:number, on:boolean):boolean; stop():void };
     capital?(): Record<string, unknown> | null;
     shadow?(): Record<string, unknown> | null;
     updates?: { page(): string; status(): Record<string, unknown>; action(kind: string, revision: number): boolean };
@@ -1483,7 +1698,7 @@ async function handle(
     const host = req.headers.host;
     if (!host || !["127.0.0.1:8795", "localhost:8795"].includes(host) || (req.method === "POST" &&
         (req.headers.origin !== `http://${host}` || req.headers["x-desk-session"] !== deps.live.session ||
-         !["/api/auto-trade", "/api/emergency-stop", "/api/toggle", "/api/analyze-now", "/api/position-mgmt", "/api/full-model", "/api/full-model/refresh", "/api/updates", "/api/release"].includes(url.pathname)))) {
+         !["/api/auto-trade", "/api/emergency-stop", "/api/toggle", "/api/analyze-now", "/api/position-mgmt", "/api/manual-advice", "/api/full-model", "/api/full-model/refresh", "/api/updates", "/api/release"].includes(url.pathname)))) {
       res.writeHead(403).end("Local live Desk session required");
       return;
     }
@@ -1548,7 +1763,9 @@ async function handle(
       uiOnlyRoutes: deps.uiOnlyRoutes,
       liveSession: deps.live?.session, liveStatus: deps.live?.status(), limitStatus: deps.live?.limitStatus?.(),
       liveLimits: deps.live?.liveLimits === true,
+      scannerDemo: deps.live?.scannerDemo === true,
       fullModel: deps.live?.fullModel?.status(),
+      manualAdvice: deps.live?.manual?.view() ?? null,
       managementAvailable: !!deps.live?.managementStatus,
       managementStatus: deps.live?.managementStatus?.(),
       capital: deps.live?.capital?.() ?? null,
@@ -1577,10 +1794,25 @@ async function handle(
     res.writeHead(200, { "content-type": "application/json; charset=utf-8" }).end(JSON.stringify(state));
     return;
   }
+  if (req.method === 'POST' && url.pathname === '/api/manual-advice') {
+    const adviser = deps.live?.manual;
+    if (!adviser || deps.live?.scannerDemo) { res.writeHead(403).end(); return; }
+    const body = await readBody(req).catch(() => null) as {ticket:number;revision:number;on:boolean} | null;
+    if (!body || Object.keys(body).length !== 3 || !Number.isSafeInteger(body.ticket) || body.ticket <= 0 ||
+        !Number.isSafeInteger(body.revision) || body.revision < 0 || typeof body.on !== 'boolean') {
+      res.writeHead(400).end(); return;
+    }
+    if ((body.on && (deps.runner.paused || deps.controller.snapshot().emergencyStop || deps.live?.blocked())) ||
+        !adviser.action(body.ticket,body.revision,body.on)) {
+      res.writeHead(409).end('Vị thế hoặc quyền đã thay đổi.'); return;
+    }
+    res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({on:body.on})); return;
+  }
   if (req.method === "POST" && url.pathname === "/api/toggle") {
     const body = (await readBody(req)) as { paused?: boolean };
     if (typeof body?.paused !== 'boolean') { res.writeHead(400).end(); return; }
     if (deps.live && body.paused) {
+      deps.live.manual?.stop();
       deps.controller.setAutoEntry(false);
       deps.controller.setAutoPositionManagement(false);
     }
@@ -1642,6 +1874,7 @@ async function handle(
       res.writeHead(400).end("Explicit emergency stop state required");
       return;
     }
+    if (body.stop) deps.live?.manual?.stop();
     const active = deps.controller.setEmergencyStop(body.stop);
     if (active) deps.queue.clear();
     log(`web: EMERGENCY STOP ${active ? "ACTIVE — all execution locked" : "cleared"}`);

@@ -38,10 +38,20 @@ export function createDeskEventFormatter(now = Date.now) {
   };
 }
 
+// Persist a fixed projection only, never raw evidence, account state or model text.
+function holdTrace(trace) {
+  if (!trace || !Number.isFinite(Date.parse(trace.h1))) return undefined;
+  const code = value => typeof value === 'string' && /^(?:[A-Z_]{2,32}|M15_CLOSE_ABOVE|M15_CLOSE_BELOW|M15)$/.test(value) ? value : null;
+  return {h1:new Date(trace.h1).toISOString(),stage:code(trace.stage),reason:code(trace.reason),wait:code(trace.wait)};
+}
 export function formatDeskEvent(event) {
   const symbol = event.symbol ?? '';
   switch (event.type) {
     case 'poll': return null;
+    case 'duplicate-suppressed': {
+      const trace = holdTrace(event.holdTrace);
+      return `${event.type} ${symbol}` + (trace ? ' '+JSON.stringify(trace) : '');
+    }
     case 'signal': {
       const s = event.signal;
       const head = `${s.symbol} ${s.cycle_id} ${s.displayStatus} ${s.agentsConsulted.length}/8`;
@@ -50,7 +60,7 @@ export function formatDeskEvent(event) {
       const summary = c => ({status:c.status, checks:c.reasons.map(r=>/\(([a-z_]+)\)$/.exec(r)?.[1] ?? 'unknown')});
       return head+' '+JSON.stringify({ai:s.ai?.status ?? s.ai?.decision,plan:s.proposal_id,order:s.ai?.order_type,
         side:s.ai?.decision,entry:s.ai?.entry,stop:s.ai?.stop_loss,final:s.final,check:summary(s.finalCheck),
-        execution:s.execution,recheck:s.entryCheck && summary(s.entryCheck),
+        execution:s.execution,hold:holdTrace(event.holdTrace),recheck:s.entryCheck && summary(s.entryCheck),
         attempts:s.prechecks?.map(c=>({run:c.run,plan:c.proposal,side:c.side,entry:c.entry,stop:c.stop,matches:c.matches,...summary(c)}))});
     }
     case 'data-hold': return `data-hold ${symbol} ${[...new Set(event.reasons.map(dataCategory))].join(',')}`;

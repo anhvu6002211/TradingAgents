@@ -6,8 +6,8 @@ delete process.env.DESK_LAUNCH_ID;
 delete process.env.DESK_RESTART_FROM;
 if(!/^[a-f0-9]{32}$/.test(nonce??'') || process.argv.slice(2).join(' ')!=='--live') throw Error('Use the Desk launcher');
 const store=releaseStore();
-const startup=store.open(previous);
+const startup=store.open(previous,Date.now(),true);
 loadBundle(startup.bundle);
-export const boot={store,current:startup.bundle.id,commit:startup.commit,restarted:!!previous,
+export const boot={store,current:startup.bundle.id,commit:startup.commit,restarted:!!previous || startup.changing,
   handoff:({kind,id})=>store.handoff(nonce,startup.bundle.id,kind,id)};
 // Preloaded by Node --import before linking the application graph.

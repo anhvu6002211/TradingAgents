@@ -3,8 +3,9 @@ import {execFile} from 'node:child_process';
 import {readFileSync, renameSync, writeFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {tradingSymbols} from './deepseek-profile.mjs';
+import {observations, observationsView} from './desk-intelligence.mjs';
 
-const roster = 'AUDCADc,AUDCHFc,AUDJPYc,AUDNZDc,AUDUSDc,BTCUSDc,CADJPYc,CHFJPYc,ETHUSDc,EURAUDc,EURCADc,EURCHFc,EURGBPc,EURJPYc,EURNZDc,EURUSDc,GBPAUDc,GBPCADc,GBPCHFc,GBPJPYc,GBPNZDc,GBPUSDc,NZDJPYc,NZDUSDc,USDCADc,USDCHFc,USDJPYc,XAGUSDc,XAUUSDc';
+export const roster = 'AUDCADc,AUDCHFc,AUDJPYc,AUDNZDc,AUDUSDc,BTCUSDc,CADJPYc,CHFJPYc,ETHUSDc,EURAUDc,EURCADc,EURCHFc,EURGBPc,EURJPYc,EURNZDc,EURUSDc,GBPAUDc,GBPCADc,GBPCHFc,GBPJPYc,GBPNZDc,GBPUSDc,NZDJPYc,NZDUSDc,USDCADc,USDCHFc,USDJPYc,XAGUSDc,XAUUSDc';
 const extras = new Set(roster.split(',').filter(s=>!tradingSymbols.includes(s)));
 const HOUR=3600000, horizons=[1,4,8];
 const hour = now => Math.floor(now/HOUR)*HOUR;
@@ -46,9 +47,10 @@ export function readerEnv(env) {
   return child;
 }
 
-function observe(request, signal) {
+function observe(request, signal, detailed=false, recovery=false) {
   return new Promise((ok,fail)=>{
-    const child=execFile(process.env.MT5_PYTHON,['-IB',resolve('mt5-bridge/scanner_shadow.py'),'--shadow-readonly'],
+    const worker=!detailed?'mt5-bridge/scanner_shadow.py':recovery?'mt5-bridge/scanner_recovery.py':'mt5-bridge/scanner_intelligence.py';
+    const child=execFile(process.env.MT5_PYTHON,['-IB',resolve(worker),'--shadow-readonly'],
       {windowsHide:true,env:readerEnv(process.env),timeout:20000,maxBuffer:32768,signal}, (error,out)=>{
         if(error) return fail(error);
         try { ok(JSON.parse(out)); } catch { fail(Error('format')); }
@@ -64,13 +66,31 @@ function validRows(rows) {
       Number.isInteger(r.score) && r.score>=70 && r.score<=100 && Number.isFinite(r.rr) && r.rr>=1.5);
 }
 
-export function shadowScanner({file,allowed,markets,now=Date.now,read=observe,settings}) {
+// Counts only. An absent/old/invalid breakdown must never affect V3 selection or journal loading.
+function funnel(raw, valid, shown) {
+  if (!raw) return undefined;
+  const {extras: available, setup, score, shortlist} = raw;
+  const counts = [available, setup, score, shortlist, shown];
+  if (!counts.every((n,i) => Number.isInteger(n) && n >= 0 && (!i || n <= counts[i-1])) ||
+      available > Math.min(extras.size, valid) || available < valid - tradingSymbols.length || shortlist > 3) return undefined;
+  return {extras:available, setup, score, shortlist, shown};
+}
+
+export function shadowScanner({file,allowed,markets,now=Date.now,read=observe,settings,onTop,intelligence=false,recovery=false}) {
+  const detailed=intelligence===true && !onTop;
+  const names=roster.split(',');
+  function tracked(run) {
+    return detailed && run.diagnostics ? run.rows.concat(run.diagnostics.filter(r=>r.outcomes)) : run.rows;
+  }
   let runs=[], busy, stopped=false, broken=false, error=false;
   try {
     const saved=JSON.parse(readFileSync(file,'utf8'));
     if (!Array.isArray(saved) || saved.length>720 || !saved.every((r,i)=>Number.isSafeInteger(r.at) &&
         (!i || hour(r.at)>hour(saved[i-1].at)) && validRows(r.rows) && r.rows.every(row=>
           row.outcomes && horizons.every(h=>row.outcomes[h]==null || Number.isFinite(row.outcomes[h]))))) throw Error('journal');
+    if (detailed) for (const run of saved) {
+      run.diagnostics=observations(run.diagnostics,names,extras,run);
+    }
     runs=saved;
   } catch(e) { broken=e.code!=='ENOENT'; }
   function save() {
@@ -82,7 +102,7 @@ export function shadowScanner({file,allowed,markets,now=Date.now,read=observe,se
   function enabled(){ return !stopped && !broken && allowed(); }
   function settle(at, quotes) {
     let changed=false;
-    for (const run of runs) for (const r of run.rows) for (const h of horizons) {
+    for (const run of runs) for (const r of tracked(run)) for (const h of horizons) {
       const target=run.at+h*HOUR;
       if (h in r.outcomes || target>at) continue;
       const q=quotes[r.symbol];
@@ -104,7 +124,7 @@ export function shadowScanner({file,allowed,markets,now=Date.now,read=observe,se
       if (settle(start,{})) save();
       if (broken) return;
       const due=new Set();
-      for (const run of runs.slice(-9)) for (const r of run.rows) {
+      for (const run of runs.slice(-9)) for (const r of tracked(run)) {
         if (horizons.some(h=>!(h in r.outcomes) && run.at+h*HOUR<=start)) due.add(r.symbol);
       }
       const scan=(!last || hour(last.at)<hour(start)) && allHold(markets(),start);
@@ -117,7 +137,7 @@ export function shadowScanner({file,allowed,markets,now=Date.now,read=observe,se
         if (broken) return;
       }
       busy=new AbortController();
-      const result=await read({scan,quotes:[...due]},busy.signal);
+      const result=await read({scan,quotes:[...due]},busy.signal,detailed,detailed && recovery===true);
       const end=now();
       if (!enabled() || busy.signal.aborted || end<start || end-start>30000 ||
           !Number.isSafeInteger(result.at) || result.at<start-1000 || result.at>end || !result.quotes) return;
@@ -128,9 +148,20 @@ export function shadowScanner({file,allowed,markets,now=Date.now,read=observe,se
         const selected=rules ? result.rows.filter(r=>r.score>=rules.minScore && r.rr>=rules.minRewardRisk)
           .slice(0,rules.maxCandidates) : result.rows;
         const rows=selected.map(({symbol,side,score,rr,entry,fee})=>({symbol,side,score,rr,entry,fee,outcomes:{}}));
-        runs[runs.length-1]={at:Math.max(start,result.at),valid:result.valid,rows,status:rows.length?'WATCH':result.valid?'HOLD':'NO_DATA'};
+        const counts = result.funnel?.shortlist === result.rows.length && funnel(result.funnel,result.valid,rows.length);
+        const run={at:Math.max(start,result.at),valid:result.valid,rows,status:rows.length?'WATCH':result.valid?'HOLD':'NO_DATA',
+          ...(counts ? {funnel:counts} : {})};
+        if (detailed) run.diagnostics=observations(result.diagnostics,names,extras,run,result.rows);
+        runs[runs.length-1]=run;
       }
       if (changed || scan) save();
+      // Only a freshly validated result, never journal replay or a 1/4/8h update.
+      // No callback is supplied by the REAL profile. Do not pass prices or sizing.
+      const fresh = scan && runs.at(-1);
+      if (onTop && fresh?.status === 'WATCH' && enabled() && !busy.signal.aborted) {
+        const {symbol,side}=fresh.rows[0];
+        onTop({symbol,side,at:fresh.at});
+      }
       error=false;
     } catch { error=true; } finally { busy=undefined; }
   }
@@ -143,7 +174,10 @@ export function shadowScanner({file,allowed,markets,now=Date.now,read=observe,se
         rows:run.rows.map(({symbol,side,score,rr,outcomes})=>({symbol,side,score,rr,outcomes:Object.fromEntries(
           horizons.filter(h=>h in outcomes).map(h=>[h,outcomes[h]]))}))}));
       // Candidate history omits empty scans; report retained attempts separately.
+      const counts=current && ['HOLD','WATCH','NO_DATA'].includes(status) && funnel(last.funnel,last.valid,last.rows.length);
       return {status,at:current?last.at:null,valid:current?last.valid:null,history,
+        ...(counts ? {funnel:counts} : {}),
+        ...(detailed ? observationsView(runs,counts?last:null,settings?.().historyLimit ?? 10) : {}),
         attemptCount:runs.length,lastAttempt:last?{at:last.at,status:busy && current?'READING':last.status}:null,
         ...(status==='WAIT'?{waiting:waitingFor(markets(),at)}:{})};
     } catch { return {status:'ERROR'}; }

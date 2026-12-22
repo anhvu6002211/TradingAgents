@@ -42,7 +42,7 @@ export const proposalInstructions = [
 
 /** JSON.parse keeps the last duplicate. Scan string tokens first, decoding escapes in
  * keys and keeping a separate key set for each object. JSON.parse checks the grammar. */
-function uniqueJson(text: string): unknown {
+export function uniqueJson(text: string): unknown {
   const objects: Set<string>[] = [];
   for (const token of text.matchAll(/"(?:[^"\\]|\\.)*"|[{}]/g)) {
     const value = token[0];

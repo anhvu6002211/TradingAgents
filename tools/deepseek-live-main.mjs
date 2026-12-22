@@ -10,15 +10,16 @@ import { Mt5McpClient } from '../.forex-desk/deepseek-live-build/forex/mt5-mcp-c
 import { deskPage, startWebServer } from '../.forex-desk/deepseek-live-build/forex/web.js';
 import { deskUpdates } from './desk-updates.mjs';
 import { boot } from './desk-bootstrap.mjs';
-import { releaseQueue, updateGate as checkUpdateGate } from './desk-release.mjs';
+import { finishHandoff, releaseQueue, updateGate as checkUpdateGate } from './desk-release.mjs';
 import { openAICompatibleClient } from '../.forex-desk/deepseek-live-build/models/openai-compatible.js';
 import { fullDesk, livePort, deskAnalyzer } from './deepseek-live.mjs';
 import { fullModelGate, fullModelPool, modelPositionGuard, vilaoModelIds } from './desk-full-model.mjs';
-import { management, positionJournal } from './deepseek-management.mjs';
+import { management, manualReview, positionJournal } from './deepseek-management.mjs';
 import { limitPort } from './deepseek-limit-port.mjs';
 import { limitReviewer } from './deepseek-limits.mjs';
 import { capitalDisplay } from './desk-capital.mjs';
 import { shadowScanner } from './desk-scanner.mjs';
+import { positionState } from './desk-hold.mjs';
 const capital = capitalDisplay();
 
 
@@ -107,7 +108,12 @@ function limitStatus() {
     : 'LIMIT thật 60 phút · Đặt: Auto Trading · Hủy sớm: quản lý vị thế';
 }
 const client = fullModel.client; // Each analysis captures one concrete client before its first await.
+// Reuse validated polls only. Never expose a position record to the model.
+let positionReadAt = 0;
 const desk = fullDesk({client, controller, ...profile, mt5, budget, limitOrders,
+  exposureReader: () => positionState({positions, checked:modelPositions.checked(positionReadAt),
+    locked:!!(!checked || stopping || writing || uncertain || controller.snapshot().emergencyStop ||
+      existsSync(lock) || limits?.pending() || existsSync(limitFile))}),
   submitLimit:limits ? (order,authorized,plan)=>send(order,()=>positions.length===0 && authorized(),plan,limits.place) : undefined,
   submit(order,authorized,plan) {
     broker = '';
@@ -132,6 +138,15 @@ let starting=true, restart=null, interrupted=false;
 if (boot.restarted) runner.paused=true;
 const manager = management({controller,mt5,budget,journal,send,log,analyze:deskAnalyzer(client,symbols),
   blocked:()=>blocked() || runner.paused, onUncertain:()=>{ uncertain=true; }});
+// One explicit selection per session. No entry, management port or journal is passed.
+const manual = deskPage.includes('id="manual-advice"') ? manualReview({
+  symbols, mt5, budget, analyze:deskAnalyzer(client,symbols),
+  blocked:()=>{
+    const read=modelPositions.checked(positionReadAt), age=Date.now()-read;
+    return starting || blocked() || runner.paused || controller.snapshot().emergencyStop ||
+      writing || !!limits?.pending() || existsSync(limitFile) || !read || age<0 || age>25000;
+  },
+}) : undefined;
 let reviewTask;
 const reviewBlocked = () => blocked() || runner.paused || positions.length !== 0;
 const reviewer = limits && limitReviewer({mode:'LIVE',controller,mt5,budget,blocked:reviewBlocked,
@@ -158,6 +173,7 @@ async function syncLimit() {
   }
 }
 function disarm() {
+  manual?.stop();
   manager.stop();
   controller.setAutoPositionManagement(false);
   controller.setAutoEntry(false);
@@ -165,7 +181,7 @@ function disarm() {
 // Apply only presentation and shadow filter settings. Check hard locks before queueable work.
 function updateGate() {
   return checkUpdateGate({flags:controller.snapshot(),checked:modelPositions.checked(checked),positions,
-    locked:!!(stopping || uncertain || writing || reviewTask || manager.idle() || limits?.pending() ||
+    locked:!!(stopping || uncertain || writing || reviewTask || manager.idle() || manual?.idle() || limits?.pending() ||
       existsSync(lock) || existsSync(limitFile)),analyzing:runner.analyzing,scanning:shadow?.isBusy()??false});
 }
 const updates = deskUpdates({page:deskPage, gate:()=>release.queued()?'locked':updateGate()});
@@ -175,11 +191,14 @@ const release = releaseQueue({store:boot.store,current:boot.current,gate:()=>{
 }});
 const shadow = env.DESK_SCANNER_SHADOW === '1' ? shadowScanner({
   file:join(dir,'scanner-v3.json'), markets:()=>runner.analysisStatus(), settings:updates.rules,
+  // Old active bundles keep the original worker, including after a normal restart.
+  intelligence:deskPage.includes('id="shadow-diagnostics"'),
+  recovery:deskPage.includes('id="shadow-freshness"'),
   allowed:()=>!stopping && !uncertain && !runner.paused && !controller.snapshot().emergencyStop &&
     checked>0 && Date.now()-checked>=0 && Date.now()-checked<=25000 && !existsSync(lock),
 }) : null;
 const web = startWebServer({port:8795,runner,controller,
-  live:{session:randomUUID(),updates,release,starting:()=>starting,fullModel,blocked,limitStatus,liveLimits,shadow:()=>shadow?.view() ?? null,capital:()=>capital.view(checked,positions,journal),managementStatus:manager.status,status:()=>uncertain ? 'KHÓA: kết quả lệnh chưa rõ. Kiểm tra MT5 và nhật ký trước khi khởi động lại.' :
+  live:{session:randomUUID(),updates,release,starting:()=>starting,fullModel,blocked,limitStatus,liveLimits,manual,shadow:()=>shadow?.view() ?? null,capital:()=>capital.view(checked,positions,journal),managementStatus:manager.status,status:()=>uncertain ? 'KHÓA: kết quả lệnh chưa rõ. Kiểm tra MT5 và nhật ký trước khi khởi động lại.' :
     `${Date.now()-checked > 25_000 ? 'Không xác minh được tài khoản / vị thế' : algo ? 'MT5 Algo: BẬT' : 'MT5 Algo: TẮT'} · ${last}`},
   worker:()=>({lastPollAt,pollSeconds:10,usage:budget.snapshot(),events}),
   positions:()=>positions, signals:()=>runner.recentSignals().map(event=>{
@@ -211,10 +230,12 @@ try {
           h.account.server !== env.MT5_SERVER || h.account.currency !== 'VNC') throw new Error('Account mismatch');
       const requestedRevision=release.status().revision;
       const positionRead = modelPositions.begin();
+      const readStarted = Date.now();
       const p = await mt5.callTool('mt5_get_open_positions',{});
       if (p?.account_currency !== 'VNC' || !Array.isArray(p.positions) || p.positions.length !== p.count) throw new Error('Exposure unknown');
       positions = p.positions;
       modelPositions.confirm(positionRead);
+      positionReadAt = readStarted;
       algo = h.terminal?.algo_trading_enabled_in_terminal === true;
       if (!algo) disarm();
       checked = Date.now();
@@ -232,6 +253,7 @@ try {
         await syncLimit();
         if (stopping) break;
         if (!limits?.pending() && !writing) manager.poll(positions);
+        manual?.poll(positions);
         await runner.pollOnce();
         if (!stopping) void capital.refresh(mt5);
         if (!stopping) {
@@ -249,11 +271,11 @@ try {
     if (!stopping) await wait(10_000);
   }
 } finally {
-  stop(); await Promise.allSettled([runner.idle(),manager.idle()]); mt5.close();
+  stop(); await Promise.allSettled([runner.idle(),manager.idle(),manual?.idle()]); mt5.close();
   await learning?.drain();
 }
-if (restart && !interrupted && !uncertain && !controller.snapshot().emergencyStop &&
-    !existsSync(lock) && !existsSync(limitFile) && Date.now() >= checked && Date.now()-checked<=25000) {
-  boot.handoff(restart);
-  process.exitCode=75;
-}
+await finishHandoff(boot,restart,()=>checkUpdateGate({
+  flags:controller.snapshot(), checked:modelPositions.checked(checked), positions,
+  locked:!!(interrupted || uncertain || writing || reviewTask || manager.idle() || manual?.idle() || limits?.pending() ||
+    existsSync(lock) || existsSync(limitFile)), analyzing:runner.analyzing, scanning:shadow?.isBusy()??false,
+})===true);
