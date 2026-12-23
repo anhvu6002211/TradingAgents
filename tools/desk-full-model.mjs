@@ -47,7 +47,7 @@ export function fullModelGate({paused, analyzing, autoEntry, autoPositionManagem
 }
 
 // A supplied launch list narrows the provider list; it never grants access by itself.
-export function fullModelPool(initial, extra, createClient, idle, discover) {
+export function fullModelPool(initial, extra, createClient, idle, discover, onEvent) {
   const allowed = [...new Set([initial, ...(extra ? extra.split(',') : [])])];
   if (allowed.length > 12 || allowed.some(id => typeof id !== 'string' || id.length > 120 ||
     !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*\/[a-zA-Z0-9][a-zA-Z0-9_.@-]*$/.test(id))) {
@@ -84,6 +84,16 @@ export function fullModelPool(initial, extra, createClient, idle, discover) {
         catalog = 'failed';
       }
       revision++;
+      onEvent?.(catalog === 'loaded' ? 'catalog-refreshed' : 'catalog-refresh-failed');
+      return true;
+    },
+    // Keep a loaded catalog from expiring under a running desk: refresh shortly before
+    // the 10-minute expiry. Discovery is a plain model-list read; it never touches the
+    // current model, automation flags or any order path. Returns true when a refresh
+    // was started. A failed refresh leaves catalog='failed' for the operator to retry.
+    maybeRefresh(now = Date.now()) {
+      if (!discover || catalog !== 'loaded' || expires - now > 120000) return false;
+      void this.refresh(revision);
       return true;
     },
     select(id, expected) {

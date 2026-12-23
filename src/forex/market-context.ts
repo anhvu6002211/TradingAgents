@@ -84,6 +84,27 @@ const schema = z.strictObject({
 });
 export type MarketContext = z.infer<typeof schema>;
 
+/**
+ * Discontinuities that actually block analysis, per timeframe. quality.gaps counts every
+ * break in the candle series, including scheduled weekend closes and daily session breaks
+ * that the bridge already classified in gap_details. A break explained as WEEKEND_GAP or
+ * SESSION_BREAK is not missing data and must not block analysis or proposals. Only
+ * MISSING_BARS entries block. When gap_details is absent or does not account for every
+ * counted break, the evidence is incomplete and every break keeps blocking (fail closed).
+ * Candles are never interpolated.
+ */
+export function blockingGaps(context: MarketContext): Record<"H4" | "H1" | "M15", number> {
+  const { gaps, gap_details } = context.quality;
+  const blocking = { ...gaps };
+  for (const tf of ["H4", "H1", "M15"] as const) {
+    const details = gap_details?.[tf];
+    if (details && details.length === gaps[tf]) {
+      blocking[tf] = details.filter((d) => d.kind === "MISSING_BARS").length;
+    }
+  }
+  return blocking;
+}
+
 const frameSeconds = { H4: 14400, H1: 3600, M15: 900 } as const;
 const frames = ["H4", "H1", "M15"] as const;
 
@@ -198,7 +219,7 @@ export function checkContext(raw: unknown, symbol: string, now: number): MarketC
     if (!(now - closed <= (frameSeconds[tf] + 180) * 1000)) return `Nến ${tf} đã quá hạn.`;
   }
   if ((c.m15_profile.status === "OK") !== (c.m15_tick_vwap !== null)) return "Dữ liệu VWAP M15 không nhất quán.";
-  if (c.watchlist.length && (c.quality.gaps.M15 || c.m15_profile.status !== "OK")) return "Thiếu dữ liệu M15 cho danh sách theo dõi.";
+  if (c.watchlist.length && (blockingGaps(c).M15 || c.m15_profile.status !== "OK")) return "Thiếu dữ liệu M15 cho danh sách theo dõi.";
   if (
     c.watchlist.some(
       (w) =>

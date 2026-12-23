@@ -180,3 +180,38 @@ test("bad market data prevents evaluation; management never widens the protectiv
   assert.equal(evaluated, 1);
   assert.equal(fake.writes.length, 0);
 });
+
+test("transient suspension keeps operator intent and resumes; stop and restart never re-arm", (t) => {
+  const { path, controller } = fixture(t);
+  // Nothing armed by the operator: suspension/resume must not invent automation.
+  assert.equal(controller.suspendAutomation('mt5-check-failed'), false);
+  assert.equal(controller.resumeAutomation(), false);
+  assert.equal(controller.canAutoEntry(), false);
+
+  controller.setAutoEntry(true);
+  controller.setAutoPositionManagement(true);
+  assert.equal(controller.suspendAutomation('mt5-check-failed'), true);
+  assert.equal(controller.canAutoEntry(), false);
+  assert.equal(controller.canAutoManage(), false);
+  assert.equal(controller.resumeAutomation(), true);
+  assert.equal(controller.canAutoEntry(), true);
+  assert.equal(controller.canAutoManage(), true);
+
+  // Manual switch-off clears intent: a later suspension must not resurrect it.
+  controller.setAutoEntry(false);
+  controller.suspendAutomation('algo-off');
+  assert.equal(controller.resumeAutomation(), true);
+  assert.equal(controller.canAutoEntry(), false);
+  assert.equal(controller.canAutoManage(), true);
+
+  // Emergency stop clears intent; clearing the stop never re-arms.
+  controller.setEmergencyStop(true);
+  controller.setEmergencyStop(false);
+  assert.equal(controller.resumeAutomation(), false);
+  assert.equal(controller.canAutoEntry(), false);
+  assert.equal(controller.canAutoManage(), false);
+
+  // Restart latch unchanged: a fresh controller starts with automation off.
+  controller.setAutoEntry(true);
+  assert.equal(new AutoTradingController(path).canAutoEntry(), false);
+});

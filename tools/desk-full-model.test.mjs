@@ -213,3 +213,20 @@ test('standard Desk bulk fills Main and eight specialists without saving implici
   assert.ok(fields.every(f => f.value === other));
   assert.deepEqual(d.posts,[]);
 });
+
+test('catalog refreshes itself shortly before the 10-minute expiry', async () => {
+  let loads = 0;
+  const events = [];
+  const pool = fullModelPool(initial, undefined, client, () => true,
+    async () => { loads++; return [other]; }, event => events.push(event));
+  await pool.refresh(0);
+  assert.equal(pool.status().catalog, 'loaded');
+  assert.equal(pool.maybeRefresh(Date.now() + 60_000), false);
+  assert.equal(loads, 1);
+  assert.equal(pool.maybeRefresh(Date.now() + 9 * 60_000), true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(loads, 2);
+  assert.equal(pool.status().catalog, 'loaded');
+  assert.deepEqual(pool.status().choices, [other]);
+  assert.deepEqual(events, ['catalog-refreshed', 'catalog-refreshed']);
+});

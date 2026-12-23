@@ -28,6 +28,13 @@ const DEFAULT_STATE: AutoState = {
 
 export class AutoTradingController {
   private state: AutoState;
+  // The operator's explicit in-session choice. A transient safety suspension (MT5 check
+  // failure, Algo Trading switched off in the terminal) turns the effective flags off but
+  // keeps this intent, so automation resumes by itself once checks pass again instead of
+  // silently staying off overnight. Intent never survives a restart or an emergency stop,
+  // and is never created without the operator switching automation on first.
+  private intent = { autoEntry: false, autoPositionManagement: false };
+  private suspended = false;
   private revision = 0;
 
   get version(): number {
@@ -79,7 +86,8 @@ export class AutoTradingController {
 
   setAutoEntry(on: boolean): boolean {
     // Emergency stop overrides everything; it must be cleared first.
-    const next = !this.state.emergencyStop && on;
+    this.intent.autoEntry = !this.state.emergencyStop && on;
+    const next = this.intent.autoEntry && !this.suspended;
     if (next !== this.state.autoEntry) {
       this.state.autoEntry = next;
       this.revision++;
@@ -90,7 +98,8 @@ export class AutoTradingController {
   }
 
   setAutoPositionManagement(on: boolean): boolean {
-    const next = !this.state.emergencyStop && on;
+    this.intent.autoPositionManagement = !this.state.emergencyStop && on;
+    const next = this.intent.autoPositionManagement && !this.suspended;
     if (next !== this.state.autoPositionManagement) {
       this.state.autoPositionManagement = next;
       this.revision++;
@@ -100,14 +109,52 @@ export class AutoTradingController {
     return this.state.autoPositionManagement;
   }
 
+  /**
+   * Transient safety suspension: effective automation off, operator intent kept.
+   * Returns true when something was actually switched off.
+   */
+  suspendAutomation(reason: string): boolean {
+    const wasOn = this.state.autoEntry || this.state.autoPositionManagement;
+    this.suspended = true;
+    if (wasOn) {
+      this.state.autoEntry = false;
+      this.state.autoPositionManagement = false;
+      this.revision++;
+      this.save();
+      this.onAudit?.({ kind: "automation-suspended", detail: { reason } });
+    }
+    return wasOn;
+  }
+
+  /**
+   * Restore the operator's in-session choice after a suspension clears. Never arms
+   * automation the operator did not switch on, and never overrides the emergency stop.
+   * Returns true when automation was restored.
+   */
+  resumeAutomation(): boolean {
+    if (!this.suspended || this.state.emergencyStop) return false;
+    this.suspended = false;
+    const entry = this.intent.autoEntry, management = this.intent.autoPositionManagement;
+    if (!entry && !management) return false;
+    this.state.autoEntry = entry;
+    this.state.autoPositionManagement = management;
+    this.revision++;
+    this.save();
+    this.onAudit?.({ kind: "automation-resumed", detail: { autoEntry: entry, autoPositionManagement: management } });
+    return true;
+  }
+
   /** Sets the emergency stop. Returns true when the stop is (or became) active. */
   setEmergencyStop(on: boolean): boolean {
     if (on !== this.state.emergencyStop) {
       this.state.emergencyStop = on;
       if (on) {
         // The stop also switches both automation flags off, and they stay off on disk.
+        // Operator intent is cleared too: clearing the stop never re-arms automation.
         this.state.autoEntry = false;
         this.state.autoPositionManagement = false;
+        this.intent = { autoEntry: false, autoPositionManagement: false };
+        this.suspended = false;
       }
       this.revision++;
       this.save();

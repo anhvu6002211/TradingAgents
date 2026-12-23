@@ -28,7 +28,7 @@ const allowedCalls = ["mt5_poll_state", snapshotTool, "mt5_calculate_position_si
 async function simulate({
   answer = decisionLine(buyPlan), answers = [answer], plan = buyPlan, risk = approval,
   reports = agents, trader = true, contextAge = 0, analysisMs = 0, regimes,
-  maxRunsPerDay = 1, runs = 1, preflight = true, observations = {}, gaps = {}, denial,
+  maxRunsPerDay = 1, runs = 1, preflight = true, observations = {}, gaps = {}, gapDetails, denial,
 } = {}) {
   const symbol = plan.symbol;
   let now = start;
@@ -52,6 +52,7 @@ async function simulate({
         if (name === "mt5_get_market_context") {
           const context = contextFixture(symbol, now - contextAge);
           Object.assign(context.quality.gaps, gaps);
+          if (gapDetails) context.quality.gap_details = gapDetails;
           if (regimes) {
             for (const tf of ["H4", "H1", "M15"]) context.regime[tf].regime = regimes[tf] ?? context.regime[tf].regime;
           }
@@ -163,7 +164,7 @@ test('XAU: rejected trial with Main HOLD is not a matching rejection; keep the H
     await d.send({liveSession:'fixture',markets:[status],positions:[],signals:[signal],paused:false,tradingEnabled:true,
       autoTrade:false,autoPositionManagement:false,emergencyStop:false});
     const text=d.el('market-list').children[0].children[1].children.map(c=>c.textContent).join(' ');
-    assert.match(text,/khớp lịch nghỉ tham chiếu.*không tự bỏ qua/);
+    assert.match(text,/Khoảng trống nến · H1: 1 \(khớp lịch nghỉ tham chiếu, chưa xác nhận từ broker\)/);
     assert.match(text,matched?/Kiểm tra sơ bộ khớp: 1 · từ chối: 1/:/Thử nghiệm .*từ chối: 1.*Kiểm tra sơ bộ khớp: 0 · từ chối: 0/);
     assert.match(d.el('signals').textContent,matched?/khớp: 1 lượt · 1 bị từ chối/:/khớp: 0 lượt · 0 bị từ chối.*Thử nghiệm .*1 bị từ chối/);
   }
@@ -370,7 +371,7 @@ test("web diagnostics labels distinguish hold reasons, patterns, counter-trend a
 
   const trader = text(1);
   assert.match(trader, /Lượt vừa rồi: Đề xuất không khớp Trader/);
-  assert.match(trader, /Chỉ quan sát · H4 tăng · H1 tăng · M15 giảm — M15 ngược H4 và H1, có thể là nhịp hồi/);
+  assert.match(trader, /Ba khung · H4 tăng · H1 tăng · M15 giảm — M15 ngược H4 và H1, có thể là nhịp hồi/);
   assert.match(trader, /Đề xuất SELL ngược cả H4 và H1\./);
   assert.match(trader, /Từ khi mở Desk: 2 lượt · có thể hồi 1 · có thể đảo chiều 0 · đề xuất ngược hai khung lớn 1/);
 
@@ -380,7 +381,7 @@ test("web diagnostics labels distinguish hold reasons, patterns, counter-trend a
 
   const sizing = text(3);
   assert.match(sizing, /Lượt vừa rồi: Risk Engine từ chối khối lượng cuối/);
-  assert.match(sizing, /Chỉ quan sát · H4 tăng · H1 giảm · M15 giảm — H1 và M15 ngược H4, chưa xác nhận đảo chiều/);
+  assert.match(sizing, /Ba khung · H4 tăng · H1 giảm · M15 giảm — H1 và M15 ngược H4, chưa xác nhận đảo chiều/);
   assert.match(sizing, /Từ khi mở Desk: 1 lượt · có thể hồi 0 · có thể đảo chiều 1 · đề xuất ngược hai khung lớn 0/);
   assert.doesNotMatch(sizing, /Đề xuất .* ngược cả H4 và H1/);
 
@@ -388,4 +389,25 @@ test("web diagnostics labels distinguish hold reasons, patterns, counter-trend a
   assert.match(conditional, /Lượt vừa rồi: Còn điều kiện vào lệnh/);
   assert.doesNotMatch(conditional, /Chỉ quan sát/);
   assert.deepEqual(d.posts, []);
+});
+
+test('scheduled weekend/session breaks do not make frames unavailable; missing bars still do', async () => {
+  const detail = (kind, missing=1) => ({kind, missing,
+    from_utc:'2026-01-02T21:00:00Z', to_utc:'2026-01-04T22:00:00Z'});
+  const scheduled = await simulate({gaps:{H4:1,H1:1,M15:1}, gapDetails:{
+    H4:[detail('WEEKEND_GAP',12)], H1:[detail('SESSION_BREAK')], M15:[detail('SESSION_BREAK',4)]}});
+  assert.notEqual(scheduled.status.frameShadow.pattern, 'MISSING');
+  assert.deepEqual(scheduled.status.frameShadow.blockingGaps, {H4:0,H1:0,M15:0});
+  assert.ok(Object.values(scheduled.status.frameShadow.frames).every(f => f !== 'UNAVAILABLE'));
+
+  const missing = await simulate({gaps:{H1:1}, gapDetails:{H4:[], H1:[detail('MISSING_BARS',3)], M15:[]}});
+  assert.equal(missing.status.frameShadow.pattern, 'MISSING');
+  assert.equal(missing.status.frameShadow.frames.H1, 'UNAVAILABLE');
+  assert.equal(missing.status.frameShadow.blockingGaps.H1, 1);
+  assert.equal(missing.status.frameShadow.gapDetails.H1[0].kind, 'MISSING_BARS');
+
+  // Incomplete evidence stays fail-closed: counted breaks without details still block.
+  const unexplained = await simulate({gaps:{H1:1}});
+  assert.equal(unexplained.status.frameShadow.pattern, 'MISSING');
+  assert.equal(unexplained.status.frameShadow.blockingGaps.H1, 1);
 });

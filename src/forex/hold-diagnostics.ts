@@ -21,14 +21,21 @@ type CycleInput = {
   reasonExcerpt?: string; wait?: string | null; teamComplete?: boolean; challengerApproved?: boolean;
 };
 
+// Route-level codes the prompt allows (reasonCodes in desk-runner) that are not primary
+// diagnostic codes. Map them instead of dropping a provided reason into NOT_PROVIDED:
+// a required close beyond a level is a confirmation wait; no level/stop/setup means
+// there is no actionable market setup.
+const REASON_ALIASES: Record<string, HoldReasonCode> = {
+  BREAK_ABOVE: 'WAIT_CONFIRMATION', BREAK_BELOW: 'WAIT_CONFIRMATION',
+  NO_LEVEL: 'MARKET_NO_SETUP', NO_STOP: 'MARKET_NO_SETUP', WAIT_SETUP: 'MARKET_NO_SETUP',
+  LOW_NET_RR: 'RR_REJECTED',
+};
+
 function primary(input: CycleInput): HoldReasonCode {
   const structured = [input.reason, input.marketReason, input.limitReason]
-    .find(value => typeof value === 'string' && HOLD_REASON_CODES.includes(value as HoldReasonCode));
-  if (structured) {
-    if (structured === 'LOW_NET_RR') return 'RR_REJECTED';
-    if (structured === 'DATA_GAP') return 'DATA_GAP';
-    return structured as HoldReasonCode;
-  }
+    .find(value => typeof value === 'string' &&
+      (HOLD_REASON_CODES.includes(value as HoldReasonCode) || value in REASON_ALIASES));
+  if (structured) return REASON_ALIASES[structured] ?? structured as HoldReasonCode;
   switch (input.stage) {
     case 'DATA': return /DATA_GAP|missing \d+ nến|data gap/i.test(input.dataReason ?? '') ? 'DATA_GAP'
       : /STALE|đã cũ|quá hạn|hết hạn|not fresh/i.test(input.dataReason ?? '')

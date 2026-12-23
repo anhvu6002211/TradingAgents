@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { breakoutState } from "./breakout.js";
 import type { Proposal } from "./entry-contract.js";
-import { approvedSizing, type MarketContext } from "./market-context.js";
+import { approvedSizing, blockingGaps, type MarketContext } from "./market-context.js";
 
 const costs = z.object({
   loss_per_lot: z.number().positive(), stressed_stop_price: z.number().positive(),
@@ -55,7 +55,7 @@ export function signalQuality(initial: MarketContext, snapshot: unknown, plan: P
   const failed = plan.decision === "BUY" ? "FAILED_UP" : "FAILED_DOWN";
   const flags: string[] = [];
   for (const tf of ["H4", "H1", "M15"] as const) {
-    if (initial.quality.gaps[tf]) flags.push(`${tf} có khoảng trống dữ liệu`);
+    if (blockingGaps(initial)[tf]) flags.push(`${tf} có khoảng trống dữ liệu`);
     const state = regimes[tf];
     if (state === opposite) flags.push(`${tf} ngược hướng đề xuất`);
     if (state === "UNCLEAR") flags.push(`${tf} chưa rõ xu hướng`);

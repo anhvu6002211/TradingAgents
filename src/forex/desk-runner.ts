@@ -18,7 +18,7 @@ import { closeSlot, instructions, observe, priorEvidence, rangeBreak, reconcile,
 import { BalancedAnalysisGate, type AnalysisGateOptions } from "./balanced-policy.js";
 import { challengerApproves, limitInstructions, matchesTrader, proposalInstructions, readDecision, triggerConfirmed, type AiDecision } from "./entry-contract.js";
 export type { AiDecision } from "./entry-contract.js";
-import { approvedSizing, freshTick, checkFinalQuote, contextSession, entryDistanceReason, validContext, type MarketContext } from "./market-context.js";
+import { approvedSizing, blockingGaps, freshTick, checkFinalQuote, contextSession, entryDistanceReason, validContext, type MarketContext } from "./market-context.js";
 import { sizingObservation, type RiskObservation } from "./market-context.js";
 import type { EntryOutcome } from "./auto-entry.js";
 import type { Mt5Caller } from "./mt5-tools.js";
@@ -128,11 +128,14 @@ type HoldStage = "DATA" | "EXPOSURE" | "INTERRUPTED" | "TEAM" | "FORMAT" | "ORDE
 function observeFrames(context: MarketContext, signal: DeskSignal, samples?: AnalysisResult["gapSamples"]) {
   const { H4, H1, M15 } = context.regime;
   // Use only the original closed bars. Never infer the regime of a newer M15 bar.
+  // Scheduled weekend/session breaks explained in gap_details are not missing data:
+  // only unexplained or MISSING_BARS breaks make a frame unavailable.
   const gap = context.quality.gaps;
+  const blocking = blockingGaps(context);
   const frames = {
-    H4: gap.H4 ? "UNAVAILABLE" : H4.regime,
-    H1: gap.H1 ? "UNAVAILABLE" : H1.regime,
-    M15: gap.M15 || signal.quality?.regimes.M15 === "UNAVAILABLE" ? "UNAVAILABLE" : M15.regime,
+    H4: blocking.H4 ? "UNAVAILABLE" : H4.regime,
+    H1: blocking.H1 ? "UNAVAILABLE" : H1.regime,
+    M15: blocking.M15 || signal.quality?.regimes.M15 === "UNAVAILABLE" ? "UNAVAILABLE" : M15.regime,
   };
   const trend = (state: string) => state === "TRENDING_UP" ? 1 : state === "TRENDING_DOWN" ? -1 : 0;
   const h4 = trend(frames.H4), h1 = trend(frames.H1), m15 = trend(frames.M15);
@@ -149,7 +152,8 @@ function observeFrames(context: MarketContext, signal: DeskSignal, samples?: Ana
       && (sample.hint === "WEEKEND_POSSIBLE" || sample.hint === "UNEXPLAINED" ||
         (sample.hint === "SESSION_POSSIBLE" && (tf === "H1" || tf === "M15") && signal.symbol === "XAUUSDc")) ? sample.hint : "UNKNOWN";
   }
-  return { frames, gaps: { ...gap }, gapHints, pattern, asOf: M15.as_of_utc,
+  return { frames, gaps: { ...gap }, blockingGaps: blocking,
+    gapDetails: context.quality.gap_details ?? null, gapHints, pattern, asOf: M15.as_of_utc,
     counterTrend: !!side && h4 === -side && h1 === -side ? signal.ai?.decision : null };
 }
 
@@ -846,13 +850,13 @@ export class ForexDeskRunner {
       const prior = tracking ? this.currentWatch(symbol)?.observation : undefined;
       if (discoverySlot !== undefined && (!tracking || prior && watching(prior) ||
           closeSlot(this.now()) !== discoverySlot || this.now() - discoverySlot >= 90_000 ||
-          Date.parse(initial.regime.M15.as_of_utc) !== discoverySlot || initial.quality.gaps.M15 ||
+          Date.parse(initial.regime.M15.as_of_utc) !== discoverySlot || blockingGaps(initial).M15 ||
           !this.deps.budget.check().allowed || this.feeIssue(this.ready.get(symbol)?.state))) {
         return held("Không xác minh được nến M15 mới hoặc trạng thái Desk.");
       }
       if (trigger.startsWith("fresh review after M15") && (!prior || prior.phase !== "REVIEWED" ||
           prior.lastClose !== closeSlot(this.now()) || Date.parse(initial.regime.M15.as_of_utc) !== prior.lastClose ||
-          initial.quality.gaps.M15 || !this.deps.budget.check().allowed || this.feeIssue(this.ready.get(symbol)?.state))) {
+          blockingGaps(initial).M15 || !this.deps.budget.check().allowed || this.feeIssue(this.ready.get(symbol)?.state))) {
         return held("Không xác minh được điều kiện đánh giá M15 trong lượt mới.");
       }
       const at = this.iso();
@@ -1078,7 +1082,7 @@ export class ForexDeskRunner {
     if (this.tracking(symbol)) {
       const eligible = (stage === "AI_HOLD" || stage === "WATCHLIST") && ai?.decision === "HOLD" &&
         completeTeam && !issue && !feeIssue && !interrupted() && pauseVersion === this.pauseVersion &&
-        result.exposure === "FLAT" && result.exposureAfter === "FLAT" && !initial.quality.gaps.M15 &&
+        result.exposure === "FLAT" && result.exposureAfter === "FLAT" && !blockingGaps(initial).M15 &&
         !this.dataIssue(symbol) && !this.feeIssue(this.ready.get(symbol)?.state);
       if (eligible) {
         const observation = reconcile(this.currentWatch(symbol)?.observation, result.answer, symbol, now);
@@ -1091,7 +1095,7 @@ export class ForexDeskRunner {
         else if (observation) this.watches.set(symbol, {observation, permissions, retryAt:0});
         if (this.deps.limitOrders && stage === 'AI_HOLD' && discoverySlot === undefined &&
             (!observation || retired) && noPlan && !prechecks.length &&
-            !initial.quality.gaps.H1 && !initial.quality.gaps.H4) {
+            !blockingGaps(initial).H1 && !blockingGaps(initial).H4) {
           progress.discovery = {lastSlot:closeSlot(now), permissions, pauseVersion};
         }
       } else this.watches.delete(symbol);

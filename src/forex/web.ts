@@ -734,7 +734,7 @@ function renderHoldDiagnostics(d) {
     return '<details><summary>'+esc(title)+'</summary><p>'+esc(r.cycle_id)+'</p>'+
       (rejected ? '<p>Đề xuất không được giữ lại: '+esc(rejected)+'</p>' : '')+
       (team.length ? table(['Chuyên gia','Trạng thái','Ý kiến','Tin cậy','Thời gian (ms)'],team) : 'Chưa có báo cáo chuyên gia.')+
-      '<p>'+esc('Trader: '+(r.trader || '—')+' → Main: '+(r.main.decision || '—')+' · Lý do: '+(r.main.reason || '—')+
+      '<p>'+esc('Trader: '+(r.trader || '—')+' → Main: '+(r.main.decision || '—')+' · Lý do: '+(r.main.reason || r.main.market_reason || r.main.limit_reason || r.primary_hold_reason || '—')+
         ' · Rủi ro: '+(r.risk.decision || '—')+' · Thực thi: '+(r.execution.decision || 'chưa có xác nhận'))+'</p>'+
       table(['Bộ lọc','Đầu vào','Đầu ra','Kết quả'],r.filters.map(f=>[f.layer,f.input_decision || '—',f.output_decision || '—',f.passed?'Đạt':f.reason_codes.join(', ')]))+
       '<details><summary>Dữ liệu ghi nhận · — là thiếu thông tin</summary><pre>'+esc(JSON.stringify(r,null,2))+'</pre></details></details>';
@@ -1355,7 +1355,7 @@ function renderObservation(status, m) {
     }
     if (waits[e.wait]) line('Đang chờ: '+waits[e.wait]+' · chỉ theo dõi');
     const votes=roles.slice(0,6).filter(([id])=>e.opinions?.[id]).map(([id,label])=>label+': '+e.opinions[id]);
-    line('Main: '+(e.main||'—')+(e.main==='HOLD'?' · '+(reasons[e.reason]||'Không có lý do có cấu trúc'):'')+
+    line('Main: '+(e.main||'—')+(e.main==='HOLD'?' · '+(reasons[e.reason]||reasons[e.marketReason]||reasons[e.limitReason]||'Không có lý do có cấu trúc'):'')+
       ' · Trader: '+(e.trader||'không rõ')+' · Challenger: '+(e.main==='HOLD' ? 'không có đề xuất để duyệt từ Main' : e.challenger?'duyệt đúng mã đề xuất':'chưa có phê duyệt khớp'));
     line('Quan điểm ghi rõ ('+votes.length+'/6): '+(votes.join(' · ')||'không có nhãn; không suy đoán từ vai trò'));
     if (e.trials) line('Thử nghiệm / chưa đối chiếu: '+e.trials+' · từ chối: '+e.trialRejected+
@@ -1398,12 +1398,28 @@ function renderObservation(status, m) {
   }
   const s = m.frameShadow;
   if (m.dataIssue || !s?.frames || !s.counts || !patternLabels[s.pattern]) return;
-  const gaps = ['H4','H1','M15'].filter(tf=>s.gaps?.[tf]>0).map(tf=>tf+': '+s.gaps[tf]+' ('+
-    (s.gapHints?.[tf]==='SESSION_POSSIBLE'?'khớp lịch nghỉ tham chiếu, chưa xác nhận từ broker':
-      s.gapHints?.[tf]==='WEEKEND_POSSIBLE'?'có thể nghỉ cuối tuần':s.gapHints?.[tf]==='UNEXPLAINED'?'chưa rõ nguyên nhân':'chưa đủ mốc nến')+')');
-  if (gaps.length) line('Khoảng trống nến · '+gaps.join(' · ')+' · không tự bỏ qua');
+  // gap_details distinguishes scheduled weekend/session breaks (not missing data, never
+  // blocking) from real missing bars, which surface as DATA_GAP with frame, count, UTC span.
+  const gapLines = [];
+  for (const tf of ['H4','H1','M15']) {
+    if (!(s.gaps?.[tf]>0)) continue;
+    const details = Array.isArray(s.gapDetails?.[tf]) ? s.gapDetails[tf] : null;
+    if (details && details.length === s.gaps[tf]) {
+      for (const d of details) {
+        if (d.kind === 'MISSING_BARS')
+          gapLines.push('DATA_GAP · '+tf+' thiếu '+d.missing+' nến · '+d.from_utc+'..'+d.to_utc+' (UTC)');
+        else
+          gapLines.push(tf+': '+(d.kind==='WEEKEND_GAP'?'nghỉ cuối tuần':'nghỉ phiên theo lịch')+' · '+d.from_utc+'..'+d.to_utc+' (UTC) · không chặn phân tích');
+      }
+    } else {
+      gapLines.push(tf+': '+s.gaps[tf]+' ('+
+        (s.gapHints?.[tf]==='SESSION_POSSIBLE'?'khớp lịch nghỉ tham chiếu, chưa xác nhận từ broker':
+          s.gapHints?.[tf]==='WEEKEND_POSSIBLE'?'có thể nghỉ cuối tuần':s.gapHints?.[tf]==='UNEXPLAINED'?'chưa rõ nguyên nhân':'chưa đủ mốc nến')+')');
+    }
+  }
+  if (gapLines.length) line('Khoảng trống nến · '+gapLines.join(' · '));
   const states = ['H4','H1','M15'].map(tf => tf + ' ' + (frameLabels[s.frames[tf]] || '—'));
-  line('Chỉ quan sát · ' + states.join(' · ') + ' — ' + patternLabels[s.pattern]);
+  line((s.pattern==='MISSING' ? 'Chỉ quan sát · ' : 'Ba khung · ') + states.join(' · ') + ' — ' + patternLabels[s.pattern]);
   if (s.counterTrend) line('Đề xuất ' + s.counterTrend + ' ngược cả H4 và H1.');
   const c = s.counts;
   line('Từ khi mở Desk: ' + c.total + ' lượt · có thể hồi ' + (c.PULLBACK_CANDIDATE || 0) +

@@ -9,7 +9,7 @@ import { AiBudgetGuard } from '../dist/forex/ai-budget.js';
 import { FOREX_AGENT_NAMES } from '../dist/forex/catalog.js';
 import { DeskReview } from '../dist/forex/desk-review.js';
 import { ForexDeskRunner } from '../dist/forex/desk-runner.js';
-import { HoldDiagnosticsStore } from '../dist/forex/hold-diagnostics.js';
+import { HoldDiagnosticsStore, makeDiagnosticRecord } from '../dist/forex/hold-diagnostics.js';
 import { contextFixture, snapshotFixture, ready, reportsFor, riskRun, sizeArgs, sized } from './forex-context-fixture.mjs';
 import { dashboard } from './forex-web-fixture.mjs';
 
@@ -149,4 +149,16 @@ test('data issue before analysis does not manufacture agent, validator or risk r
   assert.equal(r.first_blocking_layer,'DATA'); assert.equal(r.main.available,false);
   assert.deepEqual(r.agents,[]); assert.deepEqual(r.filters.map(f=>f.layer),['DATA']);
   assert.equal(r.risk.available,false); assert.equal(r.execution.available,false);
+});
+
+test('route-level reason codes map to a primary cause instead of NOT_PROVIDED', () => {
+  const state = {ok:true, tick_time_utc:stamp(0), bid:10, ask:10.01, spread_points:1,
+    last_closed_h1_open_utc:'2026-01-05T11:00:00Z', h1_valid:true, h1_stale:false, tick_fresh:true};
+  const record = extra => makeDiagnosticRecord({cycleId:'c-'+Math.random(), symbol:'BTCUSDc',
+    state, at:stamp(0), final:'HOLD', stage:'AI_HOLD', ...extra});
+  assert.equal(record({marketReason:'BREAK_ABOVE', limitReason:'NO_LEVEL'}).primary_hold_reason, 'WAIT_CONFIRMATION');
+  assert.equal(record({marketReason:'BREAK_BELOW'}).primary_hold_reason, 'WAIT_CONFIRMATION');
+  assert.equal(record({limitReason:'NO_LEVEL'}).primary_hold_reason, 'MARKET_NO_SETUP');
+  assert.equal(record({marketReason:'NO_STOP'}).primary_hold_reason, 'MARKET_NO_SETUP');
+  assert.equal(record({}).primary_hold_reason, 'NOT_PROVIDED');
 });

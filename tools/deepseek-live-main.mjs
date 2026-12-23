@@ -67,7 +67,10 @@ const fullModel = fullModelPool(model, env.DESK_FULL_MODELS, id => openAICompati
   ...controller.snapshot(), paused:runner.paused, analyzing:runner.analyzing || !!top?.idle(),
   uncertain, stopping, writing, reviewTask, managing:manager.idle, locked:()=>existsSync(lock),
   pending:()=>limits?.pending(), limitFile:()=>existsSync(limitFile), positions, checked:modelPositions.checked(checked),
-}), () => vilaoModelIds(providerKey));
+}), () => vilaoModelIds(providerKey),
+  event => log(event === 'catalog-refreshed'
+    ? 'Model catalog: đã tự tải lại trước khi hết hạn.'
+    : 'Model catalog: tự tải lại thất bại; danh sách model cần tải lại thủ công. Auto không bị tắt vì việc này.'));
 // No key in the read bridge or one-shot worker environment.
 delete env.TRADINGAGENTS_MODEL_API_KEY;
 mkdirSync(dir,{recursive:true});
@@ -191,11 +194,18 @@ async function syncLimit() {
     reviewTask=reviewer.poll().catch(()=>log('LIMIT: giữ lệnh, không đủ dữ liệu.')).finally(()=>{reviewTask=undefined;});
   }
 }
-function disarm() {
+// Transient safety failures suspend automation but keep the operator's in-session
+// choice, so it resumes by itself once MT5 checks pass again (see resumeAutomation
+// in the poll loop). A final stop clears the choice for good.
+function disarm(reason = 'safety-check', final = false) {
   manual?.stop();
   manager.stop();
-  controller.setAutoPositionManagement(false);
-  controller.setAutoEntry(false);
+  if (final) {
+    controller.setAutoPositionManagement(false);
+    controller.setAutoEntry(false);
+  } else if (controller.suspendAutomation(reason)) {
+    log(`Auto tạm tắt (${reason}); sẽ tự khôi phục theo lựa chọn đã bật khi kiểm tra MT5 đạt lại.`);
+  }
 }
 // Apply only presentation and shadow filter settings. Check hard locks before queueable work.
 function updateGate() {
@@ -249,7 +259,7 @@ function stop() {
   if (stopping) return;
   stopping = true;
   coins?.stop(); shadow?.stop(); top?.stop();
-  disarm(); desk.stop(); web.close();
+  disarm('desk-stop', true); desk.stop(); web.close();
 }
 function interrupt() { interrupted=true; stop(); }
 process.once('SIGINT',interrupt); process.once('SIGTERM',interrupt);
@@ -270,7 +280,9 @@ try {
       modelPositions.confirm(positionRead);
       positionReadAt = readStarted;
       algo = h.terminal?.algo_trading_enabled_in_terminal === true;
-      if (!algo) disarm();
+      if (!algo) disarm('algo-off');
+      else if (controller.resumeAutomation()) log('Auto đã tự khôi phục theo lựa chọn đã bật (kiểm tra MT5 đạt, Algo BẬT).');
+      fullModel.maybeRefresh();
       checked = Date.now();
       if (!stopping) {
         if (starting) {
@@ -299,7 +311,7 @@ try {
       lastPollAt = stamp();
     } catch {
       release.cancel();
-      checked = 0; algo = false; disarm();
+      checked = 0; algo = false; disarm('mt5-check-failed');
       if (starting && boot.restarted) throw Error('V2 verification failed. Previous release retained.');
       log('MT5 check failed · Auto OFF');
     }

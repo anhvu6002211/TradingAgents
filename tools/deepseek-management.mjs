@@ -2,7 +2,7 @@
 import {randomUUID} from 'node:crypto';
 import {existsSync, readFileSync, renameSync, writeFileSync} from 'node:fs';
 import {z} from 'zod';
-import {contextSession, checkFinalQuote} from '../.forex-desk/deepseek-live-build/forex/market-context.js';
+import {contextSession, checkFinalQuote, blockingGaps} from '../.forex-desk/deepseek-live-build/forex/market-context.js';
 import {FOREX_AGENT_NAMES} from '../.forex-desk/deepseek-live-build/forex/catalog.js';
 
 const price = z.number().positive();
@@ -124,7 +124,7 @@ export function manualReview({mt5,budget,analyze,symbols,blocked,now=Date.now}) 
   async function review(r,signal,valid){
     const symbol=r.symbol, session=contextSession(mt5,symbol,now);
     const initial=await session.load(signal);
-    if (!initial || !valid() || initial.quality.gaps.M15) return;
+    if (!initial || !valid() || blockingGaps(initial).M15) return;
     const nonce=randomUUID();
     const task=`Manual position review only: ${symbol} ${r.direction}, entry ${r.open_price}, current SL ${r.stop_loss}, TP ${r.take_profit}. Use closed bars. No sizing, new orders, TP changes or exits. Suggest only a strictly tighter SL justified by structure or HOLD. Output only MARKER: ${nonce} HOLD or MARKER: ${nonce} SL <price>.`;
     const rules={symbol,task,role:name=>task+(name==='fx-trader-agent'?' Marker: PLAN.':' Verify independently. Marker: APPROVE.'),main:task+' Only repeat identical PLAN and APPROVE. Marker: DECISION.'};
