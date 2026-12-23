@@ -39,6 +39,24 @@ function recoverSplitHold(answer, symbol) {
   return readDecision(candidate, symbol, 'FINAL_DECISION')?.decision === 'HOLD' ? candidate : answer;
 }
 
+// Only fixed codes leave the adapter, never model text, requests or errors.
+function failureCode(outcome, reports, team, specialistError) {
+  if (reports.blocked) return 'SNAPSHOT';
+  if (team.agents.length !== 8) return specialistError ?? 'REPORT_MISSING';
+  if (!team.valid || reports.summary().diagnostics.length) return 'REVIEW_INVALID';
+  if (outcome.status === 'cancelled') return 'CANCELLED';
+  if (outcome.status === 'capped') return 'MAIN_CAP';
+  switch (outcome.error?.kind) {
+    case 'auth': return 'MODEL_DENIED';
+    case 'rate_limited': return 'RATE_LIMIT';
+    case 'context': return 'MAIN_CONTEXT';
+    case 'provider': return 'MAIN_PROVIDER';
+    case 'content_filter': return 'MAIN_FILTER';
+    case 'no_report': return 'REPORT_MISSING';
+    default: return 'MAIN_FAILED';
+  }
+}
+
 export function deskAnalyzer(sourceClient, symbols, limits = false, exposureReader) {
   return async function analyze(prompt, signal, progress, tools, review, prior) {
     const client = typeof sourceClient === 'function' ? sourceClient() : sourceClient;
@@ -131,14 +149,24 @@ export function deskAnalyzer(sourceClient, symbols, limits = false, exposureRead
         tools:['mt5_get_market_snapshot'],caps:{steps:30},researchPlan:deskResearch(symbol,reports)}});
     const turn = engine.ask(prompt,{signal});
     const team = new DeskReview();
+    let specialistError;
     for await (const envelope of turn.events) {
       reports.observe(envelope);
       team.observe(envelope);
-      if (envelope.event.type === 'agent.completed') progress?.(team.summary().agents);
+      const {event, run} = envelope;
+      if (run && run !== reports.main && !specialistError) {
+        if (event.type === 'agent.capped') specialistError = 'SPECIALIST_CAP';
+        if (event.type === 'agent.failed') specialistError = event.error?.kind === 'auth' ? 'MODEL_DENIED'
+          : event.error?.kind === 'rate_limited' ? 'RATE_LIMIT' : 'SPECIALIST_FAILED';
+      }
+      if (event.type === 'agent.completed') progress?.(team.summary().agents);
     }
     const outcome = await turn.outcome;
-    const {valid, ...evidence} = team.summary();
+    const summary = team.summary();
+    const {valid, ...evidence} = summary;
+    if (!review && team.diagnostics) evidence.agentDiagnostics = team.diagnostics();
     const status = reports.summary().diagnostics.length || !valid ? 'failed' : outcome.status;
+    if (status !== 'completed') evidence.failureCode = failureCode(outcome, reports, summary, specialistError);
     const answer = !review && status === 'completed' ? recoverSplitHold(outcome.answer, symbol) : outcome.answer;
     return {...evidence, usage:outcome.usage, answer, status, ...(explain ? {entryTrials} : {}),
       ...(diagnostic ? {exposure, exposureAfter:readExposure(exposureReader), gapSamples:gaps} : {})};
@@ -148,6 +176,7 @@ export function deskAnalyzer(sourceClient, symbols, limits = false, exposureRead
 
 // A durable interlock survives a crash between permission and broker acknowledgement.
 // A timeout/EOF after COMMIT is NOT grounds to retry, even after restarting Node.
+import {pinWorker} from './desk-scanner.mjs';
 export function livePort(lock, report, launch = spawn, journal) {
   return async (order, authorized, plan) => {
     const managing = Object.hasOwn(order, 'action');
@@ -162,6 +191,7 @@ export function livePort(lock, report, launch = spawn, journal) {
     if (process.env.MT5_MAX_ENTRY_DEVIATION_USD_BTCUSDC === '250') {
       env.MT5_MAX_ENTRY_DEVIATION_USD_BTCUSDC = '250';
     }
+    pinWorker(env,order.symbol);
     const child = launch(process.env.MT5_PYTHON, ['-u',join('mt5-bridge','live_entry.py'),mode],
       {windowsHide:true,stdio:['pipe','pipe','ignore'],env:{...env, MT5_TRADING_ENABLED:'1'}});
     let committed = false;

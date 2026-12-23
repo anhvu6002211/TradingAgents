@@ -5,9 +5,10 @@ import {existsSync, readFileSync, writeFileSync, unlinkSync} from 'node:fs';
 import {join} from 'node:path';
 import {z} from 'zod';
 import {tradingSymbols} from './deepseek-profile.mjs';
+import {pinWorker,roster} from './desk-scanner.mjs';
 
 const id=z.int().positive(), price=z.number().positive();
-const planSchema=z.strictObject({cycle:z.uuid(),symbol:z.enum(tradingSymbols),
+const planSchema=z.strictObject({cycle:z.uuid(),symbol:z.enum(process.env.DESK_SCANNER_TOP1==='1' && process.env.MT5_ALLOWED_SYMBOLS===roster ? roster.split(',') : tradingSymbols),
   side:z.enum(['buy','sell']),entry:price,stop:price,target:price.nullable(),volume:price,created_at_s:id});
 const recordSchema=z.strictObject({plan:planSchema,ticket:id,targets:z.array(price)})
   .refine(r=>(r.targets[0] ?? null)===r.plan.target);
@@ -56,6 +57,7 @@ export function limitPort({file,lock,journal,report,launch=spawn,now=Date.now}) 
       const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>
         /^(SystemRoot|WINDIR|TEMP|TMP|APPDATA|LOCALAPPDATA|USERPROFILE|MT5_(LOGIN|SERVER|TERMINAL_PATH|READONLY_ACCOUNT|ALLOWED_SYMBOLS|COSTS_CURRENCY|ESTIMATED_COSTS_PER_LOT_[A-Z]+|PER_TRADE_RISK_PCT|MAX_TOTAL_RISK_PCT))$/i.test(k)));
       if (process.env.MT5_MAX_ENTRY_DEVIATION_USD_BTCUSDC==='250') env.MT5_MAX_ENTRY_DEVIATION_USD_BTCUSDC='250';
+      pinWorker(env,record.plan.symbol);
       child=launch(process.env.MT5_PYTHON,['-u',join('mt5-bridge','live_entry.py'),'--limit-'+op],{
         windowsHide:true,stdio:['pipe','pipe','ignore'],env:{...env,DESK_LIMIT_WORKER:'1',MT5_TRADING_ENABLED:inspect?'0':'1'}});
       const lines=createInterface({input:child.stdout});

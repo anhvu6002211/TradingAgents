@@ -133,6 +133,12 @@ const PAGE = `<!doctype html>
     <h2 id="usage-title">Ngân sách AI · ngày UTC</h2>
     <div id="usage" class="stats muted">Chờ dữ liệu.</div>
   </section>
+  <section id="hold-diagnostics" aria-labelledby="hold-diagnostics-title">
+    <h2 id="hold-diagnostics-title">HOLD Diagnostics · truy vết chu kỳ</h2>
+    <div id="hold-diagnostics-summary" class="stats muted">Chưa có diagnostic record.</div>
+    <div id="hold-diagnostics-reasons" class="muted"></div>
+    <details><summary>Chu kỳ gần nhất</summary><div id="hold-diagnostics-cycles" class="scroll"></div></details>
+  </section>
   <section class="row" aria-label="Mô phỏng giao dịch">
     <a href="/simulator" target="_blank" rel="noopener noreferrer" style="color:#bfddfc;font-weight:600">Mở mô phỏng BTCUSDc ↗</a>
     <span class="muted">Tab riêng · Giá giả lập · Không gửi lệnh thật hay gọi AI</span>
@@ -190,7 +196,7 @@ const PAGE = `<!doctype html>
   <section id="shadow" aria-labelledby="shadow-title" hidden>
     <h2 id="shadow-title">Market Scanner V3 · Chỉ theo dõi</h2>
     <p id="shadow-status" role="status"></p>
-    <p class="muted">Quét mỗi giờ nếu 5 mã đều HOLD. Tối đa 3 ứng viên mới, không đặt lệnh. Các mốc là biến động sau phí giả định (bp), không phải PnL.</p>
+    <p id="shadow-description" class="muted">Quét mỗi giờ nếu 5 mã đều HOLD. Tối đa 3 ứng viên mới, không đặt lệnh. Các mốc là biến động sau phí giả định (bp), không phải PnL.</p>
     <div id="shadow-rows" class="scroll" tabindex="0" role="region" aria-label="Các lượt theo dõi gần nhất"></div>
     <details id="shadow-intelligence" hidden>
       <summary>V3.1.1 · Vì sao từng mã bị loại?</summary>
@@ -422,12 +428,18 @@ function renderShadow(s) {
   const panel=$('shadow'), note=$('shadow-status'), output=$('shadow-rows');
   panel.hidden = !s;
   if (!s) { note.textContent=''; output.textContent=''; return; }
-  const messages = {WAIT:'Chờ đủ 5 mã HOLD cùng giờ', READING:'Đang đọc dữ liệu',
+  const focused = s.focused === true;
+  const description = $('shadow-description');
+  if (description) description.textContent = focused
+    ? 'BTC + XAU cùng HOLD H1 → tối đa 1 ứng viên trong 27 mã phụ; Auto có thể đặt lệnh nếu đạt kiểm tra rủi ro.'
+    : 'Quét mỗi giờ nếu 5 mã đều HOLD. Tối đa 3 ứng viên mới, không đặt lệnh. Các mốc là biến động sau phí giả định (bp), không phải PnL.';
+  const messages = {WAIT: focused ? 'Chờ BTC và XAU cùng HOLD ở H1' : 'Chờ đủ 5 mã HOLD cùng giờ', READING:'Đang đọc dữ liệu',
     PAUSED:'Tạm dừng hoặc chưa xác minh kết nối', ERROR:'Chưa thể cập nhật Scanner',
     FAILED:'Lượt quét không hoàn tất', NO_DATA:'Không có dữ liệu đạt yêu cầu',
     HOLD:'Không có ứng viên mới', WATCH:'Đã ghi nhận ứng viên'};
   const waiting = s.status === 'WAIT' && Array.isArray(s.waiting) ? s.waiting : null;
-  note.textContent = (waiting && !waiting.length ? 'Đủ 5 HOLD · chờ lượt quét' : messages[s.status] || messages.ERROR) +
+  const readyText = focused ? 'BTC + XAU cùng HOLD · chờ lượt quét' : 'Đủ 5 HOLD · chờ lượt quét';
+  note.textContent = (waiting && !waiting.length ? readyText : messages[s.status] || messages.ERROR) +
     (waiting?.length ? ' · ' + waiting.join(' · ') : '') +
     (Number.isInteger(s.valid) && ['WATCH','HOLD','NO_DATA'].includes(s.status) ? ' · '+s.valid+'/29 mã qua kiểm tra' : '') +
     (s.status === 'WAIT' && Number.isInteger(s.attemptCount) ? ' · Số lượt quét đã lưu: '+s.attemptCount : '') +
@@ -435,9 +447,13 @@ function renderShadow(s) {
       ? ' · Lần gần nhất: '+new Date(s.lastAttempt.at).toLocaleString('vi-VN')+' · '+messages[s.lastAttempt.status] : '');
   const f = s.funnel;
   if (f && ['HOLD','WATCH','NO_DATA'].includes(s.status)) {
-    note.textContent += ' · Ngoài 5 mã chính: hợp lệ ' + f.extras + '/24 → đạt mẫu V3 và R/R ' + f.setup +
-      ' → đạt điểm ' + f.score + ' → danh sách rút gọn ' + f.shortlist + ' → hiển thị ' + f.shown;
+    note.textContent += focused
+      ? ' · Ngoài BTC/XAU: hợp lệ ' + f.extras + '/27 → đạt mẫu V3 và R/R ' + f.setup +
+        ' → đạt điểm ' + f.score + ' → danh sách rút gọn ' + f.shortlist + ' → hiển thị ' + f.shown
+      : ' · Ngoài 5 mã chính: hợp lệ ' + f.extras + '/24 → đạt mẫu V3 và R/R ' + f.setup +
+        ' → đạt điểm ' + f.score + ' → danh sách rút gọn ' + f.shortlist + ' → hiển thị ' + f.shown;
   }
+  if (focused && typeof s.review === 'string' && s.review) note.textContent += ' · ' + s.review;
   const rows=[];
   for (const run of Array.isArray(s.history) ? s.history : []) {
     if (!Array.isArray(run?.rows) || !Number.isFinite(run.at)) continue;
@@ -520,6 +536,7 @@ function renderManual(s) {
   if (a.selected) node.appendChild(document.createTextNode(' · '+a.message+' · Không tự thực hiện.'));
 }
 function disconnected() {
+  renderHoldDiagnostics(null);
   renderManual(null);
   renderCapital(null);
   renderShadow(null);
@@ -567,7 +584,8 @@ async function poll() {
     if (state.session && state.session !== s.liveSession) { location.reload(); return; }
     state.session = s.liveSession;
     state.scannerDemo = !!state.session && s.scannerDemo === true;
-    $('shadow-title').textContent = state.scannerDemo ? 'Scanner V3 · Top 1 → Main + 8 · DEMO' : 'Market Scanner V3 · Chỉ theo dõi';
+    $('shadow-title').textContent = state.scannerDemo ? 'Scanner V3 · Top 1 → Main + 8 · DEMO'
+      : (state.session && s.shadow?.focused === true ? 'Market Scanner V3 · Top 1 → 8 chuyên gia · LIVE' : 'Market Scanner V3 · Chỉ theo dõi');
     renderCapital(state.session ? s.capital : null);
     renderShadow(state.session ? s.shadow : null);
     state.auto = s.autoTrade === true; state.tradingEnabled = s.tradingEnabled === true;
@@ -602,6 +620,7 @@ async function poll() {
     state.markets = s.markets;
     renderTeam(s.markets);
     renderUsage(w?.usage);
+    renderHoldDiagnostics(s.diagnostics);
     connected = true;
     renderUpdates(state.session ? s.updates : null);
     renderRelease(state.session ? s.release : null);
@@ -670,6 +689,56 @@ function renderUsage(u) {
     + tile('Token vào / ra',n(u.inputTokens)+' / '+n(u.outputTokens),'Theo bộ đếm của Desk')
     + tile('Tổng token',n(u.inputTokens+u.outputTokens),cap(l.maxTokensPerDay))
     + tile('Chi phí ước tính '+(l.currency || ''),Number.isFinite(u.cost) ? n(u.cost) : 'Chưa có giá',cap(l.maxCostPerDay));
+}
+let diagnosticKey;
+function renderHoldDiagnostics(d) {
+  const summary = $('hold-diagnostics-summary');
+  const reasons = $('hold-diagnostics-reasons');
+  const cycles = $('hold-diagnostics-cycles');
+  if (!d || !Number.isSafeInteger(d.total_cycles)) {
+    diagnosticKey = null;
+    summary.textContent = 'Chưa nhận được nhật ký chẩn đoán.';
+    reasons.textContent = '';
+    cycles.textContent = '';
+    return;
+  }
+  const decisions = d.decisions || {};
+  const tile = (label, value) => '<div>'+esc(label)+'<b>'+esc(value ?? 0)+'</b></div>';
+  const n = decisions.BUY + decisions.SELL + decisions.HOLD;
+  const share = x => n ? x+' · '+(100*x/n).toFixed(1)+'%' : '—';
+  summary.innerHTML = tile('Chu kỳ gần nhất (tối đa '+d.window_limit+')', d.total_cycles)
+    + ['BUY','SELL','HOLD'].map(k => tile(k, share(decisions[k]))).join('')
+    + tile('Lỗi · không tính vào tỷ lệ', d.errors) + tile('Đề xuất có hướng → HOLD (lượt)',d.rejected_cycles);
+  const warnings = [d.read_error && 'Không đọc được lịch sử',d.write_errors && ('Lỗi ghi: '+d.write_errors),
+    d.skipped && ('Bỏ qua bản cũ, trùng hoặc không hợp lệ: '+d.skipped)].filter(Boolean);
+  const formatCounts = (label, values) => {
+    const entries = Object.entries(values || {}).sort((a,b) => b[1]-a[1]).slice(0,8);
+    return entries.length ? label + ': ' + entries.map(([k,v]) => k+' ('+v+')').join(' · ') : label + ': chưa có';
+  };
+  reasons.textContent = [ ...warnings,
+    formatCounts('Nguyên nhân HOLD chính', d.top_hold_reasons),
+    formatCounts('HOLD theo mã', d.hold_by_symbol),
+    formatCounts('Chuyên gia ghi rõ HOLD trong lượt HOLD', d.hold_by_agent),
+    formatCounts('HOLD theo tầng', d.hold_by_layer),
+  ].join(' | ');
+  const rows = (d.recent || []).slice(0,50);
+  const key = JSON.stringify(rows.map(r => r.metadata?.record_sha256));
+  if (key === diagnosticKey) return;
+  diagnosticKey = key;
+  cycles.innerHTML = rows.map(r => {
+    const title = [r.symbol,new Date(r.recorded_at).toLocaleString('vi-VN'),r.final_decision ?? 'Lỗi · không có tín hiệu',
+      r.failure_code || r.primary_hold_reason,r.first_blocking_layer,r.duplicate && 'Trùng'].filter(Boolean).join(' · ');
+    const team = r.agents.map(a=>[roles.find(([id])=>id===a.agent)?.[1] || a.agent,a.status,a.decision || '—',
+      Number.isFinite(a.confidence)?Number((a.confidence*100).toFixed(2))+'%':'—',a.duration_ms ?? '—']);
+    const rejected = r.rejected.map(p=>p.source+': '+p.decision).join(' · ');
+    return '<details><summary>'+esc(title)+'</summary><p>'+esc(r.cycle_id)+'</p>'+
+      (rejected ? '<p>Đề xuất không được giữ lại: '+esc(rejected)+'</p>' : '')+
+      (team.length ? table(['Chuyên gia','Trạng thái','Ý kiến','Tin cậy','Thời gian (ms)'],team) : 'Chưa có báo cáo chuyên gia.')+
+      '<p>'+esc('Trader: '+(r.trader || '—')+' → Main: '+(r.main.decision || '—')+' · Lý do: '+(r.main.reason || '—')+
+        ' · Rủi ro: '+(r.risk.decision || '—')+' · Thực thi: '+(r.execution.decision || 'chưa có xác nhận'))+'</p>'+
+      table(['Bộ lọc','Đầu vào','Đầu ra','Kết quả'],r.filters.map(f=>[f.layer,f.input_decision || '—',f.output_decision || '—',f.passed?'Đạt':f.reason_codes.join(', ')]))+
+      '<details><summary>Dữ liệu ghi nhận · — là thiếu thông tin</summary><pre>'+esc(JSON.stringify(r,null,2))+'</pre></details></details>';
+  }).join('') || 'Chưa có chu kỳ.';
 }
 
 // Local replay only. Never feed these rows into Desk state or execution.
@@ -1629,6 +1698,7 @@ export const deskPage = PAGE;
 export type WebDeps = {
   uiOnlyRoutes?: { role: string; model: string; status: "BLOCKED" }[];
   runner: ForexDeskRunner;
+  diagnostics?: { snapshot(): unknown };
   worker?: () => { lastPollAt: string | null; pollSeconds: number; usage: unknown; events: string[] };
   queue: Pick<OrderQueue, "snapshot" | "dismiss" | "clear">;
   live?: { session: string; scannerDemo?: true; status(): string; blocked(): boolean; managementStatus?(): string; limitStatus?(): string; liveLimits?: boolean;
@@ -1773,6 +1843,7 @@ async function handle(
       updates: deps.live?.updates?.status(),
       release: deps.live?.release?.status(),
       worker: deps.worker?.(),
+      diagnostics: deps.diagnostics?.snapshot() ?? null,
       paused: deps.runner.paused,
       analyzing: deps.runner.analyzing,
       markets,

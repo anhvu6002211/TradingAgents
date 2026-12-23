@@ -5,7 +5,26 @@ import { deskAnalyzer } from './deepseek-live.mjs';
 import { snapshotFixture } from './forex-context-fixture.mjs';
 import { readDecision } from '../.forex-desk/deepseek-live-build/forex/entry-contract.js';
 
+import {formatDeskEvent} from './deepseek-profile.mjs';
+
 const symbol = 'BTCUSDc';
+test('8/8 specialists cannot mask a failed XAU synthesis or expose the response',async()=>{
+  const name='XAUUSDc';
+  const client={model:'offline',async *stream({system}){
+    const main=system.startsWith('Synthesize');
+    yield {type:'text',block:'0',text:main?'private partial output':'Synthetic report'};
+    yield {type:'finish',reason:main?'error':'stop',usage:{inputTokens:1,outputTokens:1}};
+  }};
+  const analyze=deskAnalyzer(client,[name],true);
+  const result=await analyze(`Read-only Forex desk run for ${name}.`,new AbortController().signal,
+    undefined,{async callTool(){return snapshotFixture(name);}});
+  assert.equal(result.agents.length,8);
+  assert.equal(result.status,'failed');
+  assert.equal(result.failureCode,'MAIN_PROVIDER');
+  const error={type:'error',message:name+': private partial output',failureCode:result.failureCode};
+  assert.equal(formatDeskEvent(error),'error XAUUSDc MAIN_PROVIDER');
+  assert.equal(formatDeskEvent({...error,failureCode:'private partial output'}),'error XAUUSDc ANALYSIS_FAILED');
+});
 const hold = JSON.stringify({symbol, decision:'HOLD', entry:null, stop_loss:null, take_profit:[]});
 const marker = 'FINAL_DECISION';
 const parse = answer => readDecision(answer, symbol, marker);

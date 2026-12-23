@@ -28,6 +28,7 @@ import { Mt5McpClient } from "./mt5-mcp-client.js";
 import { OrderQueue } from "./order-queue.js";
 import { PositionManager, parsePositionProposal, positionEvalPrompt } from "./position-manager.js";
 import { startWebServer } from "./web.js";
+import { HoldDiagnosticsStore } from "./hold-diagnostics.js";
 
 type Json = Record<string, unknown>;
 
@@ -184,7 +185,7 @@ async function buildAnalyzer(): Promise<DeskDeps["analyze"]> {
     if (outcome.status !== "completed" && outcome.error)
       out(`  [AI ERROR] ${outcome.error.message ?? JSON.stringify(outcome.error)}`);
     const { valid, ...evidence } = review.summary();
-    return { ...evidence, answer: outcome.answer, usage: outcome.usage,
+    return { ...evidence, agentDiagnostics: review.diagnostics(), answer: outcome.answer, usage: outcome.usage,
       status: valid ? outcome.status : "failed",
       modelDenied: /please subscribe to model/i.test(outcome.error?.message ?? "") };
   };
@@ -267,6 +268,7 @@ async function main(): Promise<number> {
   };
   const tradingEnabled = false; // Analysis only, including manual confirmations.
   const audit = new AuditLog(auditPath(deskDir), out);
+  const diagnostics = new HoldDiagnosticsStore(join(deskDir, "hold-diagnostics.jsonl"));
   const controller = new AutoTradingController(join(deskDir, "auto-state.json"), (e) =>
     audit.append({ kind: e.kind as never, detail: e.detail }),
   );
@@ -282,6 +284,7 @@ async function main(): Promise<number> {
   let lastPollAt: string | null = null;
   const runner = new ForexDeskRunner({
     mt5,
+    diagnostics,
     analyze,
     budget,
     permissionVersion: () => controller.version,
@@ -339,6 +342,7 @@ async function main(): Promise<number> {
         role, model: routes[role] || "Chưa cấu hình", status: "BLOCKED" as const,
       })) } : {}),
       runner,
+      diagnostics,
       worker: () => ({ lastPollAt, pollSeconds, usage: budget.snapshot(), events: recentEvents }),
       queue,
       controller,

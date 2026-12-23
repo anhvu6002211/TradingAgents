@@ -36,5 +36,6 @@ export function packScratch(work,base) {
     opportunity:read('opportunity'),contract:read('entry-contract'),baseContract:read('entry-contract',base)});
   writeFileSync(path(work,'desk-runner'),result);
   for(const name of ['balanced-policy','entry-contract'])writeFileSync(path(work,name),read(name,base));
+  writeFileSync(path(work,'hold-diagnostics'),read('hold-diagnostics'));
   unlinkSync(path(work,'opportunity'));
 }

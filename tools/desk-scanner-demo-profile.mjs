@@ -69,7 +69,8 @@ async function run() {
     }
   }
   const runner=new api.ForexDeskRunner({...liveAnalysis(api.dailyCountLimit(env.FOREX_MAX_RUNS_PER_SYMBOL_PER_DAY)),
-    mt5, budget, emit, requiredAgents:api.FOREX_AGENT_NAMES, verifiedAnalysisClock:true, limitOrders:true,
+    // The demo scanner still requires all five primary markets to HOLD.
+    symbols:[...tradingSymbols], mt5, budget, emit, requiredAgents:api.FOREX_AGENT_NAMES, verifiedAnalysisClock:true, limitOrders:true,
     allowDataRecovery:()=>!controller.snapshot().emergencyStop, permissionVersion:()=>controller.version,
     analyze:api.deskAnalyzer(client,tradingSymbols,true)});
   const fresh=()=>!stopping && !runner.paused && !controller.snapshot().emergencyStop && !existsSync(lock) &&

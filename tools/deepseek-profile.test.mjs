@@ -12,7 +12,9 @@ import {BalancedAnalysisGate} from '../.forex-desk/eth-check-build/forex/balance
 
 const eth='ETHUSDc';
 const profile=liveAnalysis(dailyCountLimit('unlimited'));
-function setup({delay=false,missing=false,buy=false,auto=true,risk=10,exposed=false,holdFirst,breakout=false,lagOnce=false}={}) {
+// Keep ETH-specific recovery and execution coverage on a separate mock roster.
+const setupWithEth = options => setup({...options,symbols:[...tradingSymbols]});
+function setup({symbols=profile.symbols,delay=false,missing=false,buy=false,auto=true,risk=10,exposed=false,holdFirst,breakout=false,lagOnce=false}={}) {
   let now=Date.UTC(2026,0,6,1),armed=false,reads=0;
   const events=[],audit=[],orders=[];
   const mt5={async callTool(name,args){
@@ -39,7 +41,7 @@ function setup({delay=false,missing=false,buy=false,auto=true,risk=10,exposed=fa
   }};
   const controller={version:0,canAutoEntry:()=>armed};
   const port=kind=>async(order,authorized)=>{orders.push({kind,order,authorized:authorized()});return 'CONFIRMED';};
-  const {runner}=createLiveAutoDesk({...profile,mt5,limitOrders:true,now:()=>now,allowDataRecovery:()=>true,
+  const {runner}=createLiveAutoDesk({...profile,symbols,mt5,limitOrders:true,now:()=>now,allowDataRecovery:()=>true,
     emit:e=>events.push(e),budget:new AiBudgetGuard({maxRunsPerDay:Infinity,maxTokensPerDay:Infinity}),
     async analyze(prompt,signal,progress,tools){
       const symbol=/desk run for (\w+)\./.exec(prompt)[1];
@@ -78,18 +80,24 @@ test('H1 synchronization preserves setup cooldown, valid bar order, UTC cap and 
   assert.equal(gate.shouldAnalyze(input(23,360)).callsToday,1);
 });
 const startsFor=(f,s)=>f.events.filter(e=>e.type==='analysis-started'&&e.symbol===s);
-test('all five: mid-hour breakout and manual request do not move the next H1 close',async()=>{
+test('only gold and BTC: manual requests respect the roster without moving the next H1 close',async()=>{
   const f=setup({breakout:true,auto:false});
   await f.poll(); // first valid poll sets the baseline
   await f.poll(30*60000);
   await f.poll(15*60000);
-  assert.equal(f.runner.analyzeNow({symbol:eth}).started,true);
+  for(const symbol of ['EURUSDc','GBPUSDc',eth]){
+    const result=f.runner.analyzeNow({symbol});
+    assert.equal(result.started,false);
+    assert.match(result.reason,/không có trong cấu hình/);
+    assert.equal(startsFor(f,symbol).length,0);
+  }
+  assert.deepEqual(f.runner.analyzeNow({all:true}).symbols,['XAUUSDc','BTCUSDc']);
   await f.runner.idle();
   await f.poll(15*60000+7000); // first valid poll after 02:00, not 02:30
   await f.poll(10000);
-  for(const s of tradingSymbols){
+  for(const s of profile.symbols){
     const starts=startsFor(f,s);
-    assert.equal(starts.length,s===eth?3:2,s);
+    assert.equal(starts.length,3,s);
     assert.equal(starts[0].at,'2026-01-06T01:30:00.000Z');
     assert.equal(starts.at(-1).at,'2026-01-06T02:00:07.000Z');
     assert.match(starts.at(-1).trigger,/new closed H1 candle/);
@@ -100,7 +108,7 @@ test('all five: mid-hour breakout and manual request do not move the next H1 clo
   assert.equal(f.orders.length,0);
 });
 test('poll and context must agree on H1 before AI; recovery runs only once',async()=>{
-  const f=setup({auto:false,lagOnce:true});
+  const f=setupWithEth({auto:false,lagOnce:true});
   await f.poll();await f.poll(3600000);
   assert.equal(startsFor(f,eth).length,0);
   assert.ok(f.events.some(e=>e.symbol===eth && e.type==='recovery' && e.reason==='queued'));
@@ -110,7 +118,7 @@ test('poll and context must agree on H1 before AI; recovery runs only once',asyn
 });
 test('a busy symbol picks up the newest close once on the next poll, without overlap',async()=>{
   const entered=Promise.withResolvers(),release=Promise.withResolvers();
-  const f=setup({auto:false,holdFirst:()=>{entered.resolve();return release.promise;}});
+  const f=setupWithEth({auto:false,holdFirst:()=>{entered.resolve();return release.promise;}});
   await f.poll();await f.step(90*60000);await entered.promise;
   await f.step(30*60000);
   assert.equal(startsFor(f,eth).length,1);
@@ -119,27 +127,25 @@ test('a busy symbol picks up the newest close once on the next poll, without ove
   assert.equal(startsFor(f,eth)[1].at,'2026-01-06T03:00:10.000Z');
 });
 
-test('all five symbols run on eight consecutive H1 closes in one UTC day; no sixth-run cap',async()=>{
+test('only gold and BTC run on eight consecutive H1 closes; no sixth-run cap',async()=>{
   const f=setup();await f.poll();
   assert.equal(f.audit.length,0);
   for(let i=0;i<8;i++){await f.poll(3600000);await f.poll();}
-  assert.equal(profile.symbols.length,5);
-  for(const s of profile.symbols){
-    const starts=f.events.filter(e=>e.type==='analysis-started'&&e.symbol===s);
-    assert.equal(starts.length,8,s);
+  assert.deepEqual(f.runner.analysisStatus().map(m=>m.symbol),['XAUUSDc','BTCUSDc']);
+  for(const s of tradingSymbols){
+    assert.equal(startsFor(f,s).length,['XAUUSDc','BTCUSDc'].includes(s)?8:0,s);
   }
   assert.equal(f.events.some(e=>e.reason==='daily-call-limit'),false);
-  const signals=f.events.filter(e=>e.type==='signal'&&e.signal.symbol===eth);
-  assert.equal(signals.length,8);
+  const signals=f.events.filter(e=>e.type==='signal');
+  assert.equal(signals.length,16);
   assert.ok(signals.every(e=>!e.signal.watchOnly&&e.signal.agentsConsulted.length===8));
-  assert.deepEqual(profile.symbols,tradingSymbols);
   assert.equal(f.runner.analysisStatus().some(m=>m.watchOnly),false);
   assert.equal(f.orders.length,0);
 });
 for(const buy of ['MARKET','LIMIT']) {
   for(const [opts,status] of [[{},'LIVE_CONFIRMED'],[{auto:false},'DISABLED'],[{risk:11},'RISK_REJECTED'],[{exposed:true},'EXPOSURE']]) {
     test(`ETH ${buy} mock port: ${status}`,async()=>{
-      const f=setup({buy,...opts});await f.poll();await f.poll(3600000);
+      const f=setupWithEth({buy,...opts});await f.poll();await f.poll(3600000);
       assert.equal(f.audit.find(e=>e.symbol===eth).status,status);
       assert.deepEqual(f.orders.map(({kind,order,authorized})=>[kind,order.symbol,order.volume,order.stop_loss,order.take_profit,authorized]),
         status==='LIVE_CONFIRMED'?[[buy,eth,0.1,9,12,true]]:[]);
@@ -147,12 +153,12 @@ for(const buy of ['MARKET','LIMIT']) {
   }
 }
 test('unsupported ETH does not stop the original markets',async()=>{
-  const f=setup({missing:true});await f.poll();await f.poll(3600000);
+  const f=setupWithEth({missing:true});await f.poll();await f.poll(3600000);
   assert.deepEqual(f.audit.map(e=>e.symbol).sort(),tradingSymbols.filter(s=>s!==eth).sort());
   assert.match(f.runner.analysisStatus().find(m=>m.symbol===eth).dataIssue,/DATA_HOLD/);
 });
 for(const ms of [120000,181000])test(`stale poll before AI: bounded fresh retry after ${ms} ms`,async()=>{
-  const f=setup({delay:true});await f.poll();await f.poll(3600000);
+  const f=setupWithEth({delay:true});await f.poll();await f.poll(3600000);
   assert.ok(f.events.some(e=>e.type==='recovery'&&e.symbol===eth&&e.reason==='queued'));
   await f.poll(ms);await f.poll(10000);
   assert.equal(f.audit.filter(e=>e.symbol===eth).length,ms<180000?1:0);
@@ -167,7 +173,7 @@ test('mock read bridge sees the five-symbol roster but stays read-only',async t=
     const result=method==='initialize'?{protocolVersion:'2024-11-05'}:{structuredContent:{symbols:process.env.MT5_ALLOWED_SYMBOLS,trading:process.env.MT5_TRADING_ENABLED}};
     console.log(JSON.stringify({jsonrpc:'2.0',id,result}));});`;
   const client=new Mt5McpClient({command:process.execPath,args:['-e',mock],requestTimeoutMs:3000});
-  try {assert.deepEqual(await client.callTool('mt5_health_check',{}),{symbols:profile.symbols.join(','),trading:'0'});}
+  try {assert.deepEqual(await client.callTool('mt5_health_check',{}),{symbols:'EURUSDc,GBPUSDc,XAUUSDc,BTCUSDc,ETHUSDc',trading:'0'});}
   finally {client.close();}
   assert.equal(process.env.MT5_ALLOWED_SYMBOLS,tradingSymbols.join(','));
 });

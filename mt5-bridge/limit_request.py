@@ -4,7 +4,15 @@ from decimal import Decimal
 from uuid import UUID
 
 from order_exec import DESK_MAGIC, OrderRejectedError, positive, valid_volume
-from symbols import LIVE_DESK_SYMBOLS
+from symbols import LIVE_DESK_SYMBOLS, SCANNER_DESK_SYMBOLS
+import os
+
+
+def _limit_symbol(symbol):
+    pin = os.getenv('DESK_TOP1_WORKER_SYMBOL')
+    if pin is None:
+        return symbol in LIVE_DESK_SYMBOLS
+    return symbol == pin == os.getenv('MT5_ALLOWED_SYMBOLS') and pin in SCANNER_DESK_SYMBOLS
 
 
 @dataclass(frozen=True)
@@ -31,7 +39,7 @@ class LimitPlan:
             raise OrderRejectedError('inactive_limit')
 
     def _identity(self, constants):
-        if (self.symbol not in LIVE_DESK_SYMBOLS
+        if (not _limit_symbol(self.symbol)
                 or self.side not in ('buy', 'sell') or not isinstance(self.cycle, str)
                 or type(self.created_at_s) is not int or self.created_at_s <= 0
                 or not all(positive(x) for x in (self.entry, self.volume, self.stop))

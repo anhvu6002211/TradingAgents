@@ -8,10 +8,14 @@ from bridge_service import Mt5Service
 from mt5_connection import Mt5Connection, _default_loader
 from order_exec import LiveEntry, LiveLimit, LiveManagement, OrderRejectedError, TradingDisabledError
 from limit_request import LimitPlan
-from symbols import LEGACY_DESK_SYMBOLS, LIVE_DESK_SYMBOLS
+from symbols import LEGACY_DESK_SYMBOLS, LIVE_DESK_SYMBOLS, SCANNER_DESK_SYMBOLS
 
 
-def worker_symbols(raw):
+def worker_symbols(raw, pin=None):
+    if pin is not None:
+        if raw == pin and pin in SCANNER_DESK_SYMBOLS:
+            return (pin,)
+        raise SystemExit('Invalid single-symbol Desk worker')
     # Already running four-symbol Desks launch a fresh worker for every request.
     for roster in (LEGACY_DESK_SYMBOLS, LIVE_DESK_SYMBOLS):
         if raw == ','.join(roster):
@@ -31,7 +35,7 @@ def main():
             or not re.fullmatch(r'Exness-MT5Real[0-9]+', env.get('MT5_SERVER', ''))
             or env.get('MT5_COSTS_CURRENCY') != 'VNC' or env.get('MT5_PASSWORD')):
         raise SystemExit('Not a live Desk worker')
-    roster = worker_symbols(env.get('MT5_ALLOWED_SYMBOLS'))
+    roster = worker_symbols(env.get('MT5_ALLOWED_SYMBOLS'), env.get('DESK_TOP1_WORKER_SYMBOL'))
     args = json.loads(sys.stdin.readline(2048))
     if args.get('symbol') not in roster:
         raise SystemExit('Symbol outside active Desk profile')

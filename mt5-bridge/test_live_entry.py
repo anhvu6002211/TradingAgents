@@ -77,6 +77,18 @@ class LiveEntryTests(unittest.TestCase):
         self.assertEqual(self.fake.sent, [])
         return str(ctx.exception)
 
+    def test_top1_worker_accepts_only_one_matching_scanner_pin(self):
+        from live_entry import worker_symbols
+        from symbols import SCANNER_DESK_SYMBOLS
+        from scanner_hourly import NAMES
+        self.assertEqual(SCANNER_DESK_SYMBOLS, tuple(NAMES))
+        for symbol in SCANNER_DESK_SYMBOLS:
+            self.assertEqual(worker_symbols(symbol, symbol), (symbol,))
+        for raw, pin in [('AUDJPYc', None), ('AUDJPYc', 'GBPUSDc'), ('OTHER', 'OTHER'),
+                         (','.join(SCANNER_DESK_SYMBOLS), 'AUDJPYc')]:
+            with self.assertRaises(SystemExit):
+                worker_symbols(raw, pin)
+
     def test_ether_profile_and_mock_market_fill(self):
         from live_entry import worker_symbols
         old = 'EURUSDc,GBPUSDc,XAUUSDc,BTCUSDc'

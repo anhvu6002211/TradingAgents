@@ -43,6 +43,9 @@ def observe(api, request, now=time.time, wait=time.sleep, clock=time.monotonic):
     def collect(name):
         try:
             markets[name] = v3.snapshot(api, name, int(now()))
+            # Replace only the historical commission proxy. Bid/ask and spread caps stay intact.
+            if request.get('focused') is True and request.get('zeroCommission') is True:
+                markets[name]['fee_points'] = 0
         except InvalidData as exc:
             markets.pop(name, None)
             failures[name] = intel.failure(name, exc)
@@ -69,9 +72,10 @@ def observe(api, request, now=time.time, wait=time.sleep, clock=time.monotonic):
             retried.add(name)
             collect(name)  # replace the whole snapshot; never splice old and new bars
     cutoff = int(now())
-    result = dict(v3.rank(markets, cutoff), at=cutoff*1000, quotes=quotes)
+    primary = {'XAUUSDc', 'BTCUSDc'} if request.get('focused') is True else v3.FIVE
+    result = dict(v3.rank(markets, cutoff, primary), at=cutoff*1000, quotes=quotes)
     try:
-        details = intel.diagnostics(markets, cutoff, failures, result)
+        details = intel.diagnostics(markets, cutoff, failures, result, primary)
         for d in details:
             name = d['symbol']
             d['retry'] = name in retried
@@ -90,8 +94,9 @@ def main():
             or os.getenv('MT5_ALLOWED_SYMBOLS') != ','.join(v3.NAMES) or os.getenv('MT5_TRADING_ENABLED') != '0'):
         raise InvalidData('READ_ONLY_REQUIRED')
     request = json.loads(sys.stdin.buffer.readline(4096))
+    primary = {'XAUUSDc', 'BTCUSDc'} if request.get('focused') is True else v3.FIVE
     if (type(request['scan']) is not bool or not isinstance(request['quotes'], list)
-            or len(request['quotes']) > 24 or not set(request['quotes']) <= set(v3.NAMES) - v3.FIVE
+            or len(request['quotes']) > len(v3.NAMES) - len(primary) or not set(request['quotes']) <= set(v3.NAMES) - primary
             or not (request['scan'] or request['quotes'])):
         raise InvalidData('INVALID_REQUEST')
     conn = v3._connection()

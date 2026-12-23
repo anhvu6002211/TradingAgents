@@ -46,7 +46,7 @@ export function observations(raw, names, extras, run, freshRows) {
     if (picked!==(reason==='WATCHLIST') || (!extras.has(symbol))!==(reason==='PRIMARY')) return;
     const row={symbol,valid:true,h4,h1,m15,side,rr,spread,setup,score,reason,...freshness(d)};
     if (rejected.has(reason)) {
-      if (!side || !setup || !positive(source.entry) || !positive(source.fee) || source.fee>=source.entry) return;
+      if (!side || !setup || !positive(source.entry) || !(positive(source.fee) || (run.zeroCommission===true && source.fee===0)) || source.fee>=source.entry) return;
       const outcomes={};
       if (!freshRows) {
         if (!d.outcomes || typeof d.outcomes!=='object' || Array.isArray(d.outcomes)) return;

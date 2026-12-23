@@ -54,7 +54,7 @@ def explain(market, cutoff, features, choice):
     return row
 
 
-def diagnostics(markets, cutoff, failures, result):
+def diagnostics(markets, cutoff, failures, result, primary=v3.FIVE):
     details = dict(failures)
     moves = {c: [] for c in base.CURRENCIES}
     candidates = {}
@@ -70,7 +70,7 @@ def diagnostics(markets, cutoff, failures, result):
         if name[:6] in base.FX:
             moves[name[:3]].append(features[3])
             moves[name[3:6]].append(-features[3])
-        if name in v3.FIVE:
+        if name in primary:
             d['reason'] = 'PRIMARY'
         elif choice:
             candidates[name] = choice
@@ -91,7 +91,7 @@ def diagnostics(markets, cutoff, failures, result):
         details[row['symbol']]['reason'] = row['reason']
     # Only rejected extras with an actual flexible setup have a replay hypothesis.
     for name, d in details.items():
-        if name in v3.FIVE or not d.get('setup') or not d['valid'] or name in picked:
+        if name in primary or not d.get('setup') or not d['valid'] or name in picked:
             continue
         market = markets[name]
         snap = market['snapshot']

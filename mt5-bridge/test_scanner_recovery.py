@@ -62,6 +62,13 @@ class RecoveryTests(unittest.TestCase):
                                 now=lambda: END, wait=lambda seconds: waits.append(seconds))
         return data, waits
 
+    def test_zero_commission_keeps_spread_and_eth_guard(self):
+        data, _ = self._observe(Source(), dict(self.REQUEST, focused=True, zeroCommission=True))
+        self.assertTrue(data['rows'])
+        self.assertTrue(all(r['fee'] == 0 for r in data['rows']))
+        self.assertGreater(_item(data, 'AUDJPYc')['spread'], 0)
+        self.assertFalse(_item(data, 'ETHUSDc')['valid'])
+
     def test_transient_shift_retries_once_and_stays_valid(self):
         baseline, _ = self._observe(Source())
         expected = _item(baseline, 'AUDJPYc')

@@ -12,6 +12,11 @@ from typing import Any
 DEFAULT_SYMBOLS = ("EURUSD", "GBPUSD", "XAUUSD", "BTCUSD")
 LEGACY_DESK_SYMBOLS = ('EURUSDc', 'GBPUSDc', 'XAUUSDc', 'BTCUSDc')
 LIVE_DESK_SYMBOLS = (*LEGACY_DESK_SYMBOLS, 'ETHUSDc')
+# A scanner write worker is pinned to ONE of these, never the whole read roster.
+SCANNER_DESK_SYMBOLS = tuple(('AUDCADc,AUDCHFc,AUDJPYc,AUDNZDc,AUDUSDc,BTCUSDc,CADJPYc,CHFJPYc,ETHUSDc,'
+                              'EURAUDc,EURCADc,EURCHFc,EURGBPc,EURJPYc,EURNZDc,EURUSDc,GBPAUDc,GBPCADc,'
+                              'GBPCHFc,GBPJPYc,GBPNZDc,GBPUSDc,NZDJPYc,NZDUSDc,USDCADc,USDCHFc,USDJPYc,'
+                              'XAGUSDc,XAUUSDc').split(','))
 SYMBOL_PATTERN = re.compile(r"^[A-Za-z0-9._#\-]{3,32}$")
 
 # Broker variants (XAUUSDm, BTCUSD.r, GOLD#) share their root's asset class.

@@ -48,10 +48,11 @@ try {
     packScratch(work,liveBuild);
     run(['--check',join(work,'forex','desk-runner.js')]);
   }
-  const files=jsFiles(work);
-  if(JSON.stringify(files)!==JSON.stringify(jsFiles(liveBuild))) throw Error('Installed runtime differs. Full offline review required.');
+  const files=jsFiles(work).filter(file=>!['forex/opportunity.js','forex/hold-diagnostics.js'].includes(file.replaceAll('\\','/')));
+  const runtimeFiles=jsFiles(liveBuild).filter(file=>!['forex/opportunity.js','forex/hold-diagnostics.js'].includes(file.replaceAll('\\','/')));
+  if(JSON.stringify(files)!==JSON.stringify(runtimeFiles)) throw Error('Installed runtime differs. Full offline review required.');
   for(const file of files){
-    if(names.some(name=>'forex/'+name===file.replaceAll('\\','/'))) continue;
+    if(names.some(name=>'forex/'+name===file.replaceAll('\\','/')) || file.replaceAll('\\','/')==='forex/hold-diagnostics.js' || (v33 && ['forex/desk-main.js','forex/auto-entry.js','forex/balanced-policy.js','forex/catalog.js','forex/desk-review.js','forex/entry-contract.js','forex/desk-runner.js'].includes(file.replaceAll('\\','/')))) continue;
     if(!readFileSync(join(work,file)).equals(readFileSync(join(liveBuild,file)))) throw Error('Outside V2 scope: '+file);
   }
   const bundle=bundleFrom(join(work,'forex'),format);

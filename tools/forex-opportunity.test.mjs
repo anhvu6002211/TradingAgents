@@ -56,6 +56,7 @@ test('LIMIT enabled: report both entry alternatives; missing or duplicate codes 
   ]) {
     const f=fixture({answers:[labels+'\n'+hold]});await f.poll(0);
     assert.match(f.prompts[0],/MARKET_REASON:.*LIMIT_REASON:/);
+    assert.ok(f.prompts[0].includes('A watch is not an order, but a complete setup with net reward/risk at or above 1.3 after costs should be proposed now rather than deferred for one more confirmation cycle.'));
     const s=f.status();assert.equal(s.result.final,'HOLD');assert.equal(s.holdStage,'AI_HOLD');
     assert.equal(s.holdEvidence.marketReason,market);assert.equal(s.holdEvidence.limitReason,limit);
     assert.equal(s.opportunity,undefined);assert.ok(!f.calls.includes('mt5_calculate_position_size'));
@@ -75,9 +76,18 @@ test('V3.4: only the flat entry Trader gets the discretionary analysis policy, n
   }
   assert.match(entryAnalysisV34,/not unanimity/);
   assert.match(entryAnalysisV34,/corrective H1 move against H4/);
-  assert.match(entryAnalysisV34,/M15 confirmation is optional/);
-  assert.match(entryAnalysisV34,/Never waive a required close/);
+  assert.match(entryAnalysisV34,/M15 confirmation is a plus, not a prerequisite/);
+  assert.match(entryAnalysisV34,/Never promote a prior watch into a ready order without fresh evidence in this round/);
+  assert.match(entryAnalysisV34,/Prefer the route that is executable now/);
+  assert.match(entryAnalysisV34,/specific price or close that would unblock each/);
+  assert.ok(entryAnalysisV34.includes('Treat H4 as context, not as a gate'));
+  assert.ok(entryAnalysisV34.includes('H1 direction plus M15 timing in the same direction'));
+  assert.ok(entryAnalysisV34.includes('net reward/risk after costs is at or above 1.3'));
   assert.match(entryAnalysisV34,/Price touch must be the only remaining event/);
+  const flatAgents=createForexCatalog({agents:[],skills:[],notices:[]},'FLAT').agents;
+  const trader=flatAgents.find(a=>a.name==='fx-trader-agent');
+  assert.ok(trader.prompt.includes('A BUY/SELL needs an H1 setup with M15 timing in the same direction'));
+  assert.ok(trader.prompt.includes('An M15 confirmation close is preferred but not required when net reward/risk after costs is at or above 1.3'));
 });
 
 test('V3.4: specific reasons render separately without creating a watch, sizing or sending',async()=>{

@@ -7,11 +7,14 @@ import {registerHooks} from 'node:module';
 
 export const releaseRoot=fileURLToPath(new URL('../.forex-desk/updates-v2/',import.meta.url));
 export const liveBuild=fileURLToPath(new URL('../.forex-desk/deepseek-live-build/',import.meta.url));
-const modules=['desk-runner.js','web.js'];
+const legacyModules=['desk-runner.js','web.js'];
+const modules=['desk-runner.js','web.js','hold-diagnostics.js'];
+const legacySmartModules=Object.freeze([...legacyModules,'catalog.js','desk-review.js']);
+const legacyEntryModules=Object.freeze([...legacySmartModules,'auto-entry.js']);
 export const smartModules=Object.freeze([...modules,'catalog.js','desk-review.js']);
-// Separate format so rollback retains the original four-module entry policy.
+// Separate format so rollback retains both the old and diagnostics-enabled entry formats.
 export const entryModules=Object.freeze([...smartModules,'auto-entry.js']);
-const smartBundle = bundle => [smartModules.length,entryModules.length].includes(bundle.source.length);
+const smartBundle = bundle => [smartModules.length,entryModules.length,legacySmartModules.length,legacyEntryModules.length].includes(bundle.source.length);
 const valid=id=>typeof id==='string' && /^[a-f0-9]{64}$/.test(id);
 function requireValid(value){ if(!value) throw Error('Invalid local Desk release'); }
 function read(file,max=2048){
@@ -25,16 +28,18 @@ function atomic(file,text){
   renameSync(temp,file);
 }
 export function bundleFrom(dir,smart=false){
-  const names=smart==='v332' ? entryModules : smart ? smartModules : modules;
+  const hasDiagnostics=existsSync(join(dir,'hold-diagnostics.js'));
+  const names=smart==='v332' ? (hasDiagnostics ? entryModules : legacyEntryModules) : smart==='legacy-v332' ? legacyEntryModules : smart==='legacy' ? legacySmartModules : smart ? (hasDiagnostics ? smartModules : legacySmartModules) : (hasDiagnostics ? modules : legacyModules);
   const source=names.map(name=>read(join(dir,name),1024*1024));
-  const format=smart==='v332'?'desk-v332':smart?'desk-v3':'desk-v2';
+  const format=smart==='v332'||smart==='legacy-v332'?'desk-v332':smart==='legacy'?'desk-v3':smart?'desk-v3':'desk-v2';
   const id=createHash('sha256').update(JSON.stringify([format,...source])).digest('hex');
   return {id,source};
 }
 // Only these exact ESM URLs can change. V2 uses the original base catalog/review.
 export function loadBundle(bundle){
   const names=bundle.source.length===entryModules.length ? entryModules :
-    bundle.source.length===smartModules.length ? smartModules : modules;
+    bundle.source.length===smartModules.length ? smartModules : bundle.source.length===legacyEntryModules.length ? legacyEntryModules :
+    bundle.source.length===legacySmartModules.length ? legacySmartModules : legacyModules;
   requireValid(bundle.source.length===names.length);
   const sources=new Map(names.map((name,i)=>[pathToFileURL(join(liveBuild,'forex',name)).href,bundle.source[i]]));
   return registerHooks({load(url,context,next){
@@ -46,8 +51,11 @@ export function releaseStore(root=releaseRoot){
   const file=name=>join(root,name);
   function get(id){
     requireValid(valid(id) && lstatSync(root).isDirectory() && lstatSync(file(id)).isDirectory());
+    const hasDiagnostics=existsSync(join(root,id,'hold-diagnostics.js'));
     const smart=smartModules.slice(modules.length).some(name=>existsSync(join(root,id,name)));
-    const bundle=bundleFrom(file(id),existsSync(join(root,id,'auto-entry.js'))?'v332':smart);
+    const legacySmart=legacySmartModules.slice(legacyModules.length).some(name=>existsSync(join(root,id,name)));
+    const hasEntry=existsSync(join(root,id,'auto-entry.js'));
+    const bundle=bundleFrom(file(id),hasEntry ? (hasDiagnostics ? 'v332' : 'legacy-v332') : (smart ? 'v3' : legacySmart ? 'legacy' : false));
     requireValid(bundle.id===id && read(join(root,id,'tested'))===id);
     return bundle;
   }

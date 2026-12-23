@@ -1,7 +1,7 @@
-// One explicit 8795 roster for analysis, entry, LIMIT review and management.
+// Keep the full bridge roster for existing positions and pending LIMIT reviews.
 export const tradingSymbols = Object.freeze(['EURUSDc','GBPUSDc','XAUUSDc','BTCUSDc','ETHUSDc']);
 export function liveAnalysis(maxCallsPerUtcDay) {
-  return {symbols:[...tradingSymbols], recoveryWindowMs:180_000,
+  return {symbols:['XAUUSDc','BTCUSDc'], recoveryWindowMs:180_000,
     gate:{maxCallsPerUtcDay, syncToH1:true}};
 }
 
@@ -70,6 +70,9 @@ export function formatDeskEvent(event) {
     case 'error': {
       const msg = event.message;
       const target = tradingSymbols.find(s=>msg.startsWith(s)) ?? 'desk';
+      if (typeof event.failureCode === 'string' && /^(?:MAIN_(?:PROVIDER|CONTEXT|FILTER|CAP|FAILED)|MODEL_DENIED|RATE_LIMIT|SNAPSHOT|REVIEW_INVALID|CANCELLED|SPECIALIST_(?:FAILED|CAP)|REPORT_MISSING)$/.test(event.failureCode)) {
+        return `error ${target} ${event.failureCode}`;
+      }
       const reason = msg.startsWith('MT5 poll failed') ? 'MT5_POLL_FAILED' : /API từ chối|\b(401|403)\b/.test(msg) ? 'MODEL_DENIED'
         : /\b429\b|rate limit/i.test(msg) ? 'RATE_LIMIT' : /timeout|timed out/i.test(msg) ? 'TIMEOUT'
         : /abort/i.test(msg) ? 'ABORTED' : /không hoàn thành/.test(msg) ? 'INCOMPLETE' : 'ANALYSIS_FAILED';

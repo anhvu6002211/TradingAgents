@@ -18,7 +18,9 @@ import { management, manualReview, positionJournal } from './deepseek-management
 import { limitPort } from './deepseek-limit-port.mjs';
 import { limitReviewer } from './deepseek-limits.mjs';
 import { capitalDisplay } from './desk-capital.mjs';
-import { shadowScanner } from './desk-scanner.mjs';
+import { shadowScanner, roster, primaryPair } from './desk-scanner.mjs';
+import { topOne } from './desk-top1.mjs';
+import { coinCatalog } from './desk-coins.mjs';
 import { positionState } from './desk-hold.mjs';
 const capital = capitalDisplay();
 
@@ -29,7 +31,13 @@ const lock = join(dir,'unconfirmed.json');
 const baseURL = 'https://api.vilao.ai/v1';
 const model = 'chib/deepseek-v4.1-flash';
 const profile = liveAnalysis(dailyCountLimit(env.FOREX_MAX_RUNS_PER_SYMBOL_PER_DAY));
-const symbols = tradingSymbols; // management, LIMIT review and execution only
+const focused = env.DESK_SCANNER_TOP1 === '1';
+const symbols = focused ? roster.split(',') : tradingSymbols; // management and LIMIT review, not scheduled analysis
+if (focused && (env.DESK_SCANNER_SHADOW !== '1' || !deskPage.includes('id="shadow-description"') ||
+    profile.symbols.join(',') !== primaryPair.join(',') || symbols.some(symbol=>{
+      const fee=env['MT5_ESTIMATED_COSTS_PER_LOT_'+symbol.toUpperCase()];
+      return !/^\d+(?:\.\d+)?$/.test(fee??'') || !Number.isFinite(Number(fee));
+    }))) throw Error('Scanner Top 1 requires the tested UI, exact primary pair and verified cost settings.');
 if (process.argv.slice(2).join(' ') !== '--live' || env.FOREX_WEB_PORT !== '8795' || env.MT5_TRADING_ENABLED !== '0' ||
     env.MT5_READONLY_ACCOUNT !== 'real' || !/^\d+$/.test(env.MT5_LOGIN) || !/^Exness-MT5Real\d+$/.test(env.MT5_SERVER) ||
     !env.MT5_TERMINAL_PATH || !env.MT5_PYTHON || env.MT5_PASSWORD || env.MT5_COSTS_CURRENCY !== 'VNC' ||
@@ -41,7 +49,7 @@ const liveLimits = env.DESK_LIVE_LIMITS === '1';
 const contract = await import('../.forex-desk/deepseek-live-build/forex/entry-contract.js');
 const limitOrders = typeof contract.limitInstructions === 'string';
 if ((await import('../.forex-desk/deepseek-live-build/forex/auto-entry.js')).watchOnlyProtocol !== 1) {
-  throw Error('Rebuild Desk before starting the five-symbol analysis profile.');
+  throw Error('Rebuild Desk before starting the live analysis profile.');
 }
 if (liveLimits && (!limitOrders || contract.limitMinutes !== 60 ||
     (await import('../.forex-desk/deepseek-live-build/forex/auto-entry.js')).limitProtocol !== 1)) {
@@ -56,13 +64,21 @@ const fullModel = fullModelPool(model, env.DESK_FULL_MODELS, id => openAICompati
   if (url.href !== baseURL+'/chat/completions') throw new Error('Unexpected provider URL');
   return fetch(input,{...init,redirect:'error'});
 }}), () => fullModelGate({
-  ...controller.snapshot(), paused:runner.paused, analyzing:runner.analyzing,
+  ...controller.snapshot(), paused:runner.paused, analyzing:runner.analyzing || !!top?.idle(),
   uncertain, stopping, writing, reviewTask, managing:manager.idle, locked:()=>existsSync(lock),
   pending:()=>limits?.pending(), limitFile:()=>existsSync(limitFile), positions, checked:modelPositions.checked(checked),
 }), () => vilaoModelIds(providerKey));
 // No key in the read bridge or one-shot worker environment.
 delete env.TRADINGAGENTS_MODEL_API_KEY;
 mkdirSync(dir,{recursive:true});
+// Older isolated builds can still launch without the optional telemetry module.
+let diagnostics;
+if (deskPage.includes('id="hold-diagnostics"')) {
+  try {
+    const {HoldDiagnosticsStore} = await import('../.forex-desk/deepseek-live-build/forex/hold-diagnostics.js');
+    diagnostics = new HoldDiagnosticsStore(join(dir,'hold-diagnostics.jsonl'));
+  } catch { console.warn('Không thể mở nhật ký chẩn đoán HOLD.'); }
+}
 const events = [];
 const formatDeskEvent = createDeskEventFormatter();
 const stamp = () => new Date().toISOString();
@@ -96,7 +112,9 @@ function freezeLimits() {
   log('LIMIT: không xác nhận được trạng thái. Kiểm tra MT5 trước khi tiếp tục.');
 }
 async function send(order, authorized, plan, port=transport) {
-  if (!tradingSymbols.includes(order.symbol) || writing || blocked() || existsSync(limitFile) || !authorized()) return 'REFUSED';
+  if (!symbols.includes(order.symbol) || writing || blocked() || existsSync(limitFile) || !authorized()) return 'REFUSED';
+  // New entries are restricted to the pair or the exact in-flight Top 1 order.
+  if (!Object.hasOwn(order,'action') && !profile.symbols.includes(order.symbol) && !top?.owns(order)) return 'REFUSED';
   writing = true;
   try { return await port(order,()=>!blocked() && !existsSync(limitFile) && authorized(),plan); }
   finally { modelPositions.invalidate(); writing = false; }
@@ -110,7 +128,7 @@ function limitStatus() {
 const client = fullModel.client; // Each analysis captures one concrete client before its first await.
 // Reuse validated polls only. Never expose a position record to the model.
 let positionReadAt = 0;
-const desk = fullDesk({client, controller, ...profile, mt5, budget, limitOrders,
+const common = {client, controller, ...profile, mt5, budget, limitOrders, diagnostics,
   exposureReader: () => positionState({positions, checked:modelPositions.checked(positionReadAt),
     locked:!!(!checked || stopping || writing || uncertain || controller.snapshot().emergencyStop ||
       existsSync(lock) || limits?.pending() || existsSync(limitFile))}),
@@ -132,7 +150,8 @@ const desk = fullDesk({client, controller, ...profile, mt5, budget, limitOrders,
     if (line !== null) log(line);
     learning?.record(event);
   },
-});
+};
+const desk = fullDesk(common);
 const {runner} = desk;
 let starting=true, restart=null, interrupted=false;
 if (boot.restarted) runner.paused=true;
@@ -182,26 +201,40 @@ function disarm() {
 function updateGate() {
   return checkUpdateGate({flags:controller.snapshot(),checked:modelPositions.checked(checked),positions,
     locked:!!(stopping || uncertain || writing || reviewTask || manager.idle() || manual?.idle() || limits?.pending() ||
-      existsSync(lock) || existsSync(limitFile)),analyzing:runner.analyzing,scanning:shadow?.isBusy()??false});
+      existsSync(lock) || existsSync(limitFile)),analyzing:runner.analyzing || !!top?.idle(),scanning:shadow?.isBusy()??false});
 }
 const updates = deskUpdates({page:deskPage, gate:()=>release.queued()?'locked':updateGate()});
 const release = releaseQueue({store:boot.store,current:boot.current,gate:()=>{
   if (starting || updates.status().queued || runner.analysisStatus().some(m=>m.recovery==='queued') || fullModel.status().catalog==='loading') return 'locked';
   return updateGate();
 }});
-const shadow = env.DESK_SCANNER_SHADOW === '1' ? shadowScanner({
-  file:join(dir,'scanner-v3.json'), markets:()=>runner.analysisStatus(), settings:updates.rules,
-  // Old active bundles keep the original worker, including after a normal restart.
-  intelligence:deskPage.includes('id="shadow-diagnostics"'),
-  recovery:deskPage.includes('id="shadow-freshness"'),
-  allowed:()=>!stopping && !uncertain && !runner.paused && !controller.snapshot().emergencyStop &&
-    checked>0 && Date.now()-checked>=0 && Date.now()-checked<=25000 && !existsSync(lock),
+// send() owns the write mutex through the final authorization callback. Test
+// contention on admission, not inside that callback (it would reject its own write).
+const available=()=>{
+  const read=modelPositions.checked(positionReadAt), age=Date.now()-read;
+  return !starting && !stopping && !uncertain && !runner.paused && !controller.snapshot().emergencyStop &&
+    !runner.analyzing && !reviewTask && !limits?.pending() && !existsSync(limitFile) && !existsSync(lock) &&
+    positions.length===0 && checked>0 && read>0 && age>=0 && age<=25000;
+};
+const markets=()=>runner.analysisStatus();
+const extrasLog=[];
+const top=focused ? topOne({controller,markets,available,submit:common.submit,submitLimit:common.submitLimit,
+  create:opts=>fullDesk({...common,...opts,emit(event){
+    if(event.type==='signal'){extrasLog.unshift(event);extrasLog.splice(10);}
+    common.emit(event);
+  }})}) : null;
+const coins=top ? coinCatalog() : null;
+const zeroCommission=focused && symbols.every(s=>/^0(?:\.0+)?$/.test(env['MT5_ESTIMATED_COSTS_PER_LOT_'+s.toUpperCase()]));
+const shadow=top ? shadowScanner({file:join(dir,'scanner-v3-top1.json'),markets,focused:true,zeroCommission,
+  allowed:()=>available() && !writing,revision:()=>controller.version,onTop:top.onTop,
+  settings:updates.rules,
 }) : null;
-const web = startWebServer({port:8795,runner,controller,
-  live:{session:randomUUID(),updates,release,starting:()=>starting,fullModel,blocked,limitStatus,liveLimits,manual,shadow:()=>shadow?.view() ?? null,capital:()=>capital.view(checked,positions,journal),managementStatus:manager.status,status:()=>uncertain ? 'KHÓA: kết quả lệnh chưa rõ. Kiểm tra MT5 và nhật ký trước khi khởi động lại.' :
+const web = startWebServer({port:8795,runner,controller,diagnostics,
+  live:{session:randomUUID(),updates,release,starting:()=>starting,fullModel,blocked,limitStatus,liveLimits,manual,shadow:()=>shadow ? {...shadow.view(),focused:true,review:[top.status(),coins.status()].filter(Boolean).join(' · ')} : null,capital:()=>capital.view(checked,positions,journal),managementStatus:manager.status,status:()=>uncertain ? 'KHÓA: kết quả lệnh chưa rõ. Kiểm tra MT5 và nhật ký trước khi khởi động lại.' :
     `${Date.now()-checked > 25_000 ? 'Không xác minh được tài khoản / vị thế' : algo ? 'MT5 Algo: BẬT' : 'MT5 Algo: TẮT'} · ${last}`},
   worker:()=>({lastPollAt,pollSeconds:10,usage:budget.snapshot(),events}),
-  positions:()=>positions, signals:()=>runner.recentSignals().map(event=>{
+  positions:()=>positions, signals:()=>[...runner.recentSignals(),...extrasLog]
+    .sort((a,b)=>Date.parse(b.signal.at)-Date.parse(a.signal.at)).map(event=>{
     const s=event.signal;
     if (!limits || s?.ai?.order_type!=='LIMIT') return event;
     const receipt=limits.receiptFor(s.cycle_id);
@@ -215,7 +248,7 @@ const web = startWebServer({port:8795,runner,controller,
 function stop() {
   if (stopping) return;
   stopping = true;
-  shadow?.stop();
+  coins?.stop(); shadow?.stop(); top?.stop();
   disarm(); desk.stop(); web.close();
 }
 function interrupt() { interrupted=true; stop(); }
@@ -255,10 +288,12 @@ try {
         if (!limits?.pending() && !writing) manager.poll(positions);
         manual?.poll(positions);
         await runner.pollOnce();
+        if (!stopping) await top?.refresh();
         if (!stopping) void capital.refresh(mt5);
         if (!stopping) {
           updates.tick();
           void shadow?.poll();
+          if (!runner.paused && !controller.snapshot().emergencyStop && !writing && !uncertain && !shadow?.isBusy()) void coins?.poll();
         }
       }
       lastPollAt = stamp();
@@ -271,11 +306,11 @@ try {
     if (!stopping) await wait(10_000);
   }
 } finally {
-  stop(); await Promise.allSettled([runner.idle(),manager.idle(),manual?.idle()]); mt5.close();
+  stop(); await Promise.allSettled([runner.idle(),manager.idle(),manual?.idle(),top?.idle()]); mt5.close();
   await learning?.drain();
 }
 await finishHandoff(boot,restart,()=>checkUpdateGate({
   flags:controller.snapshot(), checked:modelPositions.checked(checked), positions,
   locked:!!(interrupted || uncertain || writing || reviewTask || manager.idle() || manual?.idle() || limits?.pending() ||
-    existsSync(lock) || existsSync(limitFile)), analyzing:runner.analyzing, scanning:shadow?.isBusy()??false,
+    existsSync(lock) || existsSync(limitFile)), analyzing:runner.analyzing || !!top?.idle(), scanning:shadow?.isBusy()??false,
 })===true);

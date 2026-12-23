@@ -13,7 +13,7 @@ from typing import Any
 ALLOWED_FUNCTIONS = frozenset({
     "initialize", "shutdown", "last_error", "version",
     "terminal_info", "account_info",
-    "symbols_total", "symbol_info", "symbol_info_tick",
+    "symbols_total", "symbols_get", "symbol_info", "symbol_info_tick",
     "copy_rates_from_pos", "copy_rates_range", "copy_ticks_from", "copy_ticks_range",
     "positions_total", "positions_get", "history_deals_get",
     "order_calc_profit", "order_calc_margin",

@@ -142,6 +142,34 @@ test("denied model reports an error, not a market HOLD", async () => {
   assert.equal(events.some(e => e.type === "signal"), false);
 });
 
+test("failed runs keep the full roster and usage, but only known failure codes reach reasons and events", async () => {
+  for (const failureCode of ["MAIN_PROVIDER", "private upstream text"]) {
+    const usage = { inputTokens: 12, outputTokens: 3 };
+    const { runner, events, budget } = desk("failed", {
+      analyze: async () => ({ agents: FOREX_AGENT_NAMES, status: "failed", usage, answer: "", failureCode }),
+    });
+    await runner.pollOnce(); await runner.idle();
+    const status = runner.analysisStatus()[0];
+    assert.equal(status.failed, true);
+    assert.equal(status.completed, 8);
+    assert.deepEqual(status.completedAgents, [...FOREX_AGENT_NAMES]);
+    assert.deepEqual(status.usage, usage);
+    assert.equal(status.result, null);
+    assert.equal(budget.snapshot().inputTokens, 12);
+    assert.equal(events.some(e => e.type === "signal"), false);
+    const errorEvent = events.find(e => e.type === "error");
+    assert.ok(status.failureReason);
+    assert.ok(errorEvent.message);
+    if (failureCode === "MAIN_PROVIDER") {
+      assert.match(status.failureReason, /MAIN_PROVIDER/);
+      assert.match(errorEvent.message, /MAIN_PROVIDER/);
+    } else {
+      assert.equal(status.failureReason.includes(failureCode), false);
+      assert.equal(JSON.stringify(events).includes(failureCode), false);
+    }
+  }
+});
+
 test("a rejected alternative does not veto an approved proposal; final sizing is still mandatory", async () => {
   for (const mode of ["BUY", "SELL", "same", "unverified", "finalDenied"]) {
     const decision = mode === "SELL" ? "SELL" : "BUY";

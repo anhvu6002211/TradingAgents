@@ -95,7 +95,7 @@ def snapshot(api, name, cutoff):
                 fee_points=median / 4, max_volume=info.volume_min)
 
 
-def rank(markets, cutoff):
+def rank(markets, cutoff, primary=FIVE):
     moves = {c: [] for c in base.CURRENCIES}
     choices = {}
     valid = 0
@@ -107,12 +107,12 @@ def rank(markets, cutoff):
         except InvalidData:
             continue
         valid += 1
-        if name not in FIVE:
+        if name not in primary:
             extras += 1
         if name[:6] in base.FX:
             moves[name[:3]].append(features[3])
             moves[name[3:6]].append(-features[3])
-        if choice and name not in FIVE:
+        if choice and name not in primary:
             choices[name] = choice
     strength = {c: {'bps': round(base.fsum(v) / len(v), 3) if v else None, 'pairs': len(v)}
                 for c, v in moves.items()}

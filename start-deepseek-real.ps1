@@ -1,6 +1,11 @@
 # Historical read-only by default. -Live selects the separate, initially OFF entry path.
 [CmdletBinding()]
-param([switch]$Live, [decimal]$CostsPerLotVnc, [switch]$LiveLimits, [string[]]$FullModels = @())
+param([switch]$Live, [decimal]$CostsPerLotVnc, [switch]$LiveLimits, [string[]]$FullModels = @(),
+      [switch]$ScannerTop1, [decimal]$ScannerCostsPerLotVnc)
+if ($ScannerTop1 -and (-not $Live -or $env:DESK_SCANNER_SHADOW -eq '0' -or
+    -not $PSBoundParameters.ContainsKey('ScannerCostsPerLotVnc') -or $ScannerCostsPerLotVnc -lt 0)) {
+    throw 'ScannerTop1 requires Live, scanner enabled and verified conservative round-trip fees per lot in VNC for all 27 secondary symbols. Use 0 only if verified.'
+}
 # Optional filter on ViLao discovery. Omit to show all IDs returned for the configured key.
 if ($FullModels.Count -gt 0 -and -not $Live) { throw 'The historical read-only profile has a fixed model.' }
 if ($FullModels.Count -gt 11) { throw 'At most 11 additional models.' }
@@ -75,7 +80,7 @@ foreach ($symbol in $symbols) { $vars['MT5_ESTIMATED_COSTS_PER_LOT_' + $symbol.T
 if ($Live) {
     $entry = Join-Path $PSScriptRoot 'tools\deepseek-live-main.mjs'
     $build = Join-Path $PSScriptRoot '.forex-desk\deepseek-live-build\forex'
-    foreach ($module in @('auto-entry.js', 'desk-review.js')) {
+    foreach ($module in @('auto-entry.js', 'desk-review.js', 'hold-diagnostics.js')) {
         if (-not (Test-Path -LiteralPath (Join-Path $build $module) -PathType Leaf)) {
             throw "Missing live build module: $module. Rebuild before starting: .\node_modules\.bin\tsc.cmd -p tsconfig.build.json --outDir .forex-desk/deepseek-live-build --noEmitOnError"
         }
@@ -94,6 +99,17 @@ if ($Live) {
     $vars['MT5_ALLOWED_SYMBOLS'] = $symbols -join ','
     foreach ($symbol in $symbols) {
         $vars['MT5_ESTIMATED_COSTS_PER_LOT_' + $symbol.ToUpperInvariant()] = $CostsPerLotVnc.ToString([Globalization.CultureInfo]::InvariantCulture)
+    }
+    if ($ScannerTop1) {
+        $vars['DESK_SCANNER_TOP1'] = '1'
+        $vars['MT5_ALLOWED_SYMBOLS'] = 'AUDCADc,AUDCHFc,AUDJPYc,AUDNZDc,AUDUSDc,BTCUSDc,CADJPYc,CHFJPYc,ETHUSDc,EURAUDc,EURCADc,EURCHFc,EURGBPc,EURJPYc,EURNZDc,EURUSDc,GBPAUDc,GBPCADc,GBPCHFc,GBPJPYc,GBPNZDc,GBPUSDc,NZDJPYc,NZDUSDc,USDCADc,USDCHFc,USDJPYc,XAGUSDc,XAUUSDc'
+        foreach ($symbol in $vars['MT5_ALLOWED_SYMBOLS'].Split(',')) {
+            if ($symbol -in @('BTCUSDc','XAUUSDc')) { continue }
+            $fee = $ScannerCostsPerLotVnc
+            if ($symbol -in $symbols -and $fee -lt $CostsPerLotVnc) { $fee = $CostsPerLotVnc }
+            $vars['MT5_ESTIMATED_COSTS_PER_LOT_' + $symbol.ToUpperInvariant()] = $fee.ToString([Globalization.CultureInfo]::InvariantCulture)
+        }
+        Write-Host 'Scanner Top 1 LIVE | 2 HOLD -> 1 of 27 | Auto OFF at startup'
     }
     Write-Host 'Full DeepSeek | LIVE REAL | Auto OFF | PAYG, no monetary cap | market evidence to ViLao | http://127.0.0.1:8795/ | Ctrl+C to stop'
 } else {
