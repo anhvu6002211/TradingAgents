@@ -85,6 +85,7 @@ def build_candles(
     missing_intraweek = 0
     weekend_gaps = 0
     session_breaks = 0
+    gap_details: list[dict[str, Any]] = []
     previous_server_ts: int | None = None
     seen: set[int] = set()
 
@@ -130,12 +131,21 @@ def build_candles(
             gap = server_ts - previous_server_ts
             if gap > tf:
                 missing = gap // tf - 1
+                detail = {
+                    "from_utc": iso_utc(previous_server_ts - offset_seconds),
+                    "to_utc": iso_utc(server_ts - offset_seconds),
+                    "missing": missing,
+                }
                 if allow_weekend_gap and _spans_weekend(previous_server_ts, server_ts):
                     weekend_gaps += 1
+                    detail["kind"] = "WEEKEND_GAP"
                 elif gap - tf <= max_session_break_seconds:
                     session_breaks += 1
+                    detail["kind"] = "SESSION_BREAK"
                 else:
                     missing_intraweek += missing
+                    detail["kind"] = "MISSING_BARS"
+                gap_details.append(detail)
         seen.add(server_ts)
         previous_server_ts = server_ts
         candles.append({
@@ -189,6 +199,7 @@ def build_candles(
         "missing_bars_intraweek": missing_intraweek,
         "weekend_gaps": weekend_gaps,
         "session_breaks": session_breaks,
+        "gap_details": gap_details[:32],
         "last_closed_open_utc": candles[-1]["time_utc"] if candles else None,
         "last_closed_close_utc": iso_utc(last_close_utc) if last_close_utc else None,
         "age_seconds_since_last_close": round(age, 1) if age is not None else None,

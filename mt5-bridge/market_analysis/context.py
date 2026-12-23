@@ -98,7 +98,9 @@ class ContextBuilder:
                 'quality': {'closed_candles_only': True, 'volume_type': 'broker_tick_volume',
                             'real_order_flow_available': False,
                             'gaps': {tf: sum(b.time - a.time != PERIODS[tf] for a, b in zip(rows, rows[1:]))
-                                     for tf, rows in frames.items()}},
+                                     for tf, rows in frames.items()},
+                            'gap_details': {tf: snapshot['timeframes'][tf]['quality'].get('gap_details', [])[:32]
+                                            for tf in PERIODS}},
                 'quote': quote, 'regime': {**regimes, 'alignment': alignment(regimes)},
                 'profile_method': {'timeframe': 'M15', 'distribution': 'uniform_across_touched_buckets',
                                    'width_mode': 'auto_per_window' if profile_width is None else 'fixed',

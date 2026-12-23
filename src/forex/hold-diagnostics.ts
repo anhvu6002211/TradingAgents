@@ -9,6 +9,7 @@ export const HOLD_REASON_CODES = [
   "STALE_MARKET_DATA", "INVALID_MARKET_DATA", "SPREAD_REJECTED", "RR_REJECTED", "RISK_REJECTED",
   "EXECUTION_BLOCKED", "INTERNAL_ERROR", "NOT_PROVIDED", "FEE_UNVERIFIED", "RISK_UNVERIFIED",
   "TEAM_INCOMPLETE", "WAIT_CONFIRMATION", "EXPOSURE", "INTERRUPTED", "INVALID_PROPOSAL", "HIGH_COST",
+  "DATA_GAP", "TREND_CONFLICT", "NO_STRUCTURE", "RETEST_REQUIRED", "LOW_NET_RR",
 ] as const;
 export type HoldReasonCode = typeof HOLD_REASON_CODES[number];
 
@@ -17,12 +18,20 @@ type CycleInput = {
   at: string; final: Decision | null; stage?: string; dataReason?: string; failureCode?: string;
   agents?: AgentDiagnostic[]; signal?: DeskSignal; mainDecision?: Decision; trader?: Decision;
   duplicate?: boolean; reason?: string | null; marketReason?: string | null; limitReason?: string | null;
-  wait?: string | null; teamComplete?: boolean; challengerApproved?: boolean;
+  reasonExcerpt?: string; wait?: string | null; teamComplete?: boolean; challengerApproved?: boolean;
 };
 
 function primary(input: CycleInput): HoldReasonCode {
+  const structured = [input.reason, input.marketReason, input.limitReason]
+    .find(value => typeof value === 'string' && HOLD_REASON_CODES.includes(value as HoldReasonCode));
+  if (structured) {
+    if (structured === 'LOW_NET_RR') return 'RR_REJECTED';
+    if (structured === 'DATA_GAP') return 'DATA_GAP';
+    return structured as HoldReasonCode;
+  }
   switch (input.stage) {
-    case 'DATA': return /STALE|đã cũ|quá hạn|hết hạn|not fresh/i.test(input.dataReason ?? '')
+    case 'DATA': return /DATA_GAP|missing \d+ nến|data gap/i.test(input.dataReason ?? '') ? 'DATA_GAP'
+      : /STALE|đã cũ|quá hạn|hết hạn|not fresh/i.test(input.dataReason ?? '')
       ? 'STALE_MARKET_DATA' : 'INVALID_MARKET_DATA';
     case 'TEAM': return 'TEAM_INCOMPLETE';
     case 'TRADER': return input.trader && input.trader !== input.mainDecision ? 'AGENT_DISAGREEMENT' : 'INVALID_PROPOSAL';
@@ -88,7 +97,7 @@ export function makeDiagnosticRecord(input: CycleInput) {
     market_snapshot: {tick_time_utc:state.tick_time_utc,bid:state.bid,ask:state.ask,spread_points:state.spread_points,
       last_closed_h1_open_utc:state.last_closed_h1_open_utc,h1_valid:state.h1_valid,h1_stale:state.h1_stale,tick_fresh:state.tick_fresh},
     agents, main:{available:!!main,decision:main,status:signal?.ai?.status,reason:input.reason,market_reason:input.marketReason,
-      limit_reason:input.limitReason,wait:input.wait,explicit_votes:votes.length,
+      limit_reason:input.limitReason,reason_excerpt:input.reasonExcerpt,wait:input.wait,explicit_votes:votes.length,
       matching_votes:main && votes.length ? votes.filter(a=>a.decision===main).length : null,consensus_required:null},
     trader:input.trader,challenger_approved:input.challengerApproved,filters,
     risk:{available:!!check && !['NOT_CHECKED','UNAVAILABLE'].includes(check.status),decision:check?.status,

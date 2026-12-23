@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { AiBudgetGuard } from "../dist/forex/ai-budget.js";
 import { createForexCatalog, FOREX_AGENT_NAMES } from "../dist/forex/catalog.js";
 import { ForexDeskRunner } from "../dist/forex/desk-runner.js";
-import { contextSession, validContext } from "../dist/forex/market-context.js";
+import { contextSession, validContext, checkContext } from "../dist/forex/market-context.js";
 import { defaultPython, MT5_ALLOWED_TOOLS, Mt5McpClient } from "../dist/forex/mt5-mcp-client.js";
 import { createMt5Tools } from "../dist/forex/mt5-tools.js";
 import { contextFixture, snapshotFixture, ready, reportsFor, riskRun, sizeArgs, sized } from "./forex-context-fixture.mjs";
@@ -11,6 +11,12 @@ import { contextFixture, snapshotFixture, ready, reportsFor, riskRun, sizeArgs, 
 const symbol = "EURUSDc";
 const tool = "mt5_get_market_context";
 const now = Date.UTC(2026, 0, 5, 12);
+
+test("DATA_GAP reason preserves timeframe, count and UTC interval", () => {
+  const result = checkContext({schema_version:1,status:"UNAVAILABLE",reason:"DATA_GAP:H4:missing=2:2026-01-05T00:00:00Z..2026-01-05T08:00:00Z"}, symbol, now);
+  assert.match(result, /Thiếu 2 nến H4 \(DATA_GAP\)/);
+  assert.match(result, /2026-01-05T00:00:00Z/);
+});
 
 test("all 8 agents have the context tool, none have execution tools", () => {
   assert.ok(MT5_ALLOWED_TOOLS.has(tool));

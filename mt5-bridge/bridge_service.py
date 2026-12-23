@@ -52,9 +52,15 @@ def _context_failure(exc: InvalidData, snapshot: dict, cutoff: float) -> str:
 
 
 def _desk_hold_reason(snapshot: dict) -> str:
-    """Diagnose an already rejected snapshot without copying broker text or fetching again."""
+    """Diagnose an already rejected snapshot with bounded candle-gap evidence."""
     for tf in ('H4', 'H1', 'M15'):
         quality = snapshot['timeframes'][tf]['quality']
+        if quality.get('missing_bars_intraweek', 0) > 0:
+            details = quality.get('gap_details') or []
+            missing = next((d for d in details if d.get('kind') == 'MISSING_BARS'), None)
+            if missing:
+                return (f"DATA_GAP:{tf}:missing={missing['missing']}:{missing['from_utc']}..{missing['to_utc']}")
+            return f'DATA_GAP:{tf}:missing={quality["missing_bars_intraweek"]}'
         if not quality['valid']:
             return f'{tf}_INVALID'
         if quality['stale']:
@@ -337,6 +343,11 @@ class Mt5Service:
             reasons.append(f"spread {tick.get('spread_points')} points exceeds limit {max_spread:g}")
         for tf, data in series.items():
             q = data["quality"]
+            if q.get("missing_bars_intraweek", 0) > 0:
+                details = q.get("gap_details") or []
+                missing = next((d for d in details if d.get("kind") == "MISSING_BARS"), None)
+                suffix = (f" {missing['from_utc']}..{missing['to_utc']}" if missing else "")
+                reasons.append(f"{tf} data gap: {q['missing_bars_intraweek']} missing bar(s){suffix}")
             if not q["valid"]:
                 reasons.append(f"{tf} data invalid: " + "; ".join(q["errors"]))
             if q["stale"]:

@@ -167,6 +167,13 @@ export function checkContext(raw: unknown, symbol: string, now: number): MarketC
   const parsed = schema.safeParse(raw);
   if (!parsed.success) {
     const hold = unavailableContext.safeParse(raw);
+    if (hold.success) {
+      const gap = /^DATA_GAP:(H4|H1|M15):missing=(\d+)(?::(.+)\.\.(.+))?$/.exec(hold.data.reason);
+      if (gap) {
+        const interval = gap[3] && gap[4] ? ` ${gap[3]}..${gap[4]}` : "";
+        return `Thiếu ${gap[2]} nến ${gap[1]} (DATA_GAP)${interval}. MT5 chưa cung cấp đủ lịch sử đóng.`;
+      }
+    }
     return (hold.success && holdMessages.get(hold.data.reason)) || "Phản hồi dữ liệu thị trường không hợp lệ.";
   }
   const c = parsed.data;

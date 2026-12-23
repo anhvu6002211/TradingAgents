@@ -173,6 +173,10 @@ function holdEvidence(result: AnalysisResult, signal: DeskSignal, compareEntries
   const main = signal.ai;
   const matched = signal.prechecks?.filter(c => c.matches) ?? [];
   const lines = result.answer.trim().split(/\r?\n/).slice(0, -1).map(line => line.trim().toUpperCase());
+  const excerpt = result.answer.trim().split(/\r?\n/)
+    .filter(line => /^(?:MARKET_REASON|LIMIT_REASON|HOLD_REASON|WAIT_FOR):/i.test(line.trim()))
+    .slice(0, 5).map(line => line.trim().slice(0, 240)).join("\n")
+    .replace(/(?:api[_ -]?key|password|bearer|secret|token)\s*[:=]\s*\S+/gi, "$1=[REDACTED]");
   const label = (prefix: string, values: readonly string[]) => {
     const tags = lines.filter(line => line.startsWith(prefix));
     const value = tags.length === 1 ? tags[0]!.slice(prefix.length).trim() : "";
@@ -187,6 +191,7 @@ function holdEvidence(result: AnalysisResult, signal: DeskSignal, compareEntries
       marketReason: label("MARKET_REASON:", reasonCodes),
       limitReason: label("LIMIT_REASON:", reasonCodes),
     } : {}),
+    ...(excerpt ? {reasonExcerpt: excerpt} : {}),
     wait: main && main.decision !== "HOLD" && main.status !== "READY_TO_EXECUTE"
       ? (main.trigger?.kind === "M15_CLOSE_ABOVE" || main.trigger?.kind === "M15_CLOSE_BELOW" ? main.trigger.kind : main.conditions.length ? "OTHER" : null)
       : wait,
@@ -784,7 +789,7 @@ export class ForexDeskRunner {
           ...(plan ? {trader:plan.decision} : {}), ...(main ? {mainDecision:main.decision} : {}),
           ...(signal ? {signal, teamComplete:completeTeam, duplicate:progress.result?.duplicate === true} : {}),
           ...(evidence ? {reason:evidence.reason, wait:evidence.wait, marketReason:evidence.marketReason ?? null,
-            limitReason:evidence.limitReason ?? null} : {}),
+            limitReason:evidence.limitReason ?? null, reasonExcerpt:evidence.reasonExcerpt} : {}),
           ...(main && main.decision !== 'HOLD' && result?.challenger ? {
             challengerApproved:challengerApproves(result.challenger.report,main.proposal_id)} : {}),
         }));

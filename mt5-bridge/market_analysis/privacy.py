@@ -74,11 +74,22 @@ def _project(context, cutoff):
         raise InvalidData('INVALID_QUALITY')
 
     gaps, frames = {}, {}
+    gap_details = {}
     for tf, period in PERIODS.items():
         gap = quality['gaps'][tf]
         if type(gap) is not int or not 0 <= gap < 2000:
             raise InvalidData('INVALID_GAPS')
         gaps[tf] = gap
+        raw_details = quality.get('gap_details', {}).get(tf, [])
+        if not isinstance(raw_details, list):
+            raise InvalidData('INVALID_GAPS')
+        gap_details[tf] = [
+            {'kind': d['kind'], 'missing': d['missing'], 'from_utc': d['from_utc'], 'to_utc': d['to_utc']}
+            for d in raw_details[:32]
+            if isinstance(d, dict) and d.get('kind') in {'MISSING_BARS', 'WEEKEND_GAP', 'SESSION_BREAK'}
+            and type(d.get('missing')) is int and 0 <= d['missing'] < 2000
+            and all(isinstance(d.get(k), str) for k in ('from_utc', 'to_utc'))
+        ]
         frame = context['regime'][tf]
         state = frame['regime']
         if type(state) is not str or state not in REGIMES:
@@ -96,7 +107,7 @@ def _project(context, cutoff):
         'schema_version': SCHEMA_VERSION, 'status': 'OK', 'symbol': symbol,
         'source': 'market_analysis', 'as_of_utc': utc(as_of),
         'quality': {'closed_candles_only': True, 'volume_type': 'broker_tick_volume',
-                    'real_order_flow_available': False, 'gaps': gaps},
+                    'real_order_flow_available': False, 'gaps': gaps, 'gap_details': gap_details},
         'regime': {**frames, 'alignment': combined},
         'm15_profile': _profile(context['m15_profile'], end=end),
         'sessions': {
