@@ -179,8 +179,10 @@ function holdEvidence(result: AnalysisResult, signal: DeskSignal, compareEntries
     .replace(/(?:api[_ -]?key|password|bearer|secret|token)\s*[:=]\s*\S+/gi, "$1=[REDACTED]");
   const label = (prefix: string, values: readonly string[]) => {
     const tags = lines.filter(line => line.startsWith(prefix));
-    const value = tags.length === 1 ? tags[0]!.slice(prefix.length).trim() : "";
-    return main?.decision === "HOLD" && values.includes(value) ? value : null;
+    if (tags.length !== 1) return null;
+    // Accept one leading code; bounded explanatory text after a separator is ignored.
+    const code = tags[0]!.slice(prefix.length).trim().split(/[\s—–:;,.(]/)[0] ?? "";
+    return main?.decision === "HOLD" && values.includes(code) ? code : null;
   };
   const wait = label("WAIT_FOR:", waitCodes);
   const exposure = result.exposure === "FLAT" || result.exposure === "OCCUPIED" ? result.exposure : "UNKNOWN";

@@ -68,6 +68,20 @@ test('LIMIT enabled: report both entry alternatives; missing or duplicate codes 
   }
 });
 
+test('REASON lines: first valid code wins, bounded explanation is ignored, invalid and duplicate lines stay null',async()=>{
+  for(const [labels,market,limit] of [
+    ['MARKET_REASON: WAIT_CONFIRMATION — chờ nến M15 đóng trên kháng cự\nLIMIT_REASON: NO_LEVEL — chưa có vùng LIMIT độc lập','WAIT_CONFIRMATION','NO_LEVEL'],
+    ['MARKET_REASON: BREAK_ABOVE — close above resistance first\nLIMIT_REASON: LOW_NET_RR: net reward/risk after costs is 1.1','BREAK_ABOVE','LOW_NET_RR'],
+    ['MARKET_REASON: NO_STRUCTURE — no actionable pattern\nMARKET_REASON: DATA_GAP — duplicate line must not upgrade\nLIMIT_REASON: PRIVATE_FIXTURE — not a code',null,null],
+    ['MARKET_REASON: PRIVATE_FIXTURE — explanation first\nLIMIT_REASON: explanation before WAIT_SETUP',null,null],
+  ]) {
+    const f=fixture({answers:[labels+'\n'+hold]});await f.poll(0);
+    const s=f.status();assert.equal(s.result.final,'HOLD');assert.equal(s.holdStage,'AI_HOLD');
+    assert.equal(s.holdEvidence.marketReason,market);assert.equal(s.holdEvidence.limitReason,limit);
+    assert.equal(s.opportunity,undefined);assert.ok(!f.calls.includes('mt5_calculate_position_size'));
+  }
+});
+
 test('V3.4: only the flat entry Trader gets the discretionary analysis policy, never the challenger',()=>{
   for(const exposure of [undefined,'FLAT','OCCUPIED','UNKNOWN']){
     const {agents}=createForexCatalog({agents:[],skills:[],notices:[]},exposure);

@@ -14,7 +14,11 @@ const legacyEntryModules=Object.freeze([...legacySmartModules,'auto-entry.js']);
 export const smartModules=Object.freeze([...modules,'catalog.js','desk-review.js']);
 // Separate format so rollback retains both the old and diagnostics-enabled entry formats.
 export const entryModules=Object.freeze([...smartModules,'auto-entry.js']);
-const smartBundle = bundle => [smartModules.length,entryModules.length,legacySmartModules.length,legacyEntryModules.length].includes(bundle.source.length);
+// V3.4 includes the strict market-context schema in the release hash and loader overlay.
+export const contextModules=Object.freeze([...modules,'market-context.js']);
+export const contextEntryModules=Object.freeze([...contextModules,'catalog.js','desk-review.js','auto-entry.js']);
+const smartBundle = bundle => [smartModules.length,entryModules.length,legacySmartModules.length,legacyEntryModules.length,
+  contextModules.length,contextEntryModules.length].includes(bundle.source.length);
 const valid=id=>typeof id==='string' && /^[a-f0-9]{64}$/.test(id);
 function requireValid(value){ if(!value) throw Error('Invalid local Desk release'); }
 function read(file,max=2048){
@@ -29,16 +33,17 @@ function atomic(file,text){
 }
 export function bundleFrom(dir,smart=false){
   const hasDiagnostics=existsSync(join(dir,'hold-diagnostics.js'));
-  const names=smart==='v332' ? (hasDiagnostics ? entryModules : legacyEntryModules) : smart==='legacy-v332' ? legacyEntryModules : smart==='legacy' ? legacySmartModules : smart ? (hasDiagnostics ? smartModules : legacySmartModules) : (hasDiagnostics ? modules : legacyModules);
+  const names=smart==='v34' ? contextEntryModules : smart==='v332' ? (hasDiagnostics ? entryModules : legacyEntryModules) : smart==='legacy-v332' ? legacyEntryModules : smart==='legacy' ? legacySmartModules : smart ? (hasDiagnostics ? smartModules : legacySmartModules) : (hasDiagnostics ? modules : legacyModules);
   const source=names.map(name=>read(join(dir,name),1024*1024));
-  const format=smart==='v332'||smart==='legacy-v332'?'desk-v332':smart==='legacy'?'desk-v3':smart?'desk-v3':'desk-v2';
+  const format=smart==='v34'?'desk-v34':smart==='v332'||smart==='legacy-v332'?'desk-v332':smart==='legacy'?'desk-v3':smart?'desk-v3':'desk-v2';
   const id=createHash('sha256').update(JSON.stringify([format,...source])).digest('hex');
   return {id,source};
 }
 // Only these exact ESM URLs can change. V2 uses the original base catalog/review.
 export function loadBundle(bundle){
-  const names=bundle.source.length===entryModules.length ? entryModules :
+  const names=bundle.source.length===contextEntryModules.length ? contextEntryModules : bundle.source.length===entryModules.length ? entryModules :
     bundle.source.length===smartModules.length ? smartModules : bundle.source.length===legacyEntryModules.length ? legacyEntryModules :
+    bundle.source.length===contextModules.length ? contextModules : bundle.source.length===contextSmartModules.length ? contextSmartModules :
     bundle.source.length===legacySmartModules.length ? legacySmartModules : legacyModules;
   requireValid(bundle.source.length===names.length);
   const sources=new Map(names.map((name,i)=>[pathToFileURL(join(liveBuild,'forex',name)).href,bundle.source[i]]));
@@ -55,7 +60,7 @@ export function releaseStore(root=releaseRoot){
     const smart=smartModules.slice(modules.length).some(name=>existsSync(join(root,id,name)));
     const legacySmart=legacySmartModules.slice(legacyModules.length).some(name=>existsSync(join(root,id,name)));
     const hasEntry=existsSync(join(root,id,'auto-entry.js'));
-    const bundle=bundleFrom(file(id),hasEntry ? (hasDiagnostics ? 'v332' : 'legacy-v332') : (smart ? 'v3' : legacySmart ? 'legacy' : false));
+    const bundle=bundleFrom(file(id),hasEntry ? (existsSync(join(file(id),'market-context.js')) ? 'v34' : (hasDiagnostics ? 'v332' : 'legacy-v332')) : (smart ? 'v3' : legacySmart ? 'legacy' : false));
     requireValid(bundle.id===id && read(join(root,id,'tested'))===id);
     return bundle;
   }

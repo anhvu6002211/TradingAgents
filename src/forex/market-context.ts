@@ -52,6 +52,11 @@ const watch = z.strictObject({
     "WICK_OUTSIDE_CLOSE_INSIDE",
   ]),
 });
+const gapDetail = z.strictObject({
+  kind: z.enum(["MISSING_BARS", "WEEKEND_GAP", "SESSION_BREAK"]),
+  missing: z.int().min(0).max(1999), from_utc: time, to_utc: time,
+});
+const gapDetails = z.strictObject({H4:z.array(gapDetail).max(32),H1:z.array(gapDetail).max(32),M15:z.array(gapDetail).max(32)});
 const schema = z.strictObject({
   schema_version: z.literal(1),
   status: z.literal("OK"),
@@ -64,6 +69,7 @@ const schema = z.strictObject({
     volume_type: z.literal("broker_tick_volume"),
     real_order_flow_available: z.literal(false),
     gaps: z.strictObject({ H4: gap, H1: gap, M15: gap }),
+    gap_details: gapDetails.optional(),
   }),
   regime: z.strictObject({
     H4: frame,
