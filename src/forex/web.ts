@@ -431,14 +431,14 @@ function renderShadow(s) {
   const focused = s.focused === true;
   const description = $('shadow-description');
   if (description) description.textContent = focused
-    ? 'BTC + XAU cùng HOLD H1 → tối đa 1 ứng viên trong 27 mã phụ; Auto có thể đặt lệnh nếu đạt kiểm tra rủi ro.'
+    ? 'EURUSDc, GBPUSDc, XAUUSDc và BTCUSDc cùng HOLD H1 → tối đa 1 ứng viên trong 25 mã phụ; Auto có thể đặt lệnh nếu đạt kiểm tra rủi ro.'
     : 'Quét mỗi giờ nếu 5 mã đều HOLD. Tối đa 3 ứng viên mới, không đặt lệnh. Các mốc là biến động sau phí giả định (bp), không phải PnL.';
-  const messages = {WAIT: focused ? 'Chờ BTC và XAU cùng HOLD ở H1' : 'Chờ đủ 5 mã HOLD cùng giờ', READING:'Đang đọc dữ liệu',
+  const messages = {WAIT: focused ? 'Chờ đủ 4 mã chính cùng HOLD ở H1' : 'Chờ đủ 5 mã HOLD cùng giờ', READING:'Đang đọc dữ liệu',
     PAUSED:'Tạm dừng hoặc chưa xác minh kết nối', ERROR:'Chưa thể cập nhật Scanner',
     FAILED:'Lượt quét không hoàn tất', NO_DATA:'Không có dữ liệu đạt yêu cầu',
     HOLD:'Không có ứng viên mới', WATCH:'Đã ghi nhận ứng viên'};
   const waiting = s.status === 'WAIT' && Array.isArray(s.waiting) ? s.waiting : null;
-  const readyText = focused ? 'BTC + XAU cùng HOLD · chờ lượt quét' : 'Đủ 5 HOLD · chờ lượt quét';
+  const readyText = focused ? 'Đủ 4 HOLD · chờ lượt quét' : 'Đủ 5 HOLD · chờ lượt quét';
   note.textContent = (waiting && !waiting.length ? readyText : messages[s.status] || messages.ERROR) +
     (waiting?.length ? ' · ' + waiting.join(' · ') : '') +
     (Number.isInteger(s.valid) && ['WATCH','HOLD','NO_DATA'].includes(s.status) ? ' · '+s.valid+'/29 mã qua kiểm tra' : '') +
@@ -448,7 +448,7 @@ function renderShadow(s) {
   const f = s.funnel;
   if (f && ['HOLD','WATCH','NO_DATA'].includes(s.status)) {
     note.textContent += focused
-      ? ' · Ngoài BTC/XAU: hợp lệ ' + f.extras + '/27 → đạt mẫu V3 và R/R ' + f.setup +
+      ? ' · Ngoài 4 mã chính: hợp lệ ' + f.extras + '/25 → đạt mẫu V3 và R/R ' + f.setup +
         ' → đạt điểm ' + f.score + ' → danh sách rút gọn ' + f.shortlist + ' → hiển thị ' + f.shown
       : ' · Ngoài 5 mã chính: hợp lệ ' + f.extras + '/24 → đạt mẫu V3 và R/R ' + f.setup +
         ' → đạt điểm ' + f.score + ' → danh sách rút gọn ' + f.shortlist + ' → hiển thị ' + f.shown;

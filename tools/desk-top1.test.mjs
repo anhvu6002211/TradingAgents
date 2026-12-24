@@ -13,7 +13,7 @@ import {contextFixture,snapshotFixture,ready,reportsFor,riskRun,sizeArgs,sized} 
 const at=Date.UTC(2026,11,23,10), close=new Date(at).toISOString();
 const primary=()=>primaryPair.map(symbol=>({symbol,failed:false,running:false,dataIssue:null,feeIssue:null,
   total:8,completed:8,analyzedH1Close:close,result:{at:close,displayStatus:'HOLD',final:'HOLD',duplicate:false}}));
-const candidate={symbol:'EURUSDc',entry:1.1,side:1,fee:0.0001,rr:2,score:90};
+const candidate={symbol:'AUDUSDc',entry:1.1,side:1,fee:0.0001,rr:2,score:90};
 test('private worker receives only one exact approved symbol',()=>{
   const env={MT5_ALLOWED_SYMBOLS:roster};
   pinWorker(env,'AUDJPYc','1');
@@ -60,9 +60,17 @@ for(const mode of ['BUY','SELL','LIMIT','no-limit','over','exposed','seven','off
     assert.equal(calls,1,top.status());
     assert.deepEqual(sent,['BUY','SELL','LIMIT'].includes(mode)?[[p.order_type,symbol,p.decision.toLowerCase()]]:[],top.status());
   });
-test('requires 2 current complete HOLDs, not stale, partial, conditional, blocked or active',()=>{
-  assert.equal(secondary.length,27);
-  assert.ok(['ETHUSDc','GBPUSDc','EURUSDc','AUDJPYc'].every(s=>secondary.includes(s)));
+test('requires 4 current complete HOLDs, not stale, partial, conditional, blocked or active',()=>{
+  assert.deepEqual(primaryPair,['EURUSDc','GBPUSDc','XAUUSDc','BTCUSDc']);
+  assert.equal(new Set(secondary).size,25);
+  assert.ok(primaryPair.every(s=>!secondary.includes(s)));
+  assert.ok(['ETHUSDc','AUDJPYc'].every(s=>secondary.includes(s)));
+  assert.equal(pairHold(primary().slice(2),at),false);
+  for(const row of primary()){
+    const rows=primary();
+    rows.find(m=>m.symbol===row.symbol).result.displayStatus='DATA_HOLD';
+    assert.equal(pairHold(rows,at),false,row.symbol);
+  }
   assert.equal(pairHold(primary(),at),true);
   assert.equal(pairHold(primary().slice(1),at),false);
   for(const delta of [{running:true},{completed:7},{feeIssue:'unknown'},{failed:true},{dataIssue:'old'},
@@ -80,7 +88,7 @@ test('one fresh Top 1 per H1, no journal playback or stale permissions',async t=
         return {valid:29,at,quotes:{},rows:[candidate,{...candidate,symbol:'AUDJPYc',score:85}]};
       }});
     const scanner=make(); await scanner.poll();await scanner.poll();await make().poll();
-    assert.equal(reads,1);assert.deepEqual(picked,change?[]:[{symbol:'EURUSDc',side:1,at}]);
+    assert.equal(reads,1);assert.deepEqual(picked,change?[]:[{symbol:'AUDUSDc',side:1,at}]);
     if(!change)assert.equal(scanner.view().history[0].rows.length,1);
   }
 });

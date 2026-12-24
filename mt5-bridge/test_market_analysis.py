@@ -244,12 +244,17 @@ class PrivacyTests(unittest.TestCase):
         data['m15_profile']['tpo'] = {'total': 4}
         data['m15_profile']['tick_weighted_vwap'] = 100.7
         data['sessions']['custom'] = {'status': 'OK'}
+        gap = {'kind': 'SESSION_BREAK', 'missing': 1,
+               'from_utc': utc(NOW - 3600), 'to_utc': utc(NOW - 1800)}
+        data['quality']['gaps']['M15'] = 1
+        data['quality']['gap_details']['M15'] = [dict(gap, ticket=1, credentials='PRIVATE')]
         out = compact_market_context(data, cutoff=NOW)
         self.assertEqual(set(out), {'schema_version', 'status', 'symbol', 'source', 'as_of_utc',
                                     'quality', 'regime', 'm15_profile', 'sessions'})
         self.assertEqual(out['status'], 'OK')
         self.assertEqual(set(out['quality']), {'closed_candles_only', 'volume_type',
-                                               'real_order_flow_available', 'gaps'})
+                                               'real_order_flow_available', 'gaps', 'gap_details'})
+        self.assertEqual(out['quality']['gap_details'], {'H4': [], 'H1': [], 'M15': [gap]})
         self.assertEqual(set(out['regime']), {'H4', 'H1', 'M15', 'alignment'})
         self.assertEqual(out['source'], 'market_analysis')
         self.assertEqual(set(out['quality']['gaps']), set(PERIODS))

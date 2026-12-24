@@ -4,7 +4,7 @@ param([switch]$Live, [decimal]$CostsPerLotVnc, [switch]$LiveLimits, [string[]]$F
       [switch]$ScannerTop1, [decimal]$ScannerCostsPerLotVnc)
 if ($ScannerTop1 -and (-not $Live -or $env:DESK_SCANNER_SHADOW -eq '0' -or
     -not $PSBoundParameters.ContainsKey('ScannerCostsPerLotVnc') -or $ScannerCostsPerLotVnc -lt 0)) {
-    throw 'ScannerTop1 requires Live, scanner enabled and verified conservative round-trip fees per lot in VNC for all 27 secondary symbols. Use 0 only if verified.'
+    throw 'ScannerTop1 requires Live, scanner enabled and verified conservative round-trip fees per lot in VNC for all 25 secondary symbols. Use 0 only if verified.'
 }
 # Optional filter on ViLao discovery. Omit to show all IDs returned for the configured key.
 if ($FullModels.Count -gt 0 -and -not $Live) { throw 'The historical read-only profile has a fixed model.' }
@@ -109,7 +109,7 @@ if ($Live) {
             if ($symbol -in $symbols -and $fee -lt $CostsPerLotVnc) { $fee = $CostsPerLotVnc }
             $vars['MT5_ESTIMATED_COSTS_PER_LOT_' + $symbol.ToUpperInvariant()] = $fee.ToString([Globalization.CultureInfo]::InvariantCulture)
         }
-        Write-Host 'Scanner Top 1 LIVE | 2 HOLD -> 1 of 27 | Auto OFF at startup'
+        Write-Host 'Scanner Top 1 LIVE | 4 HOLD -> 1 of 25 | Auto OFF at startup'
     }
     Write-Host 'Full DeepSeek | LIVE REAL | Auto OFF | PAYG, no monetary cap | market evidence to ViLao | http://127.0.0.1:8795/ | Ctrl+C to stop'
 } else {

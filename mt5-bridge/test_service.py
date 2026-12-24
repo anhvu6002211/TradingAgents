@@ -33,6 +33,65 @@ class ServiceTests(unittest.TestCase):
             seed_rates(self.fake, s)
         self.svc = build(self.fake)
 
+    def test_fx_m15_gap_requires_one_complete_consistent_reread(self):
+        # UTC 21:45 -> 22:15, reproducing the missing 22:00 bar.
+        rows = self.fake.rates['GBPUSD', self.fake.TIMEFRAME_M15][-66:-1]
+        idx = next(i for i, row in enumerate(rows) if (row['time'] - 7200) % 86400 == 22 * 3600)
+        first = rows[:idx] + rows[idx + 1:]
+        conflict = deepcopy(rows)
+        conflict[2]['tick_volume'] += 1
+        stale = [dict(row, time=row['time'] - 900) for row in rows]
+        duplicate = rows[:idx] + [rows[idx-1]] + rows[idx+1:]
+        for retry in (None, first, conflict, stale, duplicate, RuntimeError('history unavailable'), rows):
+            with self.subTest(case=type(retry).__name__), mock.patch.object(
+                    self.fake, 'copy_rates_from_pos', side_effect=[first, retry]) as read:
+                result = self.svc.closed_candles('GBPUSD', 'M15', 64)
+                self.assertEqual(read.call_args_list, [mock.call('GBPUSD', self.fake.TIMEFRAME_M15, 1, n)
+                                                       for n in (64, 65)])
+                self.assertEqual(result['count'], 64)
+                q = result['quality']
+                if retry is rows:
+                    self.assertTrue(q['valid'])
+                    self.assertEqual(q['missing_bars_intraweek'], 0)
+                    self.assertTrue(result['candles'][idx - 1]['time_utc'].endswith('T22:00:00Z'))
+                else:
+                    self.assertEqual(q['missing_bars_intraweek'], 1)
+                    self.assertEqual(q['gap_details'][0]['kind'], 'MISSING_BARS')
+
+    def test_persistent_m15_gap_reads_exact_server_interval_without_splicing(self):
+        symbol, tf = 'GBPUSD', self.fake.TIMEFRAME_M15
+        original = self.fake.rates[symbol, tf]
+        complete = original[-66:-1]
+        idx = next(i for i, row in enumerate(complete) if row['time'] % 86400 == 0)
+        self.fake.rates[symbol, tf] = [row for row in original if row != complete[idx]]
+        conflict = deepcopy(complete)
+        conflict[1]['close'] = conflict[1]['open']
+        invalid = deepcopy(complete)
+        invalid[idx]['high'] = 0
+        for case, response in [('absent', None), ('still missing', complete[:idx] + complete[idx+1:]),
+                               ('changed', conflict), ('invalid', invalid), ('older', original[-67:-2]),
+                               ('forming', original[-65:]), ('error', OSError('history unavailable')),
+                               ('complete', complete)]:
+            with self.subTest(case=case), mock.patch.object(
+                    self.fake, 'copy_rates_range', create=True, side_effect=[response]) as read:
+                snapshot = self.svc.market_snapshot(symbol)
+                read.assert_called_once()
+                name, period, start, end = read.call_args.args
+                self.assertEqual((name, period), (symbol, tf))
+                self.assertEqual((start.timestamp(), end.timestamp()),
+                                 (complete[0]['time'], complete[-1]['time']))
+                frame = snapshot['timeframes']['M15']
+                self.assertEqual(len(frame['rows']), 64)
+                if case == 'complete':
+                    self.assertTrue(snapshot['analysis_allowed'], snapshot['hold_reasons'])
+                    self.assertEqual(frame['quality']['missing_bars_intraweek'], 0)
+                    self.assertTrue(frame['rows'][idx-1][0].endswith('T22:00:00Z'))
+                    self.assertEqual(frame['rows'][idx-1][4], complete[idx]['close'])
+                else:
+                    self.assertFalse(snapshot['analysis_allowed'])
+                    self.assertEqual(frame['quality']['missing_bars_intraweek'], 1)
+                    self.assertIn('M15 data gap', ' '.join(snapshot['hold_reasons']))
+
     # B
     def test_account_snapshot(self):
         a = self.svc.account_snapshot()

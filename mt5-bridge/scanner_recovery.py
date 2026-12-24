@@ -14,6 +14,9 @@ import scanner_shadow as v3
 from market_analysis.quality import InvalidData, PERIODS, timestamp
 
 
+FOCUSED_PRIMARY = frozenset({'EURUSDc', 'GBPUSDc', 'XAUUSDc', 'BTCUSDc'})
+
+
 def ages(market, cutoff):
     """Elapsed seconds since the last CLOSED candle, not its opening time."""
     result = {}
@@ -72,7 +75,7 @@ def observe(api, request, now=time.time, wait=time.sleep, clock=time.monotonic):
             retried.add(name)
             collect(name)  # replace the whole snapshot; never splice old and new bars
     cutoff = int(now())
-    primary = {'XAUUSDc', 'BTCUSDc'} if request.get('focused') is True else v3.FIVE
+    primary = FOCUSED_PRIMARY if request.get('focused') is True else v3.FIVE
     result = dict(v3.rank(markets, cutoff, primary), at=cutoff*1000, quotes=quotes)
     try:
         details = intel.diagnostics(markets, cutoff, failures, result, primary)
@@ -94,7 +97,7 @@ def main():
             or os.getenv('MT5_ALLOWED_SYMBOLS') != ','.join(v3.NAMES) or os.getenv('MT5_TRADING_ENABLED') != '0'):
         raise InvalidData('READ_ONLY_REQUIRED')
     request = json.loads(sys.stdin.buffer.readline(4096))
-    primary = {'XAUUSDc', 'BTCUSDc'} if request.get('focused') is True else v3.FIVE
+    primary = FOCUSED_PRIMARY if request.get('focused') is True else v3.FIVE
     if (type(request['scan']) is not bool or not isinstance(request['quotes'], list)
             or len(request['quotes']) > len(v3.NAMES) - len(primary) or not set(request['quotes']) <= set(v3.NAMES) - primary
             or not (request['scan'] or request['quotes'])):

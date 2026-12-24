@@ -6,7 +6,7 @@ import {tradingSymbols} from './deepseek-profile.mjs';
 import {observations, observationsView} from './desk-intelligence.mjs';
 
 export const roster = 'AUDCADc,AUDCHFc,AUDJPYc,AUDNZDc,AUDUSDc,BTCUSDc,CADJPYc,CHFJPYc,ETHUSDc,EURAUDc,EURCADc,EURCHFc,EURGBPc,EURJPYc,EURNZDc,EURUSDc,GBPAUDc,GBPCADc,GBPCHFc,GBPJPYc,GBPNZDc,GBPUSDc,NZDJPYc,NZDUSDc,USDCADc,USDCHFc,USDJPYc,XAGUSDc,XAUUSDc';
-export const primaryPair = Object.freeze(['XAUUSDc','BTCUSDc']);
+export const primaryPair = Object.freeze(['EURUSDc','GBPUSDc','XAUUSDc','BTCUSDc']);
 export const secondary = Object.freeze(roster.split(',').filter(s=>!primaryPair.includes(s)));
 const HOUR=3600000, horizons=[1,4,8];
 const hour = now => Math.floor(now/HOUR)*HOUR;

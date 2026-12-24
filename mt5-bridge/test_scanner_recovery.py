@@ -66,6 +66,10 @@ class RecoveryTests(unittest.TestCase):
         data, _ = self._observe(Source(), dict(self.REQUEST, focused=True, zeroCommission=True))
         self.assertTrue(data['rows'])
         self.assertTrue(all(r['fee'] == 0 for r in data['rows']))
+        primary = {'EURUSDc', 'GBPUSDc', 'XAUUSDc', 'BTCUSDc'}
+        self.assertEqual(recovery.FOCUSED_PRIMARY, primary)
+        self.assertEqual(len(set(recovery.v3.NAMES) - primary), 25)
+        self.assertTrue(all(r['symbol'] not in primary for r in data['rows']))
         self.assertGreater(_item(data, 'AUDJPYc')['spread'], 0)
         self.assertFalse(_item(data, 'ETHUSDc')['valid'])
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from datetime import datetime, timezone
 from typing import Any
 
 from analysis_clock import AnalysisClock, MAX_LEAD
@@ -216,6 +217,40 @@ class Mt5Service:
             now_utc=now if offset is not None else now + 14 * 3600,
             max_session_break_seconds=session_break, allow_weekend_gap=market != "crypto",
         )
+        # Retry an isolated FX gap once by position. If the identical gap persists,
+        # request the exact closed interval by server time. Never splice histories,
+        # synthesise a candle or assume a scheduled FX closure from the hour.
+        if (market == 'fx' and timeframe == 'M15' and offset is not None
+                and quality['missing_bars_intraweek'] == 1 and not quality['stale']
+                and len(candles) == int(count) < 2000 and len(rates) == int(count)
+                and len(quality['gap_details']) == 1):
+            try:
+                fresh = mt5.copy_rates_from_pos(symbol, tf_const, 1, int(count) + 1)
+                size = len(candles)
+                if fresh is not None and len(fresh) in (size, size + 1):
+                    reread, check = build_candles(fresh, timeframe=timeframe,
+                                                  offset_seconds=offset, now_utc=now)
+                    gap = quality['gap_details'][0]
+                    if len(reread) == len(fresh) and reread[-size:] == candles:
+                        # MT5 range endpoints are inclusive, expressed in the same
+                        # server clock as the raw rates. Pin both closed endpoints.
+                        start = timestamp(candles[0]['time_utc']) + offset
+                        end = timestamp(candles[-1]['time_utc']) + offset
+                        fresh = mt5.copy_rates_range(symbol, tf_const,
+                                                     datetime.fromtimestamp(start, timezone.utc),
+                                                     datetime.fromtimestamp(end, timezone.utc))
+                        if fresh is not None and len(fresh) == size + 1:
+                            reread, check = build_candles(fresh, timeframe=timeframe,
+                                                          offset_seconds=offset, now_utc=now)
+                    if (fresh is not None and len(fresh) == size + 1
+                            and check['valid'] and not check['stale'] and not check['gap_details']
+                            and len(reread) == size + 1
+                            and reread[0] == candles[0] and reread[-1] == candles[-1]
+                            and [bar for bar in reread if not gap['from_utc'] < bar['time_utc'] < gap['to_utc']] == candles):
+                        candles, quality = build_candles(fresh[1:], timeframe=timeframe,
+                                                         offset_seconds=offset, now_utc=now)
+            except (AttributeError, RuntimeError, ValueError, TypeError, OSError, OverflowError):
+                pass  # Keep the original blocking DATA_GAP and its UTC evidence.
         if offset is None:
             # Without a trustworthy clock the candles cannot be dated or checked for staleness.
             quality["valid"] = False

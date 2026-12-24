@@ -235,7 +235,7 @@ const top=focused ? topOne({controller,markets,available,submit:common.submit,su
   }})}) : null;
 const coins=top ? coinCatalog() : null;
 const zeroCommission=focused && symbols.every(s=>/^0(?:\.0+)?$/.test(env['MT5_ESTIMATED_COSTS_PER_LOT_'+s.toUpperCase()]));
-const shadow=top ? shadowScanner({file:join(dir,'scanner-v3-top1.json'),markets,focused:true,zeroCommission,
+const shadow=top ? shadowScanner({file:join(dir,'scanner-v3-top1-four.json'),markets,focused:true,zeroCommission,
   allowed:()=>available() && !writing,revision:()=>controller.version,onTop:top.onTop,
   settings:updates.rules,
 }) : null;

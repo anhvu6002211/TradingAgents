@@ -177,10 +177,6 @@ function holdEvidence(result: AnalysisResult, signal: DeskSignal, compareEntries
   const main = signal.ai;
   const matched = signal.prechecks?.filter(c => c.matches) ?? [];
   const lines = result.answer.trim().split(/\r?\n/).slice(0, -1).map(line => line.trim().toUpperCase());
-  const excerpt = result.answer.trim().split(/\r?\n/)
-    .filter(line => /^(?:MARKET_REASON|LIMIT_REASON|HOLD_REASON|WAIT_FOR):/i.test(line.trim()))
-    .slice(0, 5).map(line => line.trim().slice(0, 240)).join("\n")
-    .replace(/(?:api[_ -]?key|password|bearer|secret|token)\s*[:=]\s*\S+/gi, "$1=[REDACTED]");
   const label = (prefix: string, values: readonly string[]) => {
     const tags = lines.filter(line => line.startsWith(prefix));
     if (tags.length !== 1) return null;
@@ -189,14 +185,17 @@ function holdEvidence(result: AnalysisResult, signal: DeskSignal, compareEntries
     return main?.decision === "HOLD" && values.includes(code) ? code : null;
   };
   const wait = label("WAIT_FOR:", waitCodes);
+  const reason = label("HOLD_REASON:", reasonCodes);
+  const marketReason = compareEntries ? label("MARKET_REASON:", reasonCodes) : null;
+  const limitReason = compareEntries ? label("LIMIT_REASON:", reasonCodes) : null;
+  // Retain validated codes only, never raw model text in the UI or journal.
+  const excerpt = Object.entries({ HOLD_REASON: reason, WAIT_FOR: wait, MARKET_REASON: marketReason, LIMIT_REASON: limitReason })
+    .filter(([, code]) => code).map(([name, code]) => `${name}: ${code}`).join("\n");
   const exposure = result.exposure === "FLAT" || result.exposure === "OCCUPIED" ? result.exposure : "UNKNOWN";
   return { main: main?.decision ?? null, trader: trader ? trader.decision : null, opinions,
     ...(result.exposure !== undefined ? {exposure} : {}),
-    reason: label("HOLD_REASON:", reasonCodes),
-    ...(compareEntries && main?.decision === "HOLD" ? {
-      marketReason: label("MARKET_REASON:", reasonCodes),
-      limitReason: label("LIMIT_REASON:", reasonCodes),
-    } : {}),
+    reason,
+    ...(compareEntries && main?.decision === "HOLD" ? { marketReason, limitReason } : {}),
     ...(excerpt ? {reasonExcerpt: excerpt} : {}),
     wait: main && main.decision !== "HOLD" && main.status !== "READY_TO_EXECUTE"
       ? (main.trigger?.kind === "M15_CLOSE_ABOVE" || main.trigger?.kind === "M15_CLOSE_BELOW" ? main.trigger.kind : main.conditions.length ? "OTHER" : null)

@@ -23,7 +23,7 @@ test('only explicit zero commission accepts zero-fee Top 1; never replay saved c
   for(const [zeroCommission,fee,expected] of [[true,0,1],[false,0,0],[true,-1,0],[true,undefined,0]]){
     const file=join(dir,`${zeroCommission}-${fee}`);let calls=0,requested;
     const make=()=>shadowScanner({file,focused:true,zeroCommission,allowed:()=>true,markets,now:()=>at,onTop:()=>calls++,
-      read:async req=>{requested=req.zeroCommission;return {at,valid:1,quotes:{},rows:[{symbol:'EURUSDc',side:1,score:85,rr:2,entry:1.2,fee}]};}});
+      read:async req=>{requested=req.zeroCommission;return {at,valid:1,quotes:{},rows:[{symbol:'AUDUSDc',side:1,score:85,rr:2,entry:1.2,fee}]};}});
     await make().poll();assert.equal(requested===true,zeroCommission);assert.equal(calls,expected);
     const next=make();await next.poll();assert.notEqual(next.view().status,'ERROR');assert.equal(calls,expected);
   }
