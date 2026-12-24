@@ -1,7 +1,10 @@
 // Keep the full bridge roster for existing positions and pending LIMIT reviews.
 export const tradingSymbols = Object.freeze(['EURUSDc','GBPUSDc','XAUUSDc','BTCUSDc','ETHUSDc']);
 export function liveAnalysis(maxCallsPerUtcDay) {
-  return {symbols:['XAUUSDc','BTCUSDc'], recoveryWindowMs:180_000,
+  // EUR/GBP restored 2026-12-24: they produced 7 of the 11 approved signals
+  // in the 13-18/12 journal while XAU produced none. The gate cap is per
+  // symbol, so four symbols roughly double AI cost versus the XAU/BTC pair.
+  return {symbols:['EURUSDc','GBPUSDc','XAUUSDc','BTCUSDc'], recoveryWindowMs:180_000,
     gate:{maxCallsPerUtcDay, syncToH1:true}};
 }
 

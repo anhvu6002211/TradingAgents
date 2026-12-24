@@ -162,3 +162,29 @@ test('route-level reason codes map to a primary cause instead of NOT_PROVIDED', 
   assert.equal(record({marketReason:'NO_STOP'}).primary_hold_reason, 'MARKET_NO_SETUP');
   assert.equal(record({}).primary_hold_reason, 'NOT_PROVIDED');
 });
+
+test('Trader setup states are measured separately; WAITING stays HOLD and unexecuted', t => {
+  const {store} = journal(t);
+  const state = {ok:true, tick_time_utc:stamp(0), bid:10, ask:10.01, spread_points:1,
+    last_closed_h1_open_utc:'2026-01-05T11:00:00Z', h1_valid:true, h1_stale:false, tick_fresh:true};
+  const record = extra => makeDiagnosticRecord({cycleId:'s-'+Math.random(), symbol:'EURUSDc',
+    state, at:stamp(0), stage:'AI_HOLD', ...extra});
+  const noSetup = record({final:'HOLD', trader:'HOLD'});
+  assert.equal(noSetup.setup_state, 'NO_SETUP');
+  assert.equal(noSetup.waiting_conditions, null);
+  const waiting = record({final:'HOLD', trader:'BUY', traderStatus:'CONDITIONAL', traderConditions:2,
+    marketReason:'WAIT_CONFIRMATION'});
+  assert.equal(waiting.setup_state, 'WAITING');
+  assert.equal(waiting.waiting_conditions, 2);
+  assert.equal(waiting.final_decision, 'HOLD');
+  assert.equal(waiting.execution.decision, undefined);
+  const watch = record({final:'HOLD', trader:'SELL', traderStatus:'WATCHLIST', traderConditions:1});
+  assert.equal(watch.setup_state, 'WAITING');
+  const readyState = record({final:'BUY', trader:'BUY', traderStatus:'READY_TO_EXECUTE', traderConditions:0});
+  assert.equal(readyState.setup_state, 'READY');
+  assert.equal(record({final:'HOLD'}).setup_state, null);
+  for (const r of [noSetup, waiting, watch, readyState]) store.append(r);
+  const summary = store.summary();
+  assert.deepEqual({...summary.setup_states}, {NO_SETUP:1, WAITING:2, READY:1});
+  assert.equal(summary.waiting_cycles, 2);
+});

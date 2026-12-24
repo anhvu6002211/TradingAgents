@@ -80,18 +80,18 @@ test('H1 synchronization preserves setup cooldown, valid bar order, UTC cap and 
   assert.equal(gate.shouldAnalyze(input(23,360)).callsToday,1);
 });
 const startsFor=(f,s)=>f.events.filter(e=>e.type==='analysis-started'&&e.symbol===s);
-test('only gold and BTC: manual requests respect the roster without moving the next H1 close',async()=>{
+test('EUR/GBP/gold/BTC: manual requests respect the roster without moving the next H1 close',async()=>{
   const f=setup({breakout:true,auto:false});
   await f.poll(); // first valid poll sets the baseline
   await f.poll(30*60000);
   await f.poll(15*60000);
-  for(const symbol of ['EURUSDc','GBPUSDc',eth]){
+  for(const symbol of [eth]){
     const result=f.runner.analyzeNow({symbol});
     assert.equal(result.started,false);
     assert.match(result.reason,/không có trong cấu hình/);
     assert.equal(startsFor(f,symbol).length,0);
   }
-  assert.deepEqual(f.runner.analyzeNow({all:true}).symbols,['XAUUSDc','BTCUSDc']);
+  assert.deepEqual(f.runner.analyzeNow({all:true}).symbols,['EURUSDc','GBPUSDc','XAUUSDc','BTCUSDc']);
   await f.runner.idle();
   await f.poll(15*60000+7000); // first valid poll after 02:00, not 02:30
   await f.poll(10000);
@@ -127,17 +127,17 @@ test('a busy symbol picks up the newest close once on the next poll, without ove
   assert.equal(startsFor(f,eth)[1].at,'2026-01-06T03:00:10.000Z');
 });
 
-test('only gold and BTC run on eight consecutive H1 closes; no sixth-run cap',async()=>{
+test('EUR/GBP/gold/BTC run on eight consecutive H1 closes; no sixth-run cap',async()=>{
   const f=setup();await f.poll();
   assert.equal(f.audit.length,0);
   for(let i=0;i<8;i++){await f.poll(3600000);await f.poll();}
-  assert.deepEqual(f.runner.analysisStatus().map(m=>m.symbol),['XAUUSDc','BTCUSDc']);
+  assert.deepEqual(f.runner.analysisStatus().map(m=>m.symbol),['EURUSDc','GBPUSDc','XAUUSDc','BTCUSDc']);
   for(const s of tradingSymbols){
-    assert.equal(startsFor(f,s).length,['XAUUSDc','BTCUSDc'].includes(s)?8:0,s);
+    assert.equal(startsFor(f,s).length,['EURUSDc','GBPUSDc','XAUUSDc','BTCUSDc'].includes(s)?8:0,s);
   }
   assert.equal(f.events.some(e=>e.reason==='daily-call-limit'),false);
   const signals=f.events.filter(e=>e.type==='signal');
-  assert.equal(signals.length,16);
+  assert.equal(signals.length,32);
   assert.ok(signals.every(e=>!e.signal.watchOnly&&e.signal.agentsConsulted.length===8));
   assert.equal(f.runner.analysisStatus().some(m=>m.watchOnly),false);
   assert.equal(f.orders.length,0);

@@ -19,7 +19,19 @@ type CycleInput = {
   agents?: AgentDiagnostic[]; signal?: DeskSignal; mainDecision?: Decision; trader?: Decision;
   duplicate?: boolean; reason?: string | null; marketReason?: string | null; limitReason?: string | null;
   reasonExcerpt?: string; wait?: string | null; teamComplete?: boolean; challengerApproved?: boolean;
+  traderStatus?: string; traderConditions?: number;
 };
+
+// Three Trader setup states, measured separately from the final decision:
+// NO_SETUP (plain HOLD), WAITING (directional CONDITIONAL/WATCHLIST proposal
+// with outstanding conditions, final decision still HOLD, never executable),
+// READY (READY_TO_EXECUTE sent to risk verification).
+export type SetupState = 'NO_SETUP' | 'WAITING' | 'READY';
+function setupState(input: CycleInput): SetupState | null {
+  if (!input.trader) return null;
+  if (input.trader === 'HOLD') return 'NO_SETUP';
+  return input.traderStatus === 'READY_TO_EXECUTE' ? 'READY' : 'WAITING';
+}
 
 // Route-level codes the prompt allows (reasonCodes in desk-runner) that are not primary
 // diagnostic codes. Map them instead of dropping a provided reason into NOT_PROVIDED:
@@ -106,7 +118,10 @@ export function makeDiagnosticRecord(input: CycleInput) {
     agents, main:{available:!!main,decision:main,status:signal?.ai?.status,reason:input.reason,market_reason:input.marketReason,
       limit_reason:input.limitReason,reason_excerpt:input.reasonExcerpt,wait:input.wait,explicit_votes:votes.length,
       matching_votes:main && votes.length ? votes.filter(a=>a.decision===main).length : null,consensus_required:null},
-    trader:input.trader,challenger_approved:input.challengerApproved,filters,
+    trader:input.trader,trader_status:input.traderStatus ?? null,
+    setup_state:setupState(input),
+    waiting_conditions:setupState(input) === 'WAITING' ? input.traderConditions ?? null : null,
+    challenger_approved:input.challengerApproved,filters,
     risk:{available:!!check && !['NOT_CHECKED','UNAVAILABLE'].includes(check.status),decision:check?.status,
       reasons:check?.reasons ?? [],reason_codes:riskCodes,prechecks},
     execution:{available:!!execution,decision:execution,recheck:signal?.entryCheck,reason_codes:blocked ? ['EXECUTION_BLOCKED'] : []},
@@ -180,7 +195,10 @@ export class HoldDiagnosticsStore {
       errors:rows.filter(r=>r.final_decision===null).length,rejected_cycles:holds.filter(r=>r.rejected.length).length,
       hold_by_symbol:tally(holds.map(r=>r.symbol)),hold_by_layer:tally(holds.map(r=>r.first_blocking_layer ?? 'NOT_PROVIDED')),
       hold_by_agent:tally(holds.flatMap(r=>r.agents.filter(a=>a.status==='completed' && a.decision==='HOLD').map(a=>a.agent))),
-      top_hold_reasons:tally(holds.map(r=>r.primary_hold_reason ?? 'NOT_PROVIDED')),recent:this.recent(50),
+      top_hold_reasons:tally(holds.map(r=>r.primary_hold_reason ?? 'NOT_PROVIDED')),
+      setup_states:tally(rows.map(r=>r.setup_state).filter((s):s is SetupState => !!s)),
+      waiting_cycles:rows.filter(r=>r.setup_state==='WAITING').length,
+      recent:this.recent(50),
     };
   }
   snapshot() { return this.summary(); }
