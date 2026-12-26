@@ -56,7 +56,7 @@ test('LIMIT enabled: report both entry alternatives; missing or duplicate codes 
   ]) {
     const f=fixture({answers:[labels+'\n'+hold]});await f.poll(0);
     assert.match(f.prompts[0],/MARKET_REASON:.*LIMIT_REASON:/);
-    assert.ok(f.prompts[0].includes('A watch is not an order, but a complete setup with net reward/risk at or above 1.3 after costs should be proposed now rather than deferred for one more confirmation cycle.'));
+    assert.ok(f.prompts[0].includes('never as a veto, and never use LOW_NET_RR as a blocker')); assert.ok(!f.prompts[0].includes('at or above 1.3'));
     const s=f.status();assert.equal(s.result.final,'HOLD');assert.equal(s.holdStage,'AI_HOLD');
     assert.equal(s.holdEvidence.marketReason,market);assert.equal(s.holdEvidence.limitReason,limit);
     assert.equal(s.opportunity,undefined);assert.ok(!f.calls.includes('mt5_calculate_position_size'));
@@ -96,12 +96,12 @@ test('V3.4: only the flat entry Trader gets the discretionary analysis policy, n
   assert.match(entryAnalysisV34,/specific price or close that would unblock each/);
   assert.ok(entryAnalysisV34.includes('Treat H4 as context, not as a gate'));
   assert.ok(entryAnalysisV34.includes('H1 direction plus M15 timing in the same direction'));
-  assert.ok(entryAnalysisV34.includes('net reward/risk after costs is at or above 1.3'));
+  assert.ok(entryAnalysisV34.includes('Net reward/risk after costs is reported for measurement only and is never a veto')); assert.ok(!entryAnalysisV34.includes('1.3'));
   assert.match(entryAnalysisV34,/Price touch must be the only remaining event/);
   const flatAgents=createForexCatalog({agents:[],skills:[],notices:[]},'FLAT').agents;
   const trader=flatAgents.find(a=>a.name==='fx-trader-agent');
   assert.ok(trader.prompt.includes('A BUY/SELL needs an H1 setup with M15 timing in the same direction'));
-  assert.ok(trader.prompt.includes('An M15 confirmation close is preferred but not required when net reward/risk after costs is at or above 1.3'));
+  assert.ok(trader.prompt.includes('Do not choose HOLD only because confirmation would be nicer or because reward/risk is low')); assert.ok(!trader.prompt.includes('reach 1.3')); assert.ok(!trader.prompt.includes('at or above 1.3'));
 });
 
 test('V3.4: specific reasons render separately without creating a watch, sizing or sending',async()=>{
@@ -305,4 +305,17 @@ test('8795 adapter: prior observation reaches Trader and Main; HOLD cannot reach
 test('a permission change while reading an M15 bar discards the result',async()=>{
   const f=fixture({sample:now=>{f.revoke();return series(now);},answers:[line({...p,retest:false})]});
   await f.poll(0);await f.poll(1);assert.equal(f.status().opportunity,undefined);assert.equal(f.prompts.length,1);
+});
+
+test('no R/R gate: low reward/risk never vetoes, safety holds remain',()=>{
+  const {agents}=createForexCatalog({agents:[],skills:[],notices:[]},'FLAT');
+  const trader=agents.find(a=>a.name==='fx-trader-agent');
+  for(const prompt of [entryAnalysisV34,trader.prompt]){
+    assert.ok(!prompt.includes('at or above 1.3'));
+    assert.ok(!prompt.includes('reach 1.3'));
+    assert.match(prompt,/never a veto|not a veto/);
+  }
+  // Safety conditions unrelated to R/R stay in force.
+  assert.match(trader.prompt,/Missing\/stale MT5 evidence, unknown existing-position risk or a failed risk check still means HOLD/);
+  assert.match(entryAnalysisV34,/missing required data, risk rejection or unclear exposure still means HOLD/);
 });
