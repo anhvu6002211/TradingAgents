@@ -25,6 +25,7 @@ import type { Mt5Caller } from "./mt5-tools.js";
 import { signalQuality } from "./signal-quality.js";
 import type { AgentDiagnostic } from "./desk-review.js";
 import { makeDiagnosticRecord, type HoldDiagnosticsStore } from "./hold-diagnostics.js";
+import { buildCycleSnapshot } from "./snapshot-recorder.js";
 
 type FeeCheck = { status: "OK" | "BLOCKED"; reason?: string; setting?: string; unit_confirmed?: boolean };
 type DisplayStatus = Decision | "DATA_HOLD" | "BLOCKED" | "WATCHLIST" | "CONDITIONAL";
@@ -226,6 +227,19 @@ type AnalysisProgress = {
 export type DeskDeps = {
   /** Optional append-only cycle diagnostics. It observes only and never gates execution. */
   diagnostics?: Pick<HoldDiagnosticsStore, "append" | "snapshot">;
+  /**
+   * Optional write-only cycle snapshot recorder for offline replay. It observes
+   * only; a failed append never changes a signal or blocks a cycle.
+   */
+  snapshots?: { append(record: unknown): unknown };
+  /** Model label recorded in snapshots, e.g. the selected Main+8 model id. */
+  modelLabel?: () => string | undefined;
+  /**
+   * When provided, an exceptional M15 review (watch CONFIRMED or range break)
+   * only triggers while this returns true (auto entry on). Regular H1 cycles
+   * are unaffected. Flat exposure and fresh data are enforced separately.
+   */
+  autoEnabled?: () => boolean;
   mt5: Mt5Caller;
   analyze(
     prompt: string,
@@ -553,7 +567,8 @@ export class ForexDeskRunner {
           slot > h1Close && slot < h1Close + 3_600_000 && progress?.analyzedH1Close &&
           Date.parse(progress.analyzedH1Close) === h1Close && this.now() - slot < 90_000 &&
           discovery.permissions === this.deps.permissionVersion?.() && discovery.pauseVersion === this.pauseVersion &&
-          this.tracking(symbol) && this.deps.budget.check().allowed && !this.slotsFull()) {
+          this.tracking(symbol) && this.deps.budget.check().allowed && !this.slotsFull() &&
+          (!this.deps.autoEnabled || this.deps.autoEnabled())) {
         discovery.lastSlot = slot;
         this.sampling.add(symbol);
         const timeout = AbortSignal.timeout(2000);
@@ -569,11 +584,18 @@ export class ForexDeskRunner {
             discovery.permissions !== this.deps.permissionVersion?.() || closeSlot(this.now()) !== slot ||
             this.now() - slot >= 90_000) continue;
       }
-      if (!recovering && !confirmed && !breakout && h1 === start && !fingerprint) continue;
+      // An exceptional M15 review is an off-cycle API spend that can open a
+      // mid-hour order, so it only triggers while auto entry is on. Flat
+      // exposure is enforced by tracking(); fresh data by the poll/sample
+      // checks above. The regular H1 cycle below is unaffected.
+      const reviewAllowed = !this.deps.autoEnabled || this.deps.autoEnabled();
+      const reviewClose = reviewAllowed ? (confirmed?.lastClose ?? breakout) : undefined;
+      if (confirmed && !reviewAllowed) confirmed.issue = "LIMIT";
+      if (!recovering && reviewClose === undefined && h1 === start && !fingerprint) continue;
 
       const budget = this.deps.budget.check();
       if (!budget.allowed) {
-        if (confirmed) confirmed.issue = "BUDGET";
+        if (confirmed && reviewClose !== undefined) confirmed.issue = "BUDGET";
         if (this.budgetNoticeDay !== budget.state.day) {
           this.budgetNoticeDay = budget.state.day;
           this.deps.emit({
@@ -586,17 +608,17 @@ export class ForexDeskRunner {
       }
 
       if (this.slotsFull()) {
-        if (confirmed) confirmed.issue = "BUDGET";
+        if (confirmed && reviewClose !== undefined) confirmed.issue = "BUDGET";
         continue;
       }
       const decision = this.gate(symbol).shouldAnalyze({
         closedH1CandleTime: h1,
         ...(fingerprint ? { setupFingerprint: fingerprint } : {}),
-        ...(confirmed || breakout ? { confirmedM15Close: confirmed?.lastClose ?? breakout! } : {}),
+        ...(reviewClose !== undefined ? { confirmedM15Close: reviewClose } : {}),
         nowMs: this.now(),
       }, recovering);
       if (!decision.analyze) {
-        if (confirmed) confirmed.issue = "LIMIT";
+        if (confirmed && reviewClose !== undefined) confirmed.issue = "LIMIT";
         if (
           decision.reason !== "no-new-information" &&
           this.lastGateSkip.get(symbol) !== `${h1}:${decision.reason}`
@@ -780,14 +802,43 @@ export class ForexDeskRunner {
     const session = contextSession(this.analysisReader, symbol, this.now,
       this.deps.allowDataRecovery ? () => turn.abort() : undefined, this.deps.verifiedAnalysisClock === true);
     let result: AnalysisResult | undefined;
+    let initial: MarketContext | null = null;
+    let promptText: string | undefined;
+    let priorWatch: Observation | undefined;
+    // Write-only replay snapshot. Fail-open: never changes a signal, retries a
+    // submission or masks a Desk failure.
+    const snapshot = (final: Decision | null, stage?: HoldStage, signal?: DeskSignal, dataReason?: string, failureCode?: string) => {
+      if (!this.deps.snapshots) return;
+      try {
+        this.deps.snapshots.append(buildCycleSnapshot({
+          cycleId: cycle_id, symbol, trigger, final, stage, dataReason, failureCode,
+          recordedAt: signal?.at ?? this.iso(),
+          ...(progress.startedAt ? { startedAt: progress.startedAt } : {}),
+          duplicate: progress.result?.duplicate === true,
+          model: this.deps.modelLabel?.(),
+          promptVersions: {
+            holdDiagnostics: catalog.holdDiagnosticsVersion,
+            entryDiagnostics: catalog.entryDiagnosticsVersion,
+          },
+          promptText,
+          poll: state,
+          context: initial ?? null,
+          watch: priorWatch ?? null,
+          result,
+          signal,
+          evidence: progress.evidence ?? null,
+        }));
+      } catch { /* Telemetry must not change a signal or mask a Desk failure. */ }
+    };
     const record = (final: Decision | null, stage?: HoldStage, signal?: DeskSignal, dataReason?: string, failureCode?: string) => {
+      snapshot(final, stage, signal, dataReason, failureCode);
       if (!this.deps.diagnostics) return;
       try {
         const evidence = progress.evidence;
         const plan = result?.traderReport && readDecision(result.traderReport, symbol, 'TRADER_PROPOSAL');
         const main = signal?.ai ?? (result?.status === 'completed' ? parseFinalDecision(result.answer, symbol) : null);
         this.deps.diagnostics.append(makeDiagnosticRecord({
-          cycleId: cycle_id, symbol, state, final, at: signal?.at ?? this.iso(),
+          cycleId: cycle_id, symbol, state, final, trigger, at: signal?.at ?? this.iso(),
           ...(progress.startedAt ? {startedAt:progress.startedAt} : {}),
           ...(stage ? {stage} : {}), ...(dataReason ? {dataReason} : {}), ...(failureCode ? {failureCode} : {}),
           ...(result?.agentDiagnostics ? {agents:result.agentDiagnostics} : {}),
@@ -819,7 +870,6 @@ export class ForexDeskRunner {
       record('HOLD', 'DATA', undefined, reason);
       this.dataHold(symbol, [reason], at, "context");
     };
-    let initial: MarketContext | null;
     try {
       initial = await session.load(signalForTurn);
       if (!initial) return held();
@@ -849,6 +899,7 @@ export class ForexDeskRunner {
       }
       const tracking = this.tracking(symbol);
       const prior = tracking ? this.currentWatch(symbol)?.observation : undefined;
+      priorWatch = prior;
       if (discoverySlot !== undefined && (!tracking || prior && watching(prior) ||
           closeSlot(this.now()) !== discoverySlot || this.now() - discoverySlot >= 90_000 ||
           Date.parse(initial.regime.M15.as_of_utc) !== discoverySlot || blockingGaps(initial).M15 ||
@@ -863,10 +914,11 @@ export class ForexDeskRunner {
       const at = this.iso();
       progress.startedAt = at;
       this.deps.emit({ type: "analysis-started", at, symbol, trigger, cycle_id });
+      promptText = deskPrompt(symbol, trigger, state, at) + (this.deps.limitOrders ? `\n${limitInstructions}\n${entryComparison}` : "") +
+        (tracking && this.deps.limitOrders ? `\n${catalog.entryAnalysisV34}` : "") +
+        (tracking ? `\n${instructions(prior)}` : "");
       result = await this.deps.analyze(
-        deskPrompt(symbol, trigger, state, at) + (this.deps.limitOrders ? `\n${limitInstructions}\n${entryComparison}` : "") +
-          (tracking && this.deps.limitOrders ? `\n${catalog.entryAnalysisV34}` : "") +
-          (tracking ? `\n${instructions(prior)}` : ""),
+        promptText,
         signalForTurn,
         update,
         session.tools,

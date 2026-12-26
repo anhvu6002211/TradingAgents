@@ -82,6 +82,17 @@ if (deskPage.includes('id="hold-diagnostics"')) {
     diagnostics = new HoldDiagnosticsStore(join(dir,'hold-diagnostics.jsonl'));
   } catch { console.warn('Không thể mở nhật ký chẩn đoán HOLD.'); }
 }
+// Write-only cycle snapshots for offline replay: .forex-desk/cycle-snapshots.jsonl
+// (rotates to cycle-snapshots.jsonl.1, ~64 MiB each). Disable with
+// DESK_SNAPSHOT_RECORDER=0. Recording never gates or alters a cycle.
+let snapshots;
+if (env.DESK_SNAPSHOT_RECORDER !== '0') {
+  try {
+    const {SnapshotRecorder} = await import('../.forex-desk/deepseek-live-build/forex/snapshot-recorder.js');
+    snapshots = new SnapshotRecorder(join(dir,'cycle-snapshots.jsonl'),
+      {onError:message=>console.warn(message)});
+  } catch { console.warn('Không thể mở Snapshot Recorder; Desk vẫn chạy bình thường.'); }
+}
 const events = [];
 const formatDeskEvent = createDeskEventFormatter();
 const stamp = () => new Date().toISOString();
@@ -131,7 +142,8 @@ function limitStatus() {
 const client = fullModel.client; // Each analysis captures one concrete client before its first await.
 // Reuse validated polls only. Never expose a position record to the model.
 let positionReadAt = 0;
-const common = {client, controller, ...profile, mt5, budget, limitOrders, diagnostics,
+const common = {client, controller, ...profile, mt5, budget, limitOrders, diagnostics, snapshots,
+  modelLabel:()=>fullModel.status().current,
   exposureReader: () => positionState({positions, checked:modelPositions.checked(positionReadAt),
     locked:!!(!checked || stopping || writing || uncertain || controller.snapshot().emergencyStop ||
       existsSync(lock) || limits?.pending() || existsSync(limitFile))}),

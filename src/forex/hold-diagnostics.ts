@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { appendFileSync, closeSync, existsSync, fstatSync, openSync, readSync } from "node:fs";
 import type { AgentDiagnostic } from "./desk-review.js";
 import type { Decision, DeskSignal, PollSymbolState } from "./desk-runner.js";
+import { classifyTrigger } from "./snapshot-recorder.js";
 
 // Observation only. No raw model answers, bridge objects, account values or provider errors.
 export const HOLD_REASON_CODES = [
@@ -20,6 +21,8 @@ type CycleInput = {
   duplicate?: boolean; reason?: string | null; marketReason?: string | null; limitReason?: string | null;
   reasonExcerpt?: string; wait?: string | null; teamComplete?: boolean; challengerApproved?: boolean;
   traderStatus?: string; traderConditions?: number;
+  /** Raw trigger text; only its classification is recorded. */
+  trigger?: string;
 };
 
 // Three Trader setup states, measured separately from the final decision:
@@ -112,6 +115,7 @@ export function makeDiagnosticRecord(input: CycleInput) {
   }
   const body = {
     schema_version: 2, cycle_id: input.cycleId, recorded_at: input.at, symbol: input.symbol,
+    trigger_source: input.trigger ? classifyTrigger(input.trigger) : null,
     analysis_started_at: input.startedAt, duplicate:input.duplicate, failure_code:input.failureCode,
     market_snapshot: {tick_time_utc:state.tick_time_utc,bid:state.bid,ask:state.ask,spread_points:state.spread_points,
       last_closed_h1_open_utc:state.last_closed_h1_open_utc,h1_valid:state.h1_valid,h1_stale:state.h1_stale,tick_fresh:state.tick_fresh},
@@ -197,6 +201,7 @@ export class HoldDiagnosticsStore {
       hold_by_agent:tally(holds.flatMap(r=>r.agents.filter(a=>a.status==='completed' && a.decision==='HOLD').map(a=>a.agent))),
       top_hold_reasons:tally(holds.map(r=>r.primary_hold_reason ?? 'NOT_PROVIDED')),
       setup_states:tally(rows.map(r=>r.setup_state).filter((s):s is SetupState => !!s)),
+      trigger_sources:tally(rows.map(r=>r.trigger_source).filter((s):s is NonNullable<typeof s> => !!s)),
       waiting_cycles:rows.filter(r=>r.setup_state==='WAITING').length,
       recent:this.recent(50),
     };

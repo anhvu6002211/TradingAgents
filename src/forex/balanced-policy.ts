@@ -22,12 +22,19 @@ export type AnalysisGateOptions = {
   maxCallsPerUtcDay?: number;
   /** Prioritize a strictly newer, closed H1 over the rolling setup cooldown. */
   syncToH1?: boolean;
+  /**
+   * Minimum spacing between exceptional M15 reviews (watch CONFIRMED or range
+   * break) for this symbol. Caps off-cycle API spend at one triggered cycle
+   * per interval; the regular H1 cycle is unaffected. Default 2 hours.
+   */
+  m15ReviewMinIntervalMs?: number;
 };
 
 export const BALANCED_POLICY_DEFAULTS = {
   pollIntervalMs: 10_000,
   cooldownMs: 60 * 60 * 1000,
   maxCallsPerUtcDay: 6,
+  m15ReviewMinIntervalMs: 2 * 60 * 60 * 1000,
 } as const;
 
 /**
@@ -41,6 +48,7 @@ export class BalancedAnalysisGate {
   private lastH1CandleTime: string | undefined;
   private lastSetupFingerprint: string | undefined;
   private lastReviewH1: number | undefined;
+  private lastReviewAt: number | undefined;
   private currentUtcDay: string | undefined;
   private callsToday = 0;
 
@@ -71,11 +79,16 @@ export class BalancedAnalysisGate {
       : input.closedH1CandleTime !== this.lastH1CandleTime;
     const changedSetup = setup.length > 0 && setup !== this.lastSetupFingerprint;
     // One exceptional review per already analysed H1, not a general cooldown reduction.
+    // A second cap spaces triggered reviews at least m15ReviewMinIntervalMs apart
+    // (default 2h per symbol) so repeated confirmations cannot spam off-cycle calls.
     const close = input.confirmedM15Close;
+    const reviewInterval = this.options.m15ReviewMinIntervalMs ??
+      BALANCED_POLICY_DEFAULTS.m15ReviewMinIntervalMs;
     const review = !recovery && !newCandle && this.options.syncToH1 === true &&
       close !== undefined && close === Math.floor(now / 900_000) * 900_000 &&
       close > candleTime + 3_600_000 && close < candleTime + 7_200_000 &&
-      this.lastReviewH1 !== candleTime && this.lastAnalysisAt !== undefined && close > this.lastAnalysisAt;
+      this.lastReviewH1 !== candleTime && this.lastAnalysisAt !== undefined && close > this.lastAnalysisAt &&
+      (this.lastReviewAt === undefined || now - this.lastReviewAt >= reviewInterval);
     if (!recovery && !newCandle && !changedSetup && !review) {
       return { analyze: false, reason: "no-new-information", callsToday: this.callsToday };
     }
@@ -93,7 +106,7 @@ export class BalancedAnalysisGate {
       return { analyze: false, reason: "cooldown", callsToday: this.callsToday };
     }
 
-    if (review) this.lastReviewH1 = candleTime;
+    if (review) { this.lastReviewH1 = candleTime; this.lastReviewAt = now; }
     this.lastAnalysisAt = now;
     this.lastH1CandleTime = input.closedH1CandleTime;
     if (setup) this.lastSetupFingerprint = setup;

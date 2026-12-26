@@ -98,6 +98,8 @@ function autoDesk(deps: Inputs, controller: AutoTradingController, currency: str
   const roster = [...FOREX_AGENT_NAMES];
   const runner = new ForexDeskRunner({
     ...deps,
+    // Exceptional M15 reviews only trigger while auto entry is on.
+    autoEnabled: () => controller.canAutoEntry(),
     requiredAgents: roster,
     limitOrders: deps.limitOrders === true,
     permissionVersion: () => controller.version,
