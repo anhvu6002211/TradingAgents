@@ -165,7 +165,7 @@ type HoldTrace = { h1: string; stage: HoldStage; reason: string | null; wait: st
 type HoldRecord = HoldTrace & { at: string; duplicate: boolean; exposure?: string };
 
 const entryComparison = [
-  "Before deciding, compare MARKET at the executable quote against LIMIT at an independently justified level. Assess confirmation, costs and missing evidence separately; report net reward/risk for measurement only, never as a veto, and never use LOW_NET_RR as a blocker. A watch is not an order, but a complete setup should be proposed now rather than deferred for one more confirmation cycle or for low reward/risk. Never force a trade, invent a price or substitute a different proposal.",
+  "Before deciding, compare MARKET at the executable quote against LIMIT at an independently justified level. Assess confirmation, costs and missing evidence separately; report net reward/risk for measurement only, never as a veto, and never use LOW_NET_RR as a blocker. A watch is not an order, but a complete setup should be proposed now rather than deferred for one more confirmation cycle or for low reward/risk. Under the conditional-force rule, confirmation-waiting alone never blocks a READY_TO_EXECUTE proposal when data is fresh, exposure is verified FLAT and entry plus structural stop can be named; HOLD only for the listed safety blockers. Never invent a price or substitute a different proposal.",
   `Only on HOLD, provide exactly one MARKET_REASON: line and one LIMIT_REASON: line before FINAL_DECISION, each with one code from ${reasonCodes.join(", ")}. Use UNCERTAIN if evidence is insufficient. Never add these to JSON or a directional decision.`,
   "Use the most specific evidenced blocker for each route, not a generic wait by default. BREAK_ABOVE/BELOW means a required close beyond resistance/support, RETEST_REQUIRED a necessary retest, NO_STRUCTURE no actionable pattern, NO_LEVEL no independent LIMIT level, OUTSIDE_BOUNDS a verified distance violation and NO_STOP no structural stop. Name the missing evidence for each route in the analysis. Never invent a watch to explain HOLD.",
 ].join(" ");
@@ -294,6 +294,8 @@ export function deskPrompt(
     "Do not choose a lot size. The application will re-run the deterministic Risk Engine on your entry and stop-loss; a rejection makes the result HOLD.",
     // Legacy two-module releases still load the base catalog.
     catalog.deskProposalInstructions ?? proposalInstructions,
+    catalog.conditionalForceRule ?? "",
+    "Main must not HOLD a READY_TO_EXECUTE Trader proposal for pure confirmation-waiting: repeat it unchanged after Challenger approval, or HOLD/BLOCKED only for a safety blocker (data, exposure, spread/cost, imminent high-impact event, Challenger/preflight/sizing rejection).",
     "Give the exact completed TRADER_PROPOSAL to the Risk Challenger. Repeat WATCHLIST or CONDITIONAL unchanged or use HOLD. Never upgrade a waiting plan. Only repeat a READY_TO_EXECUTE proposal unchanged after a single APPROVED RISK_VERDICT for its proposal_id from that Challenger, otherwise HOLD.",
     "For READY_TO_EXECUTE the entire response is the FINAL_DECISION line alone. Put no prose, citations or other text before or after it. If any entry condition remains, use CONDITIONAL or HOLD instead.",
     `Only for an already-decided HOLD, if supported, add separate lines before FINAL_DECISION: HOLD_REASON: followed by one of ${reasonCodes.join(", ")}; WAIT_FOR: followed by one of ${waitCodes.join(", ")}. Omit unknown labels. Never change the decision for reporting.`,
@@ -807,6 +809,20 @@ export class ForexDeskRunner {
     let priorWatch: Observation | undefined;
     // Write-only replay snapshot. Fail-open: never changes a signal, retries a
     // submission or masks a Desk failure.
+    // Conditional-force measurement only: an eligible cycle (fresh data, no
+    // blocking gaps, verified FLAT when exposure is reported, auto entry on
+    // when that gate is wired) whose Trader proposed a READY direction.
+    // Never gates execution; safety vetoes below remain authoritative.
+    const forcedDirectional = () => {
+      const plan = result?.traderReport && readDecision(result.traderReport, symbol, 'TRADER_PROPOSAL');
+      if (!plan || plan.decision === 'HOLD' || plan.status !== 'READY_TO_EXECUTE') return false;
+      if (!state.tick_fresh || !state.h1_valid || state.h1_stale) return false;
+      if (initial && (blockingGaps(initial).H4 || blockingGaps(initial).H1 || blockingGaps(initial).M15)) return false;
+      if ((result?.exposure !== undefined && result.exposure !== 'FLAT') ||
+          (result?.exposureAfter !== undefined && result.exposureAfter !== 'FLAT')) return false;
+      if (this.deps.autoEnabled && !this.deps.autoEnabled()) return false;
+      return true;
+    };
     const snapshot = (final: Decision | null, stage?: HoldStage, signal?: DeskSignal, dataReason?: string, failureCode?: string) => {
       if (!this.deps.snapshots) return;
       try {
@@ -815,6 +831,7 @@ export class ForexDeskRunner {
           recordedAt: signal?.at ?? this.iso(),
           ...(progress.startedAt ? { startedAt: progress.startedAt } : {}),
           duplicate: progress.result?.duplicate === true,
+          forcedDirectional: forcedDirectional(),
           model: this.deps.modelLabel?.(),
           promptVersions: {
             holdDiagnostics: catalog.holdDiagnosticsVersion,
@@ -839,6 +856,7 @@ export class ForexDeskRunner {
         const main = signal?.ai ?? (result?.status === 'completed' ? parseFinalDecision(result.answer, symbol) : null);
         this.deps.diagnostics.append(makeDiagnosticRecord({
           cycleId: cycle_id, symbol, state, final, trigger, at: signal?.at ?? this.iso(),
+          forcedDirectional: forcedDirectional(),
           ...(progress.startedAt ? {startedAt:progress.startedAt} : {}),
           ...(stage ? {stage} : {}), ...(dataReason ? {dataReason} : {}), ...(failureCode ? {failureCode} : {}),
           ...(result?.agentDiagnostics ? {agents:result.agentDiagnostics} : {}),

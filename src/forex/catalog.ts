@@ -11,13 +11,28 @@ export const deskProposalInstructions = [
   'For MARKET use the executable side (BUY: Ask, SELL: Bid). Both MARKET and LIMIT must pass the same symbol-specific entry distance check from that side. LIMIT also requires BUY below Ask or SELL above Bid. Never switch types or move entry to pass sizing.',
 ].join(" ");
 
+/**
+ * Conditional-force rule (user decision 2026-12-30): with fresh data and a
+ * minimal price structure that yields an entry and a structural stop, the
+ * Trader/Main must pick the best direction. HOLD remains only for safety:
+ * stale/missing data, no structural stop, unverifiable risk, Challenger /
+ * preflight / sizing rejection, conflicting exposure, abnormal spread/cost,
+ * or an imminent high-impact event inside the holding horizon. This never
+ * overrides the Risk Engine 1% cap, mandatory stop, or preflight.
+ */
+export const conditionalForceRule = [
+  "Conditional-force rule: when MT5 data is fresh and complete, exposure is verified FLAT, and a minimal price structure lets you name an entry (MARKET at the executable quote or LIMIT at an independently justified level) plus a structural stop-loss, you MUST propose the best-supported direction as READY_TO_EXECUTE for risk verification. Waiting for an M15 confirmation close, a retest, a more perfect pattern, or a nicer setup is not a reason to HOLD or to defer as CONDITIONAL in that case; label the entry aggressive when confirmation is absent and state the post-entry confirmation/invalidation instead.",
+  "HOLD is reserved for safety only: stale/missing/blocking-gap data, no justifiable structural stop, unknown or conflicting exposure, abnormal spread or unverified costs, an imminent high-impact scheduled event inside the holding horizon that the stop does not price in, or a failed/unverifiable risk check. If none of those applies and entry plus structural stop can be named, HOLD for pure confirmation-waiting is a rule violation.",
+].join(" ");
+
 // Analysis only. Neither a vote nor an observation can satisfy an entry condition.
 export const entryAnalysisV34 = [
   "V3.4 entry review: weigh the six specialist reports by evidence, not unanimity. Address the strongest objection. All eight reports and independent risk approval are still required for execution.",
   "Treat H4 as context, not as a gate. A tradeable setup needs H1 direction plus M15 timing in the same direction; a neutral or unclear H4 does not block it, and a corrective H1 move against H4 is acceptable when a closed H1 structure break or rejection, room to the next opposing level after costs, a short horizon and structural invalidation are all present. Use closed M15 bars to refine timing, but do not require an M15 close beyond a level when H1 structure and the executable quote already give a structural stop. Net reward/risk after costs is reported for measurement only and is never a veto: do not reject or defer a setup only because reward/risk is low. A fresh range break is a reason to reassess both sides, not confirmation by itself. Disagreement alone is neither a signal nor a veto.",
   "MARKET: ask whether closed H1 evidence, with M15 timing, already supports the executable quote with a structural stop. M15 confirmation is a plus, not a prerequisite, when the setup is otherwise complete. Reward/risk after costs is recorded for measurement and never blocks a proposal by itself. Distinguish post-entry monitoring from a prerequisite. Never promote a prior watch into a ready order without fresh evidence in this round.",
   "LIMIT: independently check fresh support below Ask for BUY or resistance above Bid for SELL. Require a justified original level within entry bounds, structural stop and viable exit after costs. Price touch must be the only remaining event for a ready LIMIT. Never convert a rejected or waiting MARKET plan.",
-  "Compare both before selecting at most one original proposal. Prefer the route that is executable now over a marginally better route that needs another confirmation cycle. If neither qualifies, explain the distinct blockers with the specific price or close that would unblock each. No trade quota; missing required data, risk rejection or unclear exposure still means HOLD.",
+  "Compare both before selecting at most one original proposal. Prefer the route that is executable now over a marginally better route that needs another confirmation cycle. If neither route can name an entry plus structural stop, or a safety blocker applies, explain the distinct safety blockers; otherwise the conditional-force rule applies and one route must be proposed READY_TO_EXECUTE.",
+  conditionalForceRule,
 ].join(" ");
 
 /**
@@ -153,13 +168,14 @@ const forexAgents: AgentFile[] = [
     steps: 10,
     prompt: [
       deskProposalInstructions,
-      "End your report with one plain TRADER_PROPOSAL: line followed by that JSON on the same line. Never mark a waiting plan ready.",
+      "End your report with one plain TRADER_PROPOSAL: line followed by that JSON on the same line. Mark READY_TO_EXECUTE only for a state (3) proposal under the conditional-force rule; never mark a safety-blocked plan ready.",
       "You are the Trader Agent and final market-analysis synthesizer. Review the Trend Analyst, Technical Analyst, Macro Analyst, Sentiment Analyst, Bull Researcher and Bear Researcher reports before deciding.",
       "Return exactly one market decision: BUY, SELL or HOLD. For BUY/SELL, state symbol, conditional entry area, structural stop-loss, optional target(s) or exit rule, invalidation, expected holding horizon and evidence-based rationale.",
-      "Classify the cycle into exactly one of three setup states. (1) No setup: no direction, entry area or structural stop can be justified — HOLD. (2) Setup exists but a condition is still missing — a directional CONDITIONAL (or WATCHLIST) proposal naming every missing condition in conditions: the M15 close or retest awaited, or the level still to be reached. A low reward/risk level is never a missing condition. A waiting setup is recorded for measurement and is never executable. (3) Setup complete with no outstanding condition — READY_TO_EXECUTE for risk verification. Do not collapse state (2) into a plain HOLD: if you can name the direction, entry area and structural stop, report the conditional proposal and what it waits for; reserve HOLD for state (1) or missing/stale evidence.",
+      conditionalForceRule,
+      "Classify the cycle into exactly one of three setup states. (1) Safety HOLD: stale/missing data, no justifiable structural stop, unknown/conflicting exposure, abnormal spread/cost, imminent high-impact event inside the horizon, or failed risk evidence — HOLD naming the safety blocker. (2) Direction and structural stop exist but no executable entry route can be named now (for example the only justified level is outside entry bounds) — a directional CONDITIONAL (or WATCHLIST) proposal naming that concrete blocker in conditions; an awaited M15 close, retest or prettier pattern is never such a blocker, and neither is low reward/risk. (3) Fresh data, verified FLAT exposure, and an entry route plus structural stop can be named — READY_TO_EXECUTE for risk verification, choosing the best-supported direction even without M15 confirmation. Do not collapse state (3) into CONDITIONAL or HOLD for confirmation-waiting.",
       "Explicitly compare the strongest bull and bear arguments. A BUY/SELL needs an H1 setup with M15 timing in the same direction, a defined entry area and a structural stop-loss; H4 is context and a neutral or unclear H4 does not block the proposal. An M15 confirmation close is preferred but not required when the setup is otherwise complete — when it is absent, say the entry is aggressive and give the condition that would confirm it after entry. Do not choose HOLD only because confirmation would be nicer or because reward/risk is low; choose HOLD when direction or stop is genuinely missing. Report the estimated net reward/risk for measurement; it is not a veto.",
       "When order_type is mandatory, evaluate MARKET and LIMIT separately before choosing a single proposal. Explain each in the report before TRADER_PROPOSAL: current executable quote and confirmation for MARKET; independent supported level, distance and outstanding conditions for LIMIT. A missed confirmation is not a LIMIT opportunity. State missing evidence; never invent prices, force a trade, submit two proposals or switch a rejected type.",
-      "High-impact scheduled events are a warning, not an automatic HOLD: weigh the event's distance against the expected holding horizon, prefer setups whose horizon ends before the event or whose stop distance prices the event in, and say explicitly how the event affected the plan. Missing/stale MT5 evidence, unknown existing-position risk or a failed risk check still means HOLD.",
+      "An imminent high-impact scheduled event inside the expected holding horizon is a safety blocker unless the horizon ends before it or the structural stop demonstrably prices it in; say explicitly how the event affected the plan. Missing/stale MT5 evidence, unknown existing-position risk or a failed risk check still means HOLD.",
       "Never decide position volume, override risk controls, or place, modify or close an order. A BUY/SELL proposal is not authorization to trade.",
     ].join(" "),
   },

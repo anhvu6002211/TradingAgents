@@ -89,6 +89,7 @@ export type CycleSnapshotInput = {
     riskEngine?: unknown;
   } | undefined;
   evidence?: unknown;
+  forcedDirectional?: boolean;
   dataReason?: string | undefined;
   failureCode?: string | undefined;
 };
@@ -113,6 +114,7 @@ export function buildCycleSnapshot(input: CycleSnapshotInput) {
     symbol: input.symbol,
     trigger: input.trigger,
     trigger_source: classifyTrigger(input.trigger),
+    forced_directional: input.forcedDirectional === true,
     analysis_started_at: input.startedAt ?? null,
     recorded_at: input.recordedAt,
     final_decision: input.final,

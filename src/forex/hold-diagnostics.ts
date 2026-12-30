@@ -23,6 +23,8 @@ type CycleInput = {
   traderStatus?: string; traderConditions?: number;
   /** Raw trigger text; only its classification is recorded. */
   trigger?: string;
+  /** Conditional-force cycle: eligible data/exposure and Trader READY direction. */
+  forcedDirectional?: boolean;
 };
 
 // Three Trader setup states, measured separately from the final decision:
@@ -116,6 +118,7 @@ export function makeDiagnosticRecord(input: CycleInput) {
   const body = {
     schema_version: 2, cycle_id: input.cycleId, recorded_at: input.at, symbol: input.symbol,
     trigger_source: input.trigger ? classifyTrigger(input.trigger) : null,
+    forced_directional: input.forcedDirectional === true,
     analysis_started_at: input.startedAt, duplicate:input.duplicate, failure_code:input.failureCode,
     market_snapshot: {tick_time_utc:state.tick_time_utc,bid:state.bid,ask:state.ask,spread_points:state.spread_points,
       last_closed_h1_open_utc:state.last_closed_h1_open_utc,h1_valid:state.h1_valid,h1_stale:state.h1_stale,tick_fresh:state.tick_fresh},
@@ -203,6 +206,7 @@ export class HoldDiagnosticsStore {
       setup_states:tally(rows.map(r=>r.setup_state).filter((s):s is SetupState => !!s)),
       trigger_sources:tally(rows.map(r=>r.trigger_source).filter((s):s is NonNullable<typeof s> => !!s)),
       waiting_cycles:rows.filter(r=>r.setup_state==='WAITING').length,
+      forced_directional_cycles:rows.filter(r=>r.forced_directional).length,
       recent:this.recent(50),
     };
   }
