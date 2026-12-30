@@ -3,12 +3,14 @@ import { appendFileSync, closeSync, existsSync, fstatSync, openSync, readSync } 
 import type { AgentDiagnostic } from "./desk-review.js";
 import type { Decision, DeskSignal, PollSymbolState } from "./desk-runner.js";
 import { classifyTrigger } from "./snapshot-recorder.js";
+import { uniqueJson } from "./entry-contract.js";
 
 // Observation only. No raw model answers, bridge objects, account values or provider errors.
 export const HOLD_REASON_CODES = [
   "MARKET_NO_SETUP", "AGENT_DISAGREEMENT", "CONSENSUS_REJECTED", "CONFIDENCE_REJECTED",
   "STALE_MARKET_DATA", "INVALID_MARKET_DATA", "SPREAD_REJECTED", "RR_REJECTED", "RISK_REJECTED",
   "EXECUTION_BLOCKED", "INTERNAL_ERROR", "NOT_PROVIDED", "FEE_UNVERIFIED", "RISK_UNVERIFIED",
+  "RISK_NOT_CHECKED", "CHALLENGER_REJECTED", "MAIN_HOLD_AFTER_APPROVAL",
   "TEAM_INCOMPLETE", "WAIT_CONFIRMATION", "EXPOSURE", "INTERRUPTED", "INVALID_PROPOSAL", "HIGH_COST",
   "DATA_GAP", "TREND_CONFLICT", "NO_STRUCTURE", "RETEST_REQUIRED", "LOW_NET_RR",
 ] as const;
@@ -21,6 +23,8 @@ type CycleInput = {
   duplicate?: boolean; reason?: string | null; marketReason?: string | null; limitReason?: string | null;
   reasonExcerpt?: string; wait?: string | null; teamComplete?: boolean; challengerApproved?: boolean;
   traderStatus?: string; traderConditions?: number;
+  // Transient only; neither identifier nor report is copied to the record.
+  riskReview?: { proposalId: string; report: string };
   /** Raw trigger text; only its classification is recorded. */
   trigger?: string;
   /** Conditional-force cycle: eligible data/exposure and Trader READY direction. */
@@ -48,7 +52,29 @@ const REASON_ALIASES: Record<string, HoldReasonCode> = {
   LOW_NET_RR: 'RR_REJECTED',
 };
 
+function explicitVeto(review: CycleInput['riskReview']) {
+  if (!review) return false;
+  const lines = review.report.trim().split(/\r?\n/).map(line => line.trim());
+  if (lines.filter(line => /^RISK_VERDICT\s*:/.test(line)).length !== 1) return false;
+  const json = /^RISK_VERDICT\s*:\s*(\{.*\})$/.exec(lines.at(-1) ?? '')?.[1];
+  if (!json) return false;
+  try {
+    const verdict = uniqueJson(json) as {proposal_id?: unknown; verdict?: unknown};
+    return verdict.proposal_id === review.proposalId && verdict.verdict === 'REJECTED';
+  } catch { return false; }
+}
+
 function primary(input: CycleInput): HoldReasonCode {
+  if (input.mainDecision === 'HOLD' && ['RISK_UNVERIFIED','CHALLENGER_REJECTED','RISK_NOT_CHECKED'].includes(input.reason ?? '') &&
+      ['AI_HOLD','CHALLENGER','PREFLIGHT','PRECHECK_REJECTED','SIZING','SIZING_UNAVAILABLE','WATCHLIST'].includes(input.stage ?? '')) {
+    const attempts = input.signal?.prechecks ?? [];
+    const final = input.signal?.finalCheck?.status;
+    if (final === 'REJECTED' || attempts.some(a => a.matches && a.status === 'REJECTED')) return 'RISK_REJECTED';
+    if (explicitVeto(input.riskReview)) return 'CHALLENGER_REJECTED';
+    if (final === 'APPROVED') return 'MAIN_HOLD_AFTER_APPROVAL';
+    if ((!final || final === 'NOT_CHECKED') && !attempts.some(a => a.run !== null)) return 'RISK_NOT_CHECKED';
+    return 'RISK_UNVERIFIED';
+  }
   const structured = [input.reason, input.marketReason, input.limitReason]
     .find(value => typeof value === 'string' &&
       (HOLD_REASON_CODES.includes(value as HoldReasonCode) || value in REASON_ALIASES));

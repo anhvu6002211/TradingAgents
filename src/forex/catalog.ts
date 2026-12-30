@@ -248,7 +248,10 @@ export function createForexCatalog(base: Catalog = builtinCatalog(), exposure?: 
     tools: [...agent.tools, "mt5_get_market_context"],
     prompt: [
       agent.prompt,
-      exposure === "FLAT" && agent.name === "fx-trader-agent" ? entryAnalysisV34 : "",
+      exposure === "FLAT" && agent.name === "fx-trader-agent" ? entryAnalysisV34 +
+        " You propose BEFORE sizing. You intentionally have no mt5_calculate_position_size tool. This is NOT a missing input or a failed check. Never HOLD or defer because your own toolset lacks sizing, lot, margin or downstream risk approval. For an otherwise eligible setup, issue the exact READY_TO_EXECUTE TRADER_PROPOSAL now so the next agent (Risk Challenger) can check it. Preserve every market, stop, exposure, spread and event safety veto." : "",
+      exposure === "FLAT" && agent.name === "fx-risk-challenger"
+        ? "For a READY_TO_EXECUTE proposal, run mt5_calculate_position_size on that exact proposal before giving a verdict. Do not reject merely because sizing has not run yet. A real rejection or unavailable result blocks approval. Independently assess safety even if sizing passes." : "",
       exposure !== undefined && (agent.name === "fx-trader-agent" || agent.name === "fx-risk-challenger")
         ? `Desk position observation at analysis start: ${exposure === "FLAT" ? "FLAT (no open position verified at poll)" : exposure === "OCCUPIED" ? "OCCUPIED" : "UNKNOWN"}. This is not risk approval or permission. Only FLAT resolves existing-position uncertainty at that poll. Otherwise HOLD. Require fresh deterministic checks for every proposal; never infer available risk or lot size.`
         : "",
