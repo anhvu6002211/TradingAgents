@@ -1,10 +1,11 @@
 /** Shared entry checks. Paper has no write transport. Only the opt-in launcher supplies a live port. */
+import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import type { AutoTradingController } from "./auto-controller.js";
 import { FOREX_AGENT_NAMES } from "./catalog.js";
 import { ForexDeskRunner, type DeskDeps, type DeskSignal } from "./desk-runner.js";
 import { limitMinutes, readDecision, triggerConfirmed } from "./entry-contract.js";
-import { approvedSizing, freshTick, sizingObservation, sizingProblem } from "./market-context.js";
+import { approvedSizing, clockSkewMs, freshTick, sizingClockLeadMs, sizingObservation, sizingProblem } from "./market-context.js";
 
 export const portfolioProtocol = 1;
 const positive = z.number().positive();
@@ -29,23 +30,31 @@ const portfolioRows = z.object({ count:z.int().nonnegative().max(3), account_cur
     symbol:z.enum(['EURUSDc','GBPUSDc','XAUUSDc','BTCUSDc']), stop_loss:positive, risk_known:z.literal(true),
     risk_to_stop_account_currency:z.number().nonnegative(),
   })) });
-function budgetProblem(raw: unknown, currency: string, volume: number, improvedMarket = false, portfolio = false) {
+function budgetProblem(raw: unknown, currency: string, volume: number, portfolio = false) {
   const parsed = proof.safeParse(raw);
   if (!parsed.success) return 'invalid_budget_proof';
   const { balance, equity, config, sizing, account_currency } = parsed.data;
   const cap = Math.min(balance, equity) * Math.min(config.per_trade_risk_pct, config.max_total_risk_pct);
+  // JSON/float representation only; far below one cent of risk at account scale.
+  const eps = 1e-8 * Math.max(1, balance, equity, sizing.combined_risk, sizing.estimated_risk, sizing.allowed_risk, cap);
   if (account_currency !== currency || config.costs_currency !== currency) return 'currency_mismatch';
-  if (parsed.data.volume !== sizing.volume) return 'inconsistent_volume';
-  // Only a better MARKET quote may return a higher maximum. Never resize the order.
-  if (volume > sizing.volume) return 'volume_above_max';
-  if (!improvedMarket && volume !== sizing.volume) return 'volume_changed';
+  if (Math.abs(parsed.data.volume - sizing.volume) > 1e-9) return 'inconsistent_volume';
+  // A recheck may return a higher maximum when spread/costs move. Retain the
+  // already-approved lot, never resize up; a lower maximum still blocks.
+  if (volume > sizing.volume + 1e-9) return 'volume_above_max';
   if (portfolio ? config.max_total_risk_pct !== 0.04 || config.per_trade_risk_pct !== 0.01
-                : config.max_total_risk_pct > 0.01 || sizing.existing_risk !== 0) return 'risk_budget';
-  if (parsed.data.existing_known_risk !== sizing.existing_risk ||
-      sizing.combined_risk !== sizing.estimated_risk + sizing.existing_risk ||
-      sizing.combined_risk > Math.min(balance,equity)*config.max_total_risk_pct || sizing.estimated_risk > sizing.allowed_risk ||
-      sizing.allowed_risk > cap) return 'risk_budget';
+                : config.max_total_risk_pct > 0.01 || sizing.existing_risk > eps) return 'risk_budget';
+  if (Math.abs(parsed.data.existing_known_risk - sizing.existing_risk) > eps ||
+      Math.abs(sizing.combined_risk - (sizing.estimated_risk + sizing.existing_risk)) > eps ||
+      sizing.combined_risk > Math.min(balance,equity)*config.max_total_risk_pct + eps ||
+      sizing.estimated_risk > sizing.allowed_risk + eps ||
+      sizing.allowed_risk > cap + eps) return 'risk_budget';
   return undefined;
+}
+function recheckObservation(raw: unknown, prefix: string, problem: string) {
+  const observation = sizingObservation(raw, false, problem);
+  observation.reasons.unshift(`Kiểm tra lại trước khi gửi không đạt (${prefix}_${problem.toLowerCase()})`);
+  return observation;
 }
 
 function withinBudget(raw: unknown, currency: string, volume: number) {
@@ -170,7 +179,8 @@ function autoDesk(deps: Inputs, controller: AutoTradingController, currency: str
       : p.stop_loss > price && p.take_profit.every(tp => tp < price);
     if (!protectedAt(p.entry)) return "NOT_READY";
     const args = { symbol: s.symbol, side, entry_price: p.entry, stop_loss_price: p.stop_loss };
-    if (!approvedSizing(s.riskEngine, args, now()) || budgetProblem(s.riskEngine, currency, s.volume, false, portfolio) !== undefined) return "RISK_REJECTED";
+    const finalProblem = sizingProblem(s.riskEngine, args, now()) ?? budgetProblem(s.riskEngine, currency, s.volume, portfolio);
+    if (finalProblem) { s.entryCheck = recheckObservation(s.riskEngine, "final", finalProblem); return "RISK_REJECTED"; }
     busy = true;
     try {
       const isFlat = async (proofToMatch?: unknown) => {
@@ -197,31 +207,45 @@ function autoDesk(deps: Inputs, controller: AutoTradingController, currency: str
       if (isLimit && (buy ? p.entry >= quote : p.entry <= quote)) return "STALE";
       if (s.symbol === "BTCUSDc" && Math.abs(quote - p.entry) > 250) return "RISK_REJECTED";
       const price = isLimit ? p.entry : quote;
-      if (tick.ask < tick.bid || !protectedAt(price) || !freshTick(tick.time_utc, now()) ||
-          Date.parse(tick.time_utc) > Date.parse(as_of_utc) || Date.parse(as_of_utc) > now()) return "STALE";
+      const tickAt = Date.parse(tick.time_utc), snapshotAt = Date.parse(as_of_utc), checkedAt = now();
+      if (tick.ask < tick.bid || !protectedAt(price) || tickAt < checkedAt - 30_000 ||
+          tickAt > checkedAt + clockSkewMs || tickAt > snapshotAt + clockSkewMs ||
+          snapshotAt > checkedAt + clockSkewMs) {
+        s.entryCheck = { status: "UNVERIFIED", reasons: ["Báo giá kiểm tra lại đã cũ hoặc lệch đồng hồ quá giới hạn (snapshot_clock)"] };
+        return "STALE";
+      }
       if (!enabled()) return "DISABLED";
+      // Calculation only: one fresh read can clear a small bridge-clock lead
+      // beyond the skew envelope, exactly as final sizing already does.
+      const sizingRead = async (request: typeof args) => {
+        let result = await deps.mt5.callTool("mt5_calculate_position_size", request);
+        const lead = sizingClockLeadMs(result, request, now());
+        if (lead) {
+          await delay(Math.min(lead + 5, 1005));
+          result = await deps.mt5.callTool("mt5_calculate_position_size", request);
+        }
+        return result;
+      };
       // Validate the proposed entry again, then size at the simulated executable quote if it moved.
-      const recheck = await deps.mt5.callTool("mt5_calculate_position_size", args);
-      const originalProblem = sizingProblem(recheck, args, now()) ?? budgetProblem(recheck, currency, s.volume, false, portfolio);
+      const recheck = await sizingRead(args);
+      const originalProblem = sizingProblem(recheck, args, now()) ?? budgetProblem(recheck, currency, s.volume, portfolio);
       if (originalProblem) {
-        s.entryCheck = sizingObservation(recheck, false);
-        if (!s.entryCheck.reasons.length) s.entryCheck.reasons.push(`Giá đề xuất (original_${originalProblem.toLowerCase()})`);
+        s.entryCheck = recheckObservation(recheck, "original", originalProblem);
         return "RISK_REJECTED";
       }
       if (!enabled()) return "DISABLED";
       const actual = { ...args, entry_price: price };
-      const sized = price === p.entry ? recheck : await deps.mt5.callTool("mt5_calculate_position_size", actual);
+      const sized = price === p.entry ? recheck : await sizingRead(actual);
       if (!(await isFlat(sized))) return "EXPOSURE";
       if (!enabled()) return "DISABLED";
       const time = now();
       const state = runner.analysisStatus().find(item => item.symbol === s.symbol);
-      if (!state || state.dataIssue || state.feeIssue || !freshTick(s.at, time) || !freshTick(tick.time_utc, time) ||
+      if (!state || state.dataIssue || state.feeIssue || !freshTick(s.at, time) ||
+          tickAt < time - 30_000 || tickAt > time + clockSkewMs ||
           !approvedSizing(s.riskEngine, args, time) || !approvedSizing(recheck, args, time)) return "STALE";
-      const improvedMarket = p.order_type === 'MARKET' && (buy ? price < p.entry : price > p.entry);
-      const quoteProblem = sizingProblem(sized, actual, time) ?? budgetProblem(sized, currency, s.volume, improvedMarket, portfolio);
+      const quoteProblem = sizingProblem(sized, actual, time) ?? budgetProblem(sized, currency, s.volume, portfolio);
       if (quoteProblem) {
-        s.entryCheck = sizingObservation(sized, false);
-        if (!s.entryCheck.reasons.length) s.entryCheck.reasons.push(`Giá khớp (quote_${quoteProblem.toLowerCase()})`);
+        s.entryCheck = recheckObservation(sized, "quote", quoteProblem);
         return "RISK_REJECTED";
       }
       if (submit) {

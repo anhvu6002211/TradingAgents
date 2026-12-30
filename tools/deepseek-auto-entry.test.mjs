@@ -92,8 +92,7 @@ for (const sell of [false,true]) test(`improved MARKET ${sell?'SELL':'BUY'}: ret
 });
 
 for(const [name,step,entry,mutate,code] of [
-  ['changed original maximum',3,10.02,r=>{r.volume=r.sizing.volume=0.11;},'original_volume_changed'],
-  ['worse quote',4,10,r=>{r.volume=r.sizing.volume=0.11;},'quote_volume_changed'],
+  ['reduced original maximum',3,10.02,r=>{r.volume=r.sizing.volume=0.09;},'original_volume_above_max'],
   ['reduced maximum',4,10.02,r=>{r.volume=r.sizing.volume=0.09;},'quote_volume_above_max'],
   ['inconsistent maximum',4,10.02,r=>{r.volume=0.11;},'quote_inconsistent_volume'],
   ['missing equity',4,10.02,r=>{delete r.equity;},'quote_invalid_budget_proof'],

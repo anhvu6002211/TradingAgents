@@ -9,7 +9,7 @@ const quoteLifetimeMs = 30_000;
 // Bridge timestamps can lead the Desk clock by a few ms (observed M15 samples 4-5 ms
 // ahead). The final-quote gate tolerates the same 100 ms envelope the tick path uses;
 // anything beyond that is still a future quote and holds. Staleness is unchanged.
-const clockSkewMs = 100;
+export const clockSkewMs = 100;
 const closedFrame = z.object({
   quality: z.object({ valid: z.literal(true), stale: z.literal(false), last_closed_close_utc: time }),
 });
