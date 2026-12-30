@@ -36,6 +36,11 @@ def main():
             or env.get('MT5_COSTS_CURRENCY') != 'VNC' or env.get('MT5_PASSWORD')):
         raise SystemExit('Not a live Desk worker')
     roster = worker_symbols(env.get('MT5_ALLOWED_SYMBOLS'), env.get('DESK_TOP1_WORKER_SYMBOL'))
+    if env.get('MT5_DESK_PORTFOLIO'):
+        from risk_engine import portfolio_mode, PORTFOLIO_SYMBOLS
+        if not portfolio_mode() or mode not in (['--live-plan'], ['--live-manage']):
+            raise SystemExit('Invalid four-market worker')
+        roster = PORTFOLIO_SYMBOLS
     args = json.loads(sys.stdin.readline(2048))
     if args.get('symbol') not in roster:
         raise SystemExit('Symbol outside active Desk profile')

@@ -24,7 +24,7 @@ export function fullDesk({client, controller, audit, submit, submitLimit, exposu
   // Keep the position/LIMIT management argument separate from entry observations.
   const analyze = (prompt,signal,progress,tools,prior) => entry(prompt,signal,progress,tools,undefined,prior);
   return createLiveAutoDesk({...deps, analyze,
-    trackOpportunities: () => typeof exposureReader === 'function' && readExposure(exposureReader) === 'FLAT',
+    trackOpportunities: symbol => typeof exposureReader === 'function' && readExposure(exposureReader,symbol) === 'FLAT',
     verifiedAnalysisClock: true,
     allowDataRecovery: () => !controller.snapshot().emergencyStop,
   }, controller, audit, submit, submitLimit);
@@ -63,7 +63,7 @@ export function deskAnalyzer(sourceClient, symbols, limits = false, exposureRead
     const symbol = review?.symbol ?? /^Read-only Forex desk run for ([A-Za-z0-9]+)\./.exec(prompt)?.[1];
     if (!symbol || !symbols.includes(symbol) || !tools) throw new Error('Invalid Desk symbol');
     const diagnostic = !review && catalog.holdDiagnosticsVersion === 32 && typeof exposureReader === 'function';
-    const exposure = diagnostic ? readExposure(exposureReader) : undefined;
+    const exposure = diagnostic ? readExposure(exposureReader,symbol) : undefined;
     const explain = diagnostic && catalog.entryDiagnosticsVersion === 332;
     const entryTrials = [];
     let gaps;
@@ -115,7 +115,7 @@ export function deskAnalyzer(sourceClient, symbols, limits = false, exposureRead
           };
         }
       }
-      prompt += `\nDesk position state at start: ${exposure}. Only FLAT indicates no open positions at that poll. Otherwise HOLD. This is not a sizing approval or trade authorization.`;
+      prompt += `\nDesk position state at start: ${exposure}. FLAT means no position for ${symbol} at that poll, not an empty account. Other symbols count toward the portfolio cap. Otherwise HOLD. This is not a sizing approval or trade authorization.`;
     }
     const agents = catalog.createForexCatalog({agents:[],skills:[],notices:[]}, exposure).agents.map(a => ({
       ...a, model:client.model, tools:a.tools.filter(name => registry.some(t => t.name === name)),
@@ -169,7 +169,7 @@ export function deskAnalyzer(sourceClient, symbols, limits = false, exposureRead
     if (status !== 'completed') evidence.failureCode = failureCode(outcome, reports, summary, specialistError);
     const answer = !review && status === 'completed' ? recoverSplitHold(outcome.answer, symbol) : outcome.answer;
     return {...evidence, usage:outcome.usage, answer, status, ...(explain ? {entryTrials} : {}),
-      ...(diagnostic ? {exposure, exposureAfter:readExposure(exposureReader), gapSamples:gaps} : {})};
+      ...(diagnostic ? {exposure, exposureAfter:readExposure(exposureReader,symbol), gapSamples:gaps} : {})};
   };
 
 }
@@ -187,7 +187,7 @@ export function livePort(lock, report, launch = spawn, journal) {
     const mode = managing ? '--live-manage' : journal ? '--live-plan' : '--live-entry';
     if (!authorized()) return 'REFUSED';
     const env = Object.fromEntries(Object.entries(process.env).filter(([k]) =>
-      /^(SystemRoot|WINDIR|TEMP|TMP|APPDATA|LOCALAPPDATA|USERPROFILE|MT5_(LOGIN|SERVER|TERMINAL_PATH|READONLY_ACCOUNT|ALLOWED_SYMBOLS|COSTS_CURRENCY|ESTIMATED_COSTS_PER_LOT_[A-Z]+|PER_TRADE_RISK_PCT|MAX_TOTAL_RISK_PCT))$/i.test(k)));
+      /^(SystemRoot|WINDIR|TEMP|TMP|APPDATA|LOCALAPPDATA|USERPROFILE|MT5_(LOGIN|SERVER|TERMINAL_PATH|READONLY_ACCOUNT|ALLOWED_SYMBOLS|COSTS_CURRENCY|ESTIMATED_COSTS_PER_LOT_[A-Z]+|PER_TRADE_RISK_PCT|MAX_TOTAL_RISK_PCT|DESK_PORTFOLIO))$/i.test(k)));
     if (process.env.MT5_MAX_ENTRY_DEVIATION_USD_BTCUSDC === '250') {
       env.MT5_MAX_ENTRY_DEVIATION_USD_BTCUSDC = '250';
     }

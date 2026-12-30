@@ -37,11 +37,13 @@ export function capitalDisplay(now=Date.now) {
       const s=snapshot && at-snapshot.at>=-2000 && at-snapshot.at<85000 &&
         Math.floor(at/86400000)===Math.floor(snapshot.at/86400000) ? snapshot : null;
       let milestone=null;
-      try { if (positions.length===1) milestone=milestones(journal.read(),positions); } catch { /* unidentified plan */ }
+      try { if (positions.length===1) milestone=milestones(journal.read(positions[0].symbol),positions); } catch { /* unidentified plan */ }
       const known=positions.every(p=>p.risk_known===true && Number.isFinite(p.risk_to_stop_account_currency) && p.risk_to_stop_account_currency>=0);
       return {dayPct:s?.dayPct??null, weekPct:s?.weekPct??null, losses:s?.losses??null,
         lastLossMs:s?.lastLossMs??null,drawdownPct:s?.drawdownPct??null,asOf:s?.at??null,
         riskPct:s?.equity>0 && known?100*positions.reduce((v,p)=>v+p.risk_to_stop_account_currency,0)/s.equity:null,
+        riskBySymbol:s?.equity>0 && known && new Set(positions.map(p=>p.symbol)).size===positions.length
+          ? Object.fromEntries(positions.map(p=>[p.symbol,100*p.risk_to_stop_account_currency/s.equity])):null,
         milestone};
     },
   };

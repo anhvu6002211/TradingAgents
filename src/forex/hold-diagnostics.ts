@@ -17,6 +17,7 @@ export const HOLD_REASON_CODES = [
 export type HoldReasonCode = typeof HOLD_REASON_CODES[number];
 
 type CycleInput = {
+  positionScope?: 'symbol'; exposure?: string; exposureAfter?: string;
   cycleId: string; symbol: string; state: Extract<PollSymbolState,{ok:true}>; startedAt?: string;
   at: string; final: Decision | null; stage?: string; dataReason?: string; failureCode?: string;
   agents?: AgentDiagnostic[]; signal?: DeskSignal; mainDecision?: Decision; trader?: Decision;
@@ -52,31 +53,37 @@ const REASON_ALIASES: Record<string, HoldReasonCode> = {
   LOW_NET_RR: 'RR_REJECTED',
 };
 
-function explicitVeto(review: CycleInput['riskReview']) {
+export function explicitVeto(review: CycleInput['riskReview']) {
   if (!review) return false;
   const lines = review.report.trim().split(/\r?\n/).map(line => line.trim());
-  if (lines.filter(line => /^RISK_VERDICT\s*:/.test(line)).length !== 1) return false;
+  if (lines.filter(line => /^(?:\*\*)?RISK_(?:VERDICT|APPROVAL)\s*:/.test(line)).length !== 1) return false;
   const json = /^RISK_VERDICT\s*:\s*(\{.*\})$/.exec(lines.at(-1) ?? '')?.[1];
   if (!json) return false;
   try {
     const verdict = uniqueJson(json) as {proposal_id?: unknown; verdict?: unknown};
-    return verdict.proposal_id === review.proposalId && verdict.verdict === 'REJECTED';
+    return !!verdict && Object.keys(verdict).length === 2 && verdict.proposal_id === review.proposalId && verdict.verdict === 'REJECTED';
   } catch { return false; }
 }
 
 function primary(input: CycleInput): HoldReasonCode {
+  if (input.mainDecision === 'HOLD' && ['AI_HOLD','WATCHLIST','PREFLIGHT','PRECHECK_REJECTED','CHALLENGER'].includes(input.stage ?? '') &&
+      input.signal?.prechecks?.some(a => (a.matchesTrader || a.matches) && a.status === 'REJECTED')) return 'RISK_REJECTED';
+  if (input.mainDecision === 'HOLD' && input.stage === 'CHALLENGER' && explicitVeto(input.riskReview))
+    return 'CHALLENGER_REJECTED';
+  if (input.mainDecision === 'HOLD' && input.stage === 'AI_HOLD' && input.signal?.finalCheck?.status === 'APPROVED')
+    return 'MAIN_HOLD_AFTER_APPROVAL';
   if (input.mainDecision === 'HOLD' && ['RISK_UNVERIFIED','CHALLENGER_REJECTED','RISK_NOT_CHECKED'].includes(input.reason ?? '') &&
       ['AI_HOLD','CHALLENGER','PREFLIGHT','PRECHECK_REJECTED','SIZING','SIZING_UNAVAILABLE','WATCHLIST'].includes(input.stage ?? '')) {
     const attempts = input.signal?.prechecks ?? [];
     const final = input.signal?.finalCheck?.status;
-    if (final === 'REJECTED' || attempts.some(a => a.matches && a.status === 'REJECTED')) return 'RISK_REJECTED';
+    if (final === 'REJECTED' || attempts.some(a => (a.matches || a.matchesTrader) && a.status === 'REJECTED')) return 'RISK_REJECTED';
     if (explicitVeto(input.riskReview)) return 'CHALLENGER_REJECTED';
     if (final === 'APPROVED') return 'MAIN_HOLD_AFTER_APPROVAL';
     if ((!final || final === 'NOT_CHECKED') && !attempts.some(a => a.run !== null)) return 'RISK_NOT_CHECKED';
     return 'RISK_UNVERIFIED';
   }
   const structured = [input.reason, input.marketReason, input.limitReason]
-    .find(value => typeof value === 'string' &&
+    .find(value => typeof value === 'string' && value !== 'CHALLENGER_REJECTED' &&
       (HOLD_REASON_CODES.includes(value as HoldReasonCode) || value in REASON_ALIASES));
   if (structured) return REASON_ALIASES[structured] ?? structured as HoldReasonCode;
   switch (input.stage) {
@@ -119,8 +126,8 @@ export function makeDiagnosticRecord(input: CycleInput) {
     proposals.push({source:'fx-trader-agent',decision:input.trader});
   }
   if (main && main !== 'HOLD') proposals.push({source:'Main',decision:main});
-  const prechecks = (signal?.prechecks ?? []).map(({run,side,entry,stop,matches,status,reasons}) =>
-    ({run,side,entry,stop,matches,status,reasons}));
+  const prechecks = (signal?.prechecks ?? []).map(({run,side,entry,stop,matches,matchesTrader,status,reasons}) =>
+    ({run,side,entry,stop,matches,matchesTrader,status,reasons}));
   const check = signal?.finalCheck;
   const riskCodes: HoldReasonCode[] = check?.status === 'REJECTED' ? ['RISK_REJECTED'] : [];
   if (check?.reasons.some(r => r.endsWith('(spread)'))) riskCodes.push('SPREAD_REJECTED');
@@ -142,6 +149,8 @@ export function makeDiagnosticRecord(input: CycleInput) {
     filters.push({layer:stage,...(main ? {input_decision:main}:{}),output_decision:'HOLD',passed:false,reason_codes:[first]});
   }
   const body = {
+    ...(input.positionScope ? {position_scope:input.positionScope,position_by_symbol:{[input.symbol]:{
+      before:input.exposure,after:input.exposureAfter}}} : {}),
     schema_version: 2, cycle_id: input.cycleId, recorded_at: input.at, symbol: input.symbol,
     trigger_source: input.trigger ? classifyTrigger(input.trigger) : null,
     forced_directional: input.forcedDirectional === true,
@@ -154,12 +163,18 @@ export function makeDiagnosticRecord(input: CycleInput) {
     trader:input.trader,trader_status:input.traderStatus ?? null,
     setup_state:setupState(input),
     waiting_conditions:setupState(input) === 'WAITING' ? input.traderConditions ?? null : null,
-    challenger_approved:input.challengerApproved,filters,
+    challenger_approved:input.challengerApproved,
+    challenger_verdict:input.riskReview ? (explicitVeto(input.riskReview) ? 'REJECTED' :
+      input.challengerApproved ? 'APPROVED' : 'UNVERIFIED') : input.challengerApproved ? 'APPROVED' : undefined,filters,
     risk:{available:!!check && !['NOT_CHECKED','UNAVAILABLE'].includes(check.status),decision:check?.status,
       reasons:check?.reasons ?? [],reason_codes:riskCodes,prechecks},
     execution:{available:!!execution,decision:execution,recheck:signal?.entryCheck,reason_codes:blocked ? ['EXECUTION_BLOCKED'] : []},
     paper_shadow:{available:paper,cycle_id:input.cycleId,...(paper ? {status:execution} : {})},
-    final_decision:input.final, first_blocking_layer:stage, primary_hold_reason:first, all_hold_reasons:reasons,
+    final_decision:input.final,
+    first_blocking_layer:first === 'CHALLENGER_REJECTED' ? 'CHALLENGER'
+      : first === 'RISK_REJECTED' && prechecks.some(c => c.matchesTrader && c.status === 'REJECTED')
+        ? 'PRECHECK_REJECTED' : stage,
+    primary_hold_reason:first, all_hold_reasons:reasons,
     rejected:input.final === 'HOLD' ? proposals : [],
   };
   return {...body,metadata:{record_sha256:digest(body)}};

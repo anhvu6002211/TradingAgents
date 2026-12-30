@@ -485,7 +485,7 @@ function renderCapital(c) {
   if (c.dayPct <= -3) alerts.push('lỗ ngày ≥ 3%');
   if (c.weekPct <= -6) alerts.push('lỗ tuần ≥ 6%');
   if (c.drawdownPct >= 10) alerts.push('giảm từ đỉnh ≥ 10%');
-  if (c.riskPct >= 1) alerts.push('rủi ro đến SL ≥ 1%');
+  if (c.riskPct >= (state.portfolio?4:1)) alerts.push(state.portfolio?'rủi ro đến SL ≥ 4%':'rủi ro đến SL ≥ 1%');
   if (losses >= 2) {
     const last = c.lastLossMs;
     const until = losses >= 3 ? (Math.floor(last/86400000)+1)*86400000 : last+7200000;
@@ -589,7 +589,7 @@ async function poll() {
     renderCapital(state.session ? s.capital : null);
     renderShadow(state.session ? s.shadow : null);
     state.auto = s.autoTrade === true; state.tradingEnabled = s.tradingEnabled === true;
-    state.liveLimits = s.liveLimits === true;
+    state.liveLimits = s.liveLimits === true; state.portfolio = s.portfolio === true;
     state.managementAvailable = !!state.session && s.managementAvailable === true;
     state.managementStatus = s.managementStatus ?? "";
     if (state.session) {
@@ -615,7 +615,7 @@ async function poll() {
     const age = Date.now() - Date.parse(w?.lastPollAt);
     const heartbeat = !Number.isFinite(age) ? 'Đang chờ' : age > (w.pollSeconds * 2 + 10) * 1000 ? 'Trễ nhịp' : 'Đang chạy';
     const spend = w?.usage?.cost;
-    $('worker').textContent = (state.scannerDemo ? 'DEMO · Chỉ Top 1 · tối đa 1% / 1 vị thế · ' : state.session ? 'LIVE · Tiền thật · tối đa 1% / 1 vị thế · ' : 'Chỉ phân tích · Worker: ') + heartbeat + (w?.lastPollAt ? ' · ' + new Date(w.lastPollAt).toLocaleTimeString('vi-VN') : '')
+    $('worker').textContent = (state.scannerDemo ? 'DEMO · Chỉ Top 1 · tối đa 1% / 1 vị thế · ' : state.session ? (state.portfolio ? 'LIVE · 1 vị thế/mã · 1%/lệnh · tổng 4% · ' : 'LIVE · Tiền thật · tối đa 1% / 1 vị thế · ') : 'Chỉ phân tích · Worker: ') + heartbeat + (w?.lastPollAt ? ' · ' + new Date(w.lastPollAt).toLocaleTimeString('vi-VN') : '')
       + ' · API hôm nay (ước tính): ' + (Number.isFinite(spend) ? spend.toFixed(4) + ' ' + w.usage.limits.currency : 'chưa có giá');
     state.markets = s.markets;
     renderTeam(s.markets);
@@ -1530,7 +1530,7 @@ $("analyze-now").onclick = () => requestAnalysis({ all: true });
 $("auto").onclick = async () => {
   const next = !state.auto;
   const msg = next && state.scannerDemo ? 'BẬT Auto DEMO cho Top 1 mới? Chỉ MARKET sau 5 HOLD, Main + 8 và Risk Engine. Tối đa 1% / 1 vị thế. Không tự quản vị thế.' : next
-    ? "BẬT giao dịch TIỀN THẬT? Tín hiệu mới đủ 8/8, có SL và qua kiểm tra rủi ro sẽ được gửi không hỏi lại. TP tùy chọn: nếu không đặt TP, broker không tự chốt ở mức lợi nhuận cố định. Tối đa 1 vị thế hoặc 1 lệnh chờ, rủi ro ước tính ≤ 1%." + (state.liveLimits ? " Bao gồm cả MARKET và LIMIT thật. LIMIT có thể khớp trong 60 phút dù Desk đã dừng hoặc Auto đã tắt." : "")
+    ? "BẬT giao dịch TIỀN THẬT? Tín hiệu mới đủ 8/8, có SL và qua kiểm tra rủi ro sẽ được gửi không hỏi lại. TP tùy chọn: nếu không đặt TP, broker không tự chốt ở mức lợi nhuận cố định. " + (state.portfolio ? "Tối đa 1 vị thế/mã, 1% mỗi lệnh, tổng 4%." : "Tối đa 1 vị thế hoặc 1 lệnh chờ, rủi ro ước tính ≤ 1%.") + (state.liveLimits ? " Bao gồm cả MARKET và LIMIT thật. LIMIT có thể khớp trong 60 phút dù Desk đã dừng hoặc Auto đã tắt." : "")
     : "Tắt Auto? Không gửi lệnh mới, không hủy lệnh đã gửi hoặc đóng vị thế.";
   if (!confirm(msg)) return;
   try { await api("/api/auto-trade", { auto: next }); } catch (e) { alert("Lỗi: " + e.message); }
@@ -1717,7 +1717,7 @@ export type WebDeps = {
   diagnostics?: { snapshot(): unknown };
   worker?: () => { lastPollAt: string | null; pollSeconds: number; usage: unknown; events: string[] };
   queue: Pick<OrderQueue, "snapshot" | "dismiss" | "clear">;
-  live?: { session: string; scannerDemo?: true; status(): string; blocked(): boolean; managementStatus?(): string; limitStatus?(): string; liveLimits?: boolean;
+  live?: { session: string; scannerDemo?: true; status(): string; blocked(): boolean; managementStatus?(): string; limitStatus?(): string; liveLimits?: boolean; portfolio?: boolean;
     manual?: { view(): {ticket:number;revision:number;selected:boolean;message:string} | null;
       action(ticket:number, revision:number, on:boolean):boolean; stop():void };
     capital?(): Record<string, unknown> | null;
@@ -1848,7 +1848,7 @@ async function handle(
     const state = {
       uiOnlyRoutes: deps.uiOnlyRoutes,
       liveSession: deps.live?.session, liveStatus: deps.live?.status(), limitStatus: deps.live?.limitStatus?.(),
-      liveLimits: deps.live?.liveLimits === true,
+      liveLimits: deps.live?.liveLimits === true, portfolio: deps.live?.portfolio === true,
       scannerDemo: deps.live?.scannerDemo === true,
       fullModel: deps.live?.fullModel?.status(),
       manualAdvice: deps.live?.manual?.view() ?? null,

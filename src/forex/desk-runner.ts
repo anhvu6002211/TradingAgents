@@ -24,7 +24,7 @@ import type { EntryOutcome } from "./auto-entry.js";
 import type { Mt5Caller } from "./mt5-tools.js";
 import { signalQuality } from "./signal-quality.js";
 import type { AgentDiagnostic } from "./desk-review.js";
-import { makeDiagnosticRecord, type HoldDiagnosticsStore } from "./hold-diagnostics.js";
+import { explicitVeto, makeDiagnosticRecord, type HoldDiagnosticsStore } from "./hold-diagnostics.js";
 import { buildCycleSnapshot } from "./snapshot-recorder.js";
 
 type FeeCheck = { status: "OK" | "BLOCKED"; reason?: string; setting?: string; unit_confirmed?: boolean };
@@ -93,7 +93,7 @@ export type DeskSignal = {
   ai: AiDecision | null;
   volume: number | null;
   riskEngine: unknown;
-  prechecks?: (ReturnType<ReturnType<typeof contextSession>["diagnostics"]>[number] & {orderType?: "MARKET" | "LIMIT"})[];
+  prechecks?: (ReturnType<ReturnType<typeof contextSession>["diagnostics"]>[number] & {orderType?: "MARKET" | "LIMIT"; matchesTrader?: boolean})[];
   finalCheck?: RiskObservation;
   execution?: EntryOutcome;
   entryCheck?: RiskObservation;
@@ -186,9 +186,18 @@ function holdEvidence(result: AnalysisResult, signal: DeskSignal, compareEntries
     return main?.decision === "HOLD" && values.includes(code) ? code : null;
   };
   const wait = label("WAIT_FOR:", waitCodes);
-  const reason = label("HOLD_REASON:", reasonCodes);
-  const marketReason = compareEntries ? label("MARKET_REASON:", reasonCodes) : null;
-  const limitReason = compareEntries ? label("LIMIT_REASON:", reasonCodes) : null;
+  const review = trader && trader.decision !== 'HOLD' && trader.status === 'READY_TO_EXECUTE' && result.challenger
+    ? {proposalId: trader.proposal_id, report: result.challenger.report} : undefined;
+  const veto = explicitVeto(review);
+  const approved = !!review && challengerApproves(review.report, review.proposalId);
+  const traderChecks = signal.prechecks?.filter(c => c.matchesTrader) ?? [];
+  const verified = (code: string | null) => code !== 'CHALLENGER_REJECTED' || veto ? code
+    : traderChecks.some(c => c.status === 'REJECTED') ? 'RISK_REJECTED'
+    : approved && traderChecks.some(c => c.status === 'APPROVED') ? 'MAIN_HOLD_AFTER_APPROVAL'
+    : traderChecks.length ? 'RISK_UNVERIFIED' : 'RISK_NOT_CHECKED';
+  const reason = verified(label("HOLD_REASON:", reasonCodes));
+  const marketReason = compareEntries ? verified(label("MARKET_REASON:", reasonCodes)) : null;
+  const limitReason = compareEntries ? verified(label("LIMIT_REASON:", reasonCodes)) : null;
   // Retain validated codes only, never raw model text in the UI or journal.
   const excerpt = Object.entries({ HOLD_REASON: reason, WAIT_FOR: wait, MARKET_REASON: marketReason, LIMIT_REASON: limitReason })
     .filter(([, code]) => code).map(([name, code]) => `${name}: ${code}`).join("\n");
@@ -261,7 +270,8 @@ export type DeskDeps = {
   dedupMs?: number;
   gate?: AnalysisGateOptions;
   /** V3.3: session-only observations; never an execution permission. */
-  trackOpportunities?: () => boolean;
+  trackOpportunities?: (symbol: string) => boolean;
+  portfolio?: boolean;
   /** Symbols that may be analyzed but must never reach an execution port. */
   watchOnly?: readonly string[];
   /** Continuous feeds can wait up to three minutes for a fresh poll, still one retry. */
@@ -297,6 +307,8 @@ export function deskPrompt(
     catalog.conditionalForceRule ?? "",
     "Main must not HOLD a READY_TO_EXECUTE Trader proposal for pure confirmation-waiting: repeat it unchanged after Challenger approval, or HOLD/BLOCKED only for a safety blocker (data, exposure, spread/cost, imminent high-impact event, Challenger/preflight/sizing rejection).",
     "Give the exact completed TRADER_PROPOSAL to the Risk Challenger. Repeat WATCHLIST or CONDITIONAL unchanged or use HOLD. Never upgrade a waiting plan. Only repeat a READY_TO_EXECUTE proposal unchanged after a single APPROVED RISK_VERDICT for its proposal_id from that Challenger, otherwise HOLD.",
+    "Review the actual Trader and Challenger reports. Route every original READY_TO_EXECUTE proposal unchanged through independent Challenger review and exact sizing. After bound approval pass it unchanged as FINAL_DECISION for application preflight and final sizing. A missing MARKET_REASON label or an unusable alternative LIMIT is not a veto. Never convert a LIMIT to MARKET.",
+    "A safety HOLD must cite concrete evidence: stale or missing data, no structural stop, unknown or conflicting exposure, abnormal spread or unverified costs, imminent high-impact event, or actual rejection. Use CHALLENGER_REJECTED only for an explicit REJECTED verdict matching the proposal ID, never an omitted check or unrelated verdict. Missing approval remains blocked. Do not claim downstream checks ran before the application runs them.",
     "Pending sizing is not a rejection. The Challenger must check the exact READY proposal first. After bound approval, return it unchanged for application preflight and final sizing unless a concrete safety veto applies. Main has no sizing tool by design. Never cite RISK_UNVERIFIED merely because final sizing has not run. Distinguish a Challenger veto (CHALLENGER_REJECTED) from an omitted check (RISK_NOT_CHECKED); missing approval never authorizes execution.",
     "For READY_TO_EXECUTE the entire response is the FINAL_DECISION line alone. Put no prose, citations or other text before or after it. If any entry condition remains, use CONDITIONAL or HOLD instead.",
     `Only for an already-decided HOLD, if supported, add separate lines before FINAL_DECISION: HOLD_REASON: followed by one of ${reasonCodes.join(", ")}; WAIT_FOR: followed by one of ${waitCodes.join(", ")}. Omit unknown labels. Never change the decision for reporting.`,
@@ -422,7 +434,7 @@ export class ForexDeskRunner {
 
   private tracking(symbol: string) {
     return this.deps.gate?.syncToH1 === true && !this.deps.watchOnly?.includes(symbol) &&
-      /^(EURUSD|GBPUSD|XAUUSD|BTCUSD|ETHUSD)c$/.test(symbol) && this.deps.trackOpportunities?.() === true;
+      /^(EURUSD|GBPUSD|XAUUSD|BTCUSD|ETHUSD)c$/.test(symbol) && this.deps.trackOpportunities?.(symbol) === true;
   }
 
   private currentWatch(symbol: string) {
@@ -835,7 +847,7 @@ export class ForexDeskRunner {
     const snapshot = (final: Decision | null, stage?: HoldStage, signal?: DeskSignal, dataReason?: string, failureCode?: string) => {
       if (!this.deps.snapshots) return;
       try {
-        this.deps.snapshots.append(buildCycleSnapshot({
+        const record = buildCycleSnapshot({
           cycleId: cycle_id, symbol, trigger, final, stage, dataReason, failureCode,
           recordedAt: signal?.at ?? this.iso(),
           ...(progress.startedAt ? { startedAt: progress.startedAt } : {}),
@@ -853,7 +865,9 @@ export class ForexDeskRunner {
           result,
           signal,
           evidence: progress.evidence ?? null,
-        }));
+        });
+        this.deps.snapshots.append(this.deps.portfolio ? {...record,position_scope:'symbol',position_by_symbol:{
+          [symbol]:{before:result?.exposure ?? 'UNKNOWN',after:result?.exposureAfter ?? 'UNKNOWN'}}} : record);
       } catch { /* Telemetry must not change a signal or mask a Desk failure. */ }
     };
     const record = (final: Decision | null, stage?: HoldStage, signal?: DeskSignal, dataReason?: string, failureCode?: string) => {
@@ -864,6 +878,8 @@ export class ForexDeskRunner {
         const plan = result?.traderReport && readDecision(result.traderReport, symbol, 'TRADER_PROPOSAL');
         const main = signal?.ai ?? (result?.status === 'completed' ? parseFinalDecision(result.answer, symbol) : null);
         this.deps.diagnostics.append(makeDiagnosticRecord({
+          ...(this.deps.portfolio ? {positionScope: 'symbol' as const, exposure:result?.exposure ?? 'UNKNOWN',
+            exposureAfter:result?.exposureAfter ?? 'UNKNOWN'} : {}),
           cycleId: cycle_id, symbol, state, final, trigger, at: signal?.at ?? this.iso(),
           forcedDirectional: forcedDirectional(),
           ...(progress.startedAt ? {startedAt:progress.startedAt} : {}),
@@ -876,7 +892,8 @@ export class ForexDeskRunner {
           ...(evidence ? {reason:evidence.reason, wait:evidence.wait, marketReason:evidence.marketReason ?? null,
             limitReason:evidence.limitReason ?? null, reasonExcerpt:evidence.reasonExcerpt} : {}),
           ...(main?.decision === 'HOLD' && plan && plan.decision !== 'HOLD' && plan.status === 'READY_TO_EXECUTE' && result?.challenger ? {
-            riskReview: {proposalId: plan.proposal_id, report: result.challenger.report} } : {}),
+            riskReview: {proposalId: plan.proposal_id, report: result.challenger.report},
+            challengerApproved: challengerApproves(result.challenger.report,plan.proposal_id) } : {}),
           ...(main && main.decision !== 'HOLD' && result?.challenger ? {
             challengerApproved:challengerApproves(result.challenger.report,main.proposal_id)} : {}),
         }));
@@ -990,10 +1007,25 @@ export class ForexDeskRunner {
     }
     const main = parseFinalDecision(result.answer, symbol);
     const traderPlan = result.traderReport ? readDecision(result.traderReport, symbol, "TRADER_PROPOSAL") : null;
-    // Only check a real READY proposal. A diagnostic read is never an agent's approval.
-    const checkOnly = main?.decision === 'HOLD' && !main.status && riskOnlyHold(result.answer) &&
-      traderPlan && traderPlan.decision !== 'HOLD' && traderPlan.status === 'READY_TO_EXECUTE' &&
-      result.exposure === 'FLAT' && result.exposureAfter === 'FLAT' ? traderPlan : null;
+    // Bind checks to Trader even if Main omits the direction. Matching is not permission.
+    const heldPlan = main?.decision === 'HOLD' && traderPlan && traderPlan.decision !== 'HOLD' &&
+      traderPlan.status === 'READY_TO_EXECUTE' ? traderPlan : null;
+    const heldReview = heldPlan && result.challenger
+      ? {proposalId: heldPlan.proposal_id, report: result.challenger.report} : undefined;
+    const veto = explicitVeto(heldReview);
+    const boundChecks = heldPlan ? session.diagnostics(heldPlan, result.challenger) : [];
+    // No prose or conflicting safety reasons. Only an independently approved MARKET
+    // may continue to diagnostic final sizing when the unused LIMIT is out of range.
+    const routeOnly = heldPlan?.order_type === 'MARKET' && heldReview &&
+      challengerApproves(heldReview.report, heldReview.proposalId) &&
+      boundChecks.some(c => c.matches && c.status === 'APPROVED') &&
+      ['', 'LIMIT_REASON: OUTSIDE_BOUNDS'].includes(result.answer.trim().split(/\r?\n/).slice(0, -1).join('\n').trim());
+    // An existing same-run attempt remains attributable on a risk-only HOLD.
+    // A veto cannot initiate a missing read or satisfy session.issue().
+    const checkOnly = heldPlan && main?.decision === 'HOLD' && !main.status &&
+      (!veto || boundChecks.some(c => c.matches)) &&
+      (riskOnlyHold(result.answer) || routeOnly) && result.exposure === 'FLAT' && result.exposureAfter === 'FLAT'
+      ? heldPlan : null;
     const ai = checkOnly ?? main;
     // Progress is a count, not proof: reject extra, repeated or substituted roles too.
     const roster = this.deps.requiredAgents;
@@ -1134,7 +1166,9 @@ export class ForexDeskRunner {
     }
     // Descriptive only. Never infer LIMIT from side or price. A nonmatching trial can
     // still be identified by the original Trader's exact proposal, even after Main holds.
-    signal.prechecks = prechecks.map(c => {
+    // Keep matches scoped to the evaluated decision. Report Trader bindings separately.
+    signal.prechecks = prechecks.map((attempt, index) => {
+      const c = heldPlan ? {...attempt, matchesTrader: boundChecks[index]?.matches === true} : attempt;
       const tags = (result.entryTrials ?? []).filter(t => c.proposal && t.proposal === c.proposal &&
         t.side === c.side && t.entry === c.entry && t.stop === c.stop).map(t => t.type);
       if (traderPlan && traderPlan.decision !== "HOLD" && traderPlan.proposal_id === c.proposal &&
@@ -1183,6 +1217,10 @@ export class ForexDeskRunner {
         else if (signal.finalCheck?.status !== "NOT_CHECKED") stage = "SIZING_UNAVAILABLE";
         else if (signal.displayStatus === "CONDITIONAL" || signal.displayStatus === "WATCHLIST") stage = signal.displayStatus;
         else stage = "AI_HOLD";
+      }
+      if (heldPlan && (stage === 'AI_HOLD' || stage === 'WATCHLIST')) {
+        if (boundChecks.some(c => c.matches && c.status === 'REJECTED')) stage = 'PRECHECK_REJECTED';
+        else if (veto) stage = 'CHALLENGER';
       }
       progress.holdStage = stage;
       if (completeTeam && stage !== "DATA" && stage !== "INTERRUPTED") {

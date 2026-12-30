@@ -7,6 +7,8 @@ terminal error; they never return placeholder data.
 from __future__ import annotations
 
 import time
+import math
+from risk_engine import portfolio_available, portfolio_mode
 from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
@@ -263,6 +265,29 @@ class Mt5Service:
                 "server_utc_offset_source": offset_source, "quality": quality,
                 "count": len(candles), "candles": candles}
 
+    def _portfolio_stop_risk(self, mt, p, currency, deals):
+        # Include the same stressed exit and round-trip costs as a new order.
+        try:
+            info = mt.symbol_info(p.symbol)
+            tick = self.tick(p.symbol)
+            cfg = self._risk_config(p.symbol, info.point)
+            if (not deals or cfg.fee_issue(currency) or tick['fresh'] is not True
+                    or p.type not in (mt.ORDER_TYPE_BUY, mt.ORDER_TYPE_SELL)
+                    or not all(math.isfinite(v) and v > 0 for v in (p.volume, p.price_open, p.sl, info.point))
+                    or not math.isfinite(p.swap) or not 0 <= tick['spread_points'] < math.inf):
+                return None
+            sign = 1 if p.type == mt.ORDER_TYPE_BUY else -1
+            if sign * (tick['bid' if sign == 1 else 'ask'] - p.sl) <= 0:
+                return None
+            stop = p.sl - sign * info.point * (cfg.slippage_points + tick['spread_points'])
+            pl = mt.order_calc_profit(p.type, p.symbol, p.volume, p.price_open, stop)
+            paid = sum(abs(x.commission) + abs(x.fee) for x in deals)
+            if not all(math.isfinite(x) for x in (paid, pl, stop)) or stop <= 0:
+                return None
+            return max(0.0, -pl) + max(cfg.costs_per_lot * p.volume, paid) + max(0.0, -p.swap)
+        except (ArithmeticError, AttributeError, KeyError, TypeError, ValueError, RuntimeError):
+            return None
+
     def open_positions(self) -> dict[str, Any]:
         mt5 = self.conn.ensure()
         positions = mt5.positions_get()
@@ -282,7 +307,9 @@ class Mt5Service:
             else:
                 warnings.append(f"#{p.ticket} {p.symbol}: NO STOP-LOSS - maximum risk is unknown, not zero")
             commission = None
-            deals = mt5.history_deals_get(position=p.ticket)
+            deals = mt5.history_deals_get(position=p.identifier if portfolio_mode() else p.ticket)
+            if portfolio_mode():
+                risk = self._portfolio_stop_risk(mt5, p, account.currency if account else None, deals)
             if deals is not None:
                 commission = float(sum(float(getattr(d, "commission", 0) or 0) + float(getattr(d, "fee", 0) or 0)
                                        for d in deals))
@@ -329,6 +356,11 @@ class Mt5Service:
         tick = self.tick(symbol)
         account = self.account_snapshot()
         positions = self.open_positions()
+        if portfolio_mode() and (positions['account_currency'] != account['currency'] or
+                not portfolio_available(symbol, [p['symbol'] for p in positions['positions']])):
+            return {'symbol': symbol, 'decision': 'HOLD', 'approved': False, 'volume': None,
+                    'checks': [{'check': 'portfolio_exposure', 'passed': False, 'detail': 'occupied or invalid roster'}],
+                    'reasons': ['occupied or invalid roster']}
         mt5 = self.conn.ensure()
         order_type = mt5.ORDER_TYPE_BUY if side == "buy" else mt5.ORDER_TYPE_SELL
 

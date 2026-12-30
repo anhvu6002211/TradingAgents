@@ -28,6 +28,8 @@ test('prompts force direction when eligible, HOLD only for safety', () => {
     h1_valid: true, h1_stale: false, tick_fresh: true, problems: [],
   }, '2026-12-30T10:00:00Z');
   assert.match(main, /Main must not HOLD a READY_TO_EXECUTE Trader proposal for pure confirmation-waiting/);
+  assert.match(main, /missing MARKET_REASON label/);
+  assert.match(entryAnalysisV34, /independently assess MARKET/);
   assert.match(main, /Challenger\/preflight\/sizing rejection/);
 });
 
@@ -47,6 +49,8 @@ test('Trader proposes before sizing; only Challenger has the sizing tool', () =>
 });
 
 for (const [variant,expected,finalCheck] of [
+  ['false veto',0,'NOT_CHECKED'],['real veto',1,'NOT_CHECKED'],['other id',1,'NOT_CHECKED'],
+  ['limit only',2,'APPROVED'],['missing labels',2,'APPROVED'],['mixed verdict',1,'NOT_CHECKED'],
   ['omitted',1,'NOT_CHECKED'],['approved',2,'APPROVED'],['veto',1,'NOT_CHECKED'],
   ['failed',1,'NOT_CHECKED'],['final failure',2,'REJECTED'],['unknown',0,'NOT_CHECKED'],
   ['mixed',0,'NOT_CHECKED'],['duplicate',0,'NOT_CHECKED'],['no stop',0,'NOT_CHECKED'],
@@ -71,14 +75,20 @@ for (const [variant,expected,finalCheck] of [
       return sized(args,now);
     }},async analyze(prompt,signal,progress,tools){
       const evidence=reportsFor(plan);
-      if(['approved','veto','failed','final failure'].includes(variant))
+      if(['approved','veto','failed','final failure','real veto','other id','limit only','missing labels','mixed verdict'].includes(variant))
         await tools.callTool('mt5_calculate_position_size',sizeArgs(plan),signal,riskRun,plan.proposal_id);
       if(variant==='veto')evidence.challenger.report='RISK_VERDICT: {"proposal_id":"p1","verdict":"REJECTED"}';
       if(variant==='no proposal')evidence.traderReport='TRADER_PROPOSAL: '+JSON.stringify({symbol,decision:'HOLD'});
+      const claimed=['false veto','real veto','other id','mixed verdict'].includes(variant);
+      if(variant==='false veto')delete evidence.challenger;
+      if(variant==='real veto'||variant==='other id'||variant==='mixed verdict') evidence.challenger.report=
+        (variant==='mixed verdict'?'RISK_APPROVAL: p1\n':'')+'RISK_VERDICT: '+JSON.stringify({proposal_id:variant==='other id'?'p2':'p1',verdict:'REJECTED'});
       const extra=({mixed:'MARKET_REASON: HIGH_COST\n',duplicate:'HOLD_REASON: NO_STOP\n',event:'High-impact event\n'})[variant]??'';
       return {...evidence,agents:team,exposure:'FLAT',exposureAfter:variant==='unknown'?'UNKNOWN':'FLAT',
         status:'completed',usage:{inputTokens:1,outputTokens:1},
-        answer:extra+'HOLD_REASON: RISK_UNVERIFIED\nWAIT_FOR: RISK_VERIFICATION\nFINAL_DECISION: '+JSON.stringify({symbol,decision:'HOLD'})};
+        answer:(claimed?'HOLD_REASON: CHALLENGER_REJECTED\nMARKET_REASON: CHALLENGER_REJECTED\nLIMIT_REASON: OUTSIDE_BOUNDS\n':
+          variant==='limit only'?'LIMIT_REASON: OUTSIDE_BOUNDS\n':variant==='missing labels'?'':
+          extra+'HOLD_REASON: RISK_UNVERIFIED\nWAIT_FOR: RISK_VERIFICATION\n')+'FINAL_DECISION: '+JSON.stringify({symbol,decision:'HOLD'})};
     }});
   await runner.pollOnce();await runner.idle();
   assert.deepEqual(calls,Array.from({length:expected},()=>sizeArgs(plan)));
@@ -88,7 +98,17 @@ for (const [variant,expected,finalCheck] of [
   if(variant==='omitted')assert.equal(s.prechecks[0].matches,false);
   if(variant==='veto')assert.equal(s.prechecks[0].matches,true);
   assert.equal(diagnostics[0].main.decision,'HOLD');
-  const reason = {omitted:'RISK_NOT_CHECKED',veto:'CHALLENGER_REJECTED',approved:'MAIN_HOLD_AFTER_APPROVAL',
+  if(['false veto','other id','mixed verdict'].includes(variant)) {
+    assert.equal(diagnostics[0].first_blocking_layer,'AI_HOLD');
+    assert.ok(!JSON.stringify(diagnostics[0]).includes('CHALLENGER_REJECTED'));
+  }
+  if(variant==='real veto') {
+    assert.equal(diagnostics[0].first_blocking_layer,'CHALLENGER');
+    assert.equal(diagnostics[0].challenger_verdict,'REJECTED');
+    assert.equal(diagnostics[0].risk.prechecks[0].matches,false);
+    assert.equal(diagnostics[0].risk.prechecks[0].matchesTrader,true);
+  }
+  const reason = {'real veto':'CHALLENGER_REJECTED','false veto':'RISK_NOT_CHECKED','limit only':'MAIN_HOLD_AFTER_APPROVAL','missing labels':'MAIN_HOLD_AFTER_APPROVAL',omitted:'RISK_NOT_CHECKED',veto:'CHALLENGER_REJECTED',approved:'MAIN_HOLD_AFTER_APPROVAL',
     failed:'RISK_REJECTED','final failure':'RISK_REJECTED','no proposal':'RISK_NOT_CHECKED'}[variant];
   if (reason) assert.equal(diagnostics[0].primary_hold_reason,reason);
   assert.ok(!JSON.stringify(diagnostics[0]).includes('RISK_VERDICT:'));

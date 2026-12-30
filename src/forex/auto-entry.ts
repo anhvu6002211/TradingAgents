@@ -6,15 +6,16 @@ import { ForexDeskRunner, type DeskDeps, type DeskSignal } from "./desk-runner.j
 import { limitMinutes, readDecision, triggerConfirmed } from "./entry-contract.js";
 import { approvedSizing, freshTick, sizingObservation, sizingProblem } from "./market-context.js";
 
+export const portfolioProtocol = 1;
 const positive = z.number().positive();
 const limit = positive.max(0.01);
 const proof = z.object({
   balance: positive, equity: positive, volume: positive,
   account_currency: z.string().min(1),
-  existing_known_risk: z.literal(0), positions_with_unknown_risk: z.literal(0),
-  config: z.object({ per_trade_risk_pct: limit, max_total_risk_pct: limit, costs_currency: z.string().min(1) }),
+  existing_known_risk: z.number().nonnegative(), positions_with_unknown_risk: z.literal(0),
+  config: z.object({ per_trade_risk_pct: limit, max_total_risk_pct: positive.max(0.04), costs_currency: z.string().min(1) }),
   sizing: z.object({ approved: z.literal(true), volume: positive, estimated_risk: positive,
-    combined_risk: positive, existing_risk: z.literal(0), allowed_risk: positive }),
+    combined_risk: positive, existing_risk: z.number().nonnegative(), allowed_risk: positive }),
 });
 const flat = z.object({ count: z.literal(0), positions: z.array(z.unknown()).length(0),
   account_currency: z.string(), unknown_risk_count: z.literal(0) });
@@ -23,7 +24,12 @@ const snapshot = z.object({ symbol: z.string(), analysis_allowed: z.literal(true
   tick: z.object({ fresh: z.literal(true), time_utc: z.iso.datetime(), bid: positive, ask: positive }),
   timeframes: z.object({ H4: frame, H1: frame, M15: frame }) });
 
-function budgetProblem(raw: unknown, currency: string, volume: number, improvedMarket = false) {
+const portfolioRows = z.object({ count:z.int().nonnegative().max(3), account_currency:z.literal('VNC'),
+  unknown_risk_count:z.literal(0), total_known_risk:z.number().nonnegative(), positions:z.array(z.object({
+    symbol:z.enum(['EURUSDc','GBPUSDc','XAUUSDc','BTCUSDc']), stop_loss:positive, risk_known:z.literal(true),
+    risk_to_stop_account_currency:z.number().nonnegative(),
+  })) });
+function budgetProblem(raw: unknown, currency: string, volume: number, improvedMarket = false, portfolio = false) {
   const parsed = proof.safeParse(raw);
   if (!parsed.success) return 'invalid_budget_proof';
   const { balance, equity, config, sizing, account_currency } = parsed.data;
@@ -33,7 +39,11 @@ function budgetProblem(raw: unknown, currency: string, volume: number, improvedM
   // Only a better MARKET quote may return a higher maximum. Never resize the order.
   if (volume > sizing.volume) return 'volume_above_max';
   if (!improvedMarket && volume !== sizing.volume) return 'volume_changed';
-  if (sizing.combined_risk !== sizing.estimated_risk || sizing.estimated_risk > sizing.allowed_risk ||
+  if (portfolio ? config.max_total_risk_pct !== 0.04 || config.per_trade_risk_pct !== 0.01
+                : config.max_total_risk_pct > 0.01 || sizing.existing_risk !== 0) return 'risk_budget';
+  if (parsed.data.existing_known_risk !== sizing.existing_risk ||
+      sizing.combined_risk !== sizing.estimated_risk + sizing.existing_risk ||
+      sizing.combined_risk > Math.min(balance,equity)*config.max_total_risk_pct || sizing.estimated_risk > sizing.allowed_risk ||
       sizing.allowed_risk > cap) return 'risk_budget';
   return undefined;
 }
@@ -104,6 +114,17 @@ function autoDesk(deps: Inputs, controller: AutoTradingController, currency: str
   let pending: PaperLimit | undefined;
   let holdRevision = 0;
   let busy = false;
+  const portfolio = deps.portfolio === true && !!submit && !submitLimit && !requireTarget && currency === 'VNC';
+  let queue = Promise.resolve();
+  // Analyze concurrently; serialize the entire position read, re-sizing and write.
+  // A queued signal must retain the original permission revision and pass freshness again.
+  function enqueue(s: DeskSignal): Promise<EntryOutcome> {
+    if (!portfolio) return offer(s);
+    const revision = controller.version;
+    const job = queue.then(() => revision === controller.version ? offer(s) : 'DISABLED' as const);
+    queue = job.then(() => undefined, () => undefined);
+    return job;
+  }
   const roster = [...FOREX_AGENT_NAMES];
   const runner = new ForexDeskRunner({
     ...deps,
@@ -117,7 +138,7 @@ function autoDesk(deps: Inputs, controller: AutoTradingController, currency: str
       if (event.type === "data-hold" && pending?.symbol === event.symbol) holdRevision++;
       if (event.type !== "signal") return deps.emit(event);
       const s = event.signal;
-      const status = await offer(s);
+      const status = await enqueue(s);
       s.execution = status;
       audit({ cycle: s.cycle_id, symbol: s.symbol, status });
       await deps.emit(event);
@@ -149,11 +170,21 @@ function autoDesk(deps: Inputs, controller: AutoTradingController, currency: str
       : p.stop_loss > price && p.take_profit.every(tp => tp < price);
     if (!protectedAt(p.entry)) return "NOT_READY";
     const args = { symbol: s.symbol, side, entry_price: p.entry, stop_loss_price: p.stop_loss };
-    if (!approvedSizing(s.riskEngine, args, now()) || !withinBudget(s.riskEngine, currency, s.volume)) return "RISK_REJECTED";
+    if (!approvedSizing(s.riskEngine, args, now()) || budgetProblem(s.riskEngine, currency, s.volume, false, portfolio) !== undefined) return "RISK_REJECTED";
     busy = true;
     try {
-      const isFlat = async () => {
-        const result = flat.safeParse(await deps.mt5.callTool("mt5_get_open_positions", {}));
+      const isFlat = async (proofToMatch?: unknown) => {
+        const raw = await deps.mt5.callTool("mt5_get_open_positions", {});
+        if (portfolio) {
+          const result = portfolioRows.safeParse(raw);
+          if (!result.success || !/^(EURUSD|GBPUSD|XAUUSD|BTCUSD)c$/.test(s.symbol)) return false;
+          const {count,positions,total_known_risk} = result.data;
+          const sum = positions.reduce((n,p)=>n+p.risk_to_stop_account_currency,0);
+          return count === positions.length && new Set(positions.map(p=>p.symbol)).size === count &&
+            !positions.some(p=>p.symbol===s.symbol) && Math.abs(sum-total_known_risk) <= 1e-8 &&
+            (proofToMatch === undefined || total_known_risk <= proof.parse(proofToMatch).existing_known_risk + 1e-8);
+        }
+        const result = flat.safeParse(raw);
         return result.success && result.data.account_currency === currency;
       };
       if (!(await isFlat())) return "EXPOSURE";
@@ -171,7 +202,7 @@ function autoDesk(deps: Inputs, controller: AutoTradingController, currency: str
       if (!enabled()) return "DISABLED";
       // Validate the proposed entry again, then size at the simulated executable quote if it moved.
       const recheck = await deps.mt5.callTool("mt5_calculate_position_size", args);
-      const originalProblem = sizingProblem(recheck, args, now()) ?? budgetProblem(recheck, currency, s.volume);
+      const originalProblem = sizingProblem(recheck, args, now()) ?? budgetProblem(recheck, currency, s.volume, false, portfolio);
       if (originalProblem) {
         s.entryCheck = sizingObservation(recheck, false);
         if (!s.entryCheck.reasons.length) s.entryCheck.reasons.push(`Giá đề xuất (original_${originalProblem.toLowerCase()})`);
@@ -180,14 +211,14 @@ function autoDesk(deps: Inputs, controller: AutoTradingController, currency: str
       if (!enabled()) return "DISABLED";
       const actual = { ...args, entry_price: price };
       const sized = price === p.entry ? recheck : await deps.mt5.callTool("mt5_calculate_position_size", actual);
-      if (!(await isFlat())) return "EXPOSURE";
+      if (!(await isFlat(sized))) return "EXPOSURE";
       if (!enabled()) return "DISABLED";
       const time = now();
       const state = runner.analysisStatus().find(item => item.symbol === s.symbol);
       if (!state || state.dataIssue || state.feeIssue || !freshTick(s.at, time) || !freshTick(tick.time_utc, time) ||
           !approvedSizing(s.riskEngine, args, time) || !approvedSizing(recheck, args, time)) return "STALE";
       const improvedMarket = p.order_type === 'MARKET' && (buy ? price < p.entry : price > p.entry);
-      const quoteProblem = sizingProblem(sized, actual, time) ?? budgetProblem(sized, currency, s.volume, improvedMarket);
+      const quoteProblem = sizingProblem(sized, actual, time) ?? budgetProblem(sized, currency, s.volume, improvedMarket, portfolio);
       if (quoteProblem) {
         s.entryCheck = sizingObservation(sized, false);
         if (!s.entryCheck.reasons.length) s.entryCheck.reasons.push(`Giá khớp (quote_${quoteProblem.toLowerCase()})`);

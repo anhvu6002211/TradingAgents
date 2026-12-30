@@ -24,6 +24,7 @@ from threading import Lock
 from functools import wraps
 
 from bridge_service import Mt5Service
+from risk_engine import portfolio_available, portfolio_mode, PORTFOLIO_SYMBOLS
 from dataclasses import dataclass
 from typing import Any
 
@@ -107,6 +108,15 @@ class LiveEntry:
         self.authorize = authorize
         self.attempted = False
 
+    def _portfolio(self):
+        return self._trade_mode == 2 and portfolio_mode()
+
+    def _book(self, symbol):
+        rows = self.module.positions_get()
+        if rows is None or not portfolio_available(symbol, [p.symbol for p in rows]):
+            raise OrderRejectedError('exposure')
+        return sorted((p.symbol, p.ticket, p.identifier, p.type, p.volume, p.sl, p.tp, p.price_open) for p in rows)
+
     def _ready(self, expires_ms, *, managing=False):
         now = self.service.clock() * 1000
         if type(expires_ms) is not int or not now < expires_ms <= now + 30_000:
@@ -120,7 +130,7 @@ class LiveEntry:
                 or account.trade_allowed is not True or account.trade_expert is not True
                 or (str(getattr(account, 'login', '')), account.server, account.currency) != self.pin):
             raise TradingDisabledError("account_or_algo")
-        if mt.orders_get() != () or (not managing and mt.positions_get() != ()):
+        if mt.orders_get() != () or (not managing and not self._portfolio() and mt.positions_get() != ()):
             raise OrderRejectedError("exposure")
         return account
 
@@ -134,6 +144,8 @@ class LiveEntry:
         mt = self.module
         self.service.conn.ensure()
         self._ready(expires_ms)
+        portfolio = self._portfolio()
+        book = self._book(symbol) if portfolio else None
         snapshot = self.service.market_snapshot(symbol)
         info = mt.symbol_info(symbol)
         if not info or not valid_volume(info, volume) or snapshot['analysis_allowed'] is not True:
@@ -151,7 +163,7 @@ class LiveEntry:
                 or risk['account_type'] != self._account_type or risk['account_currency'] != self.pin[2]
                 or config['costs_currency'] != self.pin[2] or not positive(risk['volume'])
                 or volume > risk['volume'] or not 0 < config['per_trade_risk_pct'] <= 0.01
-                or not 0 < config['max_total_risk_pct'] <= 0.01
+                or not 0 < config['max_total_risk_pct'] <= (0.04 if portfolio else 0.01)
                 or abs(price - entry_price) > config['max_entry_deviation_points'] * info.point):
             raise OrderRejectedError("risk")
         sizing = risk['sizing']
@@ -172,7 +184,26 @@ class LiveEntry:
         if not self.authorize():
             raise TradingDisabledError("revoked")
         account = self._ready(expires_ms)
-        if (not positive(account.balance) or not positive(account.equity) or not positive(sizing['combined_risk'])
+        if portfolio:
+            # A second account-wide proof after authorization, before the one broker write.
+            if book != self._book(symbol):
+                raise OrderRejectedError('exposure_changed')
+            fresh = self.service.position_size(symbol, side, price, stop_loss)
+            if (fresh.get('approved') is not True or fresh.get('decision') != 'RISK_APPROVED'
+                    or fresh['account_currency'] != self.pin[2] or fresh['account_type'] != self._account_type
+                    or fresh['positions_with_unknown_risk'] != 0 or volume > fresh['volume']
+                    or fresh['config']['max_total_risk_pct'] != 0.04
+                    or fresh['config']['per_trade_risk_pct'] != 0.01):
+                raise OrderRejectedError('risk_changed')
+            account = self._ready(expires_ms)
+            cap = min(account.equity, account.balance)
+            s = fresh['sizing']
+            if (not positive(account.balance) or not positive(account.equity)
+                    or not 0 < s['estimated_risk'] <= s['allowed_risk'] <= cap * 0.01
+                    or not 0 <= s['existing_risk'] == fresh['existing_known_risk']
+                    or not s['existing_risk'] + s['estimated_risk'] == s['combined_risk'] <= cap * 0.04):
+                raise OrderRejectedError('risk_changed')
+        elif (not positive(account.balance) or not positive(account.equity) or not positive(sizing['combined_risk'])
                 or not sizing['combined_risk'] <= sizing['allowed_risk'] <= min(account.equity, account.balance) * 0.01):
             raise OrderRejectedError("risk_changed")
         tick = self.service.tick(symbol)
@@ -180,6 +211,8 @@ class LiveEntry:
                 or tick['spread_points'] > risk['tick']['spread_points']
                 or self.service.clock() * 1000 >= expires_ms):
             raise OrderRejectedError("quote_changed")
+        if portfolio and (book != self._book(symbol) or mt.orders_get() != () or self.service.clock() * 1000 >= expires_ms):
+            raise OrderRejectedError('exposure_changed')
         if self._trade_mode == 0:
             self._ready(expires_ms)  # Last DEMO identity/exposure check after the tick read.
         self.attempted = True
@@ -187,6 +220,12 @@ class LiveEntry:
         if not result or result.retcode != mt.TRADE_RETCODE_DONE or not result.deal or not result.order:
             raise OrderRejectedError("unconfirmed")
         positions = mt.positions_get()
+        if portfolio and positions:
+            others = sorted((p.symbol, p.ticket, p.identifier, p.type, p.volume, p.sl, p.tp, p.price_open)
+                            for p in positions if p.symbol != symbol)
+            if others != book:
+                raise OrderRejectedError('unconfirmed')
+            positions = [p for p in positions if p.symbol == symbol]
         if not positions or len(positions) != 1 or mt.orders_get() != ():
             raise OrderRejectedError("unconfirmed")
         p = positions[0]
@@ -339,6 +378,15 @@ class LiveManagement:
         if risk <= 0 or sign * (sl - initial_sl) < 0 or volume not in (initial_volume, initial_volume / 2):
             raise OrderRejectedError('invalid_plan')
 
+        def target_rows():
+            rows = mt.positions_get()
+            if not self.guard._portfolio() or rows is None:
+                return rows
+            if symbol not in PORTFOLIO_SYMBOLS or any(
+                    p.symbol != symbol and (p.ticket == ticket or p.identifier == identifier) for p in rows):
+                raise OrderRejectedError('unexpected_identity')
+            return tuple(p for p in rows if p.symbol == symbol)
+
         def prepare():
             tick = service.tick(symbol)
             if tick['fresh'] is not True or not 0 <= tick['spread_points'] <= config.max_spread_points:
@@ -346,7 +394,7 @@ class LiveManagement:
             price = tick['bid' if buy else 'ask']
             if not positive(price) or not sign * (price - sl) > 0 or (tp and not sign * (tp - price) > 0):
                 raise OrderRejectedError('protection')
-            rows = mt.positions_get()
+            rows = target_rows()
             if not rows or len(rows) != 1:
                 raise OrderRejectedError('exposure')
             p = rows[0]
@@ -403,7 +451,7 @@ class LiveManagement:
         result = mt.order_send(request)
         if not result or result.retcode != mt.TRADE_RETCODE_DONE or mt.orders_get() != ():
             raise OrderRejectedError('unconfirmed')
-        rows = mt.positions_get()
+        rows = target_rows()
         if action in ('HALF', 'CLOSE') and (not result.deal or result.volume != request['volume']):
             raise OrderRejectedError('unconfirmed')
         if action == 'CLOSE':

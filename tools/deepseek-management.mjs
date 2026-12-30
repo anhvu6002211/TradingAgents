@@ -15,7 +15,21 @@ const schema = z.strictObject({
   open_price:price, initial_sl:price, initial_volume:price, sl:price, tp:price.nullable(), volume:price,
   entry:price, targets:z.array(price), trigger,
 }).refine(p=>(p.tp===null)===(p.targets.length===0));
-export function positionJournal(file) {
+export function positionJournal(file, symbols) {
+  // Separate atomic files: a late confirmation for one symbol cannot overwrite another.
+  if (symbols) {
+    const journals = new Map(symbols.map(symbol => {
+      if (!/^(EURUSD|GBPUSD|XAUUSD|BTCUSD)c$/.test(symbol)) throw Error('Unexpected portfolio symbol');
+      return [symbol,positionJournal(file+'.'+symbol)];
+    }));
+    function select(symbol) {
+      const found=journals.get(symbol);
+      if (!found) throw Error('Unknown position plan');
+      return found;
+    }
+    return {read:symbol=>select(symbol).read(),
+      confirm:(order,fill,plan)=>select(order.symbol).confirm(order,fill,plan)};
+  }
   function read() {
     if (!existsSync(file)) return null;
     return schema.nullable().parse(JSON.parse(readFileSync(file,'utf8')));
@@ -146,7 +160,32 @@ export function manualReview({mt5,budget,analyze,symbols,blocked,now=Date.now}) 
   return {poll,action,view,stop,idle:()=>job};
 }
 
-export function management({controller,mt5,budget,analyze,journal,send,blocked,log,now=Date.now,onUncertain}) {
+export function management({controller,mt5,budget,analyze,journal,send,blocked,log,now=Date.now,onUncertain,portfolioSymbols}) {
+  if (portfolioSymbols) {
+    const workers=portfolioSymbols.map(symbol=>{
+      const scoped={async callTool(name,...args) {
+        const value=await mt5.callTool(name,...args);
+        if (name!=='mt5_get_open_positions') return value;
+        if (!Array.isArray(value?.positions) || value.count!==value.positions.length ||
+            value.positions.some(p=>!p?.symbol)) throw Error('Invalid exposure');
+        const positions=value.positions.filter(p=>p.symbol===symbol);
+        return {...value,positions,count:positions.length};
+      }};
+      const worker=management({controller,mt5:scoped,budget,analyze,journal:{read:()=>journal.read(symbol)},
+        send:(order,...args)=>order.symbol===symbol?send(order,...args):'REFUSED',blocked,log,now,onUncertain});
+      return {symbol,worker};
+    });
+    let active=new Set();
+    return {
+      poll(rows) {
+        active=new Set(rows.map(p=>p.symbol));
+        for (const {worker,symbol} of workers) worker.poll(rows.filter(p=>p.symbol===symbol));
+      },
+      idle(){const tasks=workers.map(x=>x.worker.idle()).filter(Boolean);return tasks.length?Promise.allSettled(tasks):undefined;},
+      stop(){for(const x of workers)x.worker.stop();},
+      status:()=>workers.filter(x=>active.has(x.symbol)).map(x=>x.symbol+': '+x.worker.status()).join(' · ') || 'Chờ vị thế mới của Desk.'
+    };
+  }
   let pending, abort, latest=[], status='Chờ vị thế mới của Desk.', key, last=0, band, bar;
   function update(text) { status=text; log(`PM ${text}`); }
   function poll(rows) {

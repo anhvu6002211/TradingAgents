@@ -1,7 +1,8 @@
 # Historical read-only by default. -Live selects the separate, initially OFF entry path.
 [CmdletBinding()]
 param([switch]$Live, [decimal]$CostsPerLotVnc, [switch]$LiveLimits, [string[]]$FullModels = @(),
-      [switch]$ScannerTop1, [decimal]$ScannerCostsPerLotVnc)
+      [switch]$Portfolio, [switch]$ScannerTop1, [decimal]$ScannerCostsPerLotVnc)
+if ($Portfolio -and (-not $Live -or $ScannerTop1 -or $LiveLimits)) { throw 'Portfolio requires the four-market Live profile without broker LIMIT orders.' }
 if ($ScannerTop1 -and (-not $Live -or $env:DESK_SCANNER_SHADOW -eq '0' -or
     -not $PSBoundParameters.ContainsKey('ScannerCostsPerLotVnc') -or $ScannerCostsPerLotVnc -lt 0)) {
     throw 'ScannerTop1 requires Live, scanner enabled and verified conservative round-trip fees per lot in VNC for all 25 secondary symbols. Use 0 only if verified.'
@@ -73,6 +74,10 @@ $vars['MT5_TRADING_ENABLED'] = '0'
 $vars['MT5_RECONNECT_ATTEMPTS'] = '1'
 $vars['MT5_PER_TRADE_RISK_PCT'] = '0.01'
 $vars['MT5_MAX_TOTAL_RISK_PCT'] = '0.01'
+if ($Portfolio) {
+    $vars['MT5_DESK_PORTFOLIO'] = 'four-v1'
+    $vars['MT5_MAX_TOTAL_RISK_PCT'] = '0.04'
+}
 $vars['MT5_COSTS_CURRENCY'] = 'VNC'
 $symbols = @('EURUSDc','GBPUSDc','XAUUSDc','BTCUSDc')
 $vars['MT5_ALLOWED_SYMBOLS'] = $symbols -join ','

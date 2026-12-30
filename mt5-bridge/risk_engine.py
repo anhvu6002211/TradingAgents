@@ -13,6 +13,22 @@ from symbols import asset_class, env_suffix
 
 
 MAX_RISK = 0.01
+PORTFOLIO_CAP = 0.04
+PORTFOLIO_SYMBOLS = ('EURUSDc', 'GBPUSDc', 'XAUUSDc', 'BTCUSDc')
+
+
+def portfolio_mode() -> bool:
+    # Both pins must agree. All other clients keep the original one-position rule.
+    return (os.getenv('MT5_DESK_PORTFOLIO') == 'four-v1'
+            and os.getenv('MT5_MAX_TOTAL_RISK_PCT') == '0.04'
+            and os.getenv('MT5_PER_TRADE_RISK_PCT') == '0.01'
+            and os.getenv('MT5_READONLY_ACCOUNT') == 'real'
+            and os.getenv('MT5_ALLOWED_SYMBOLS') == ','.join((*PORTFOLIO_SYMBOLS, 'ETHUSDc')))
+
+
+def portfolio_available(symbol, symbols):
+    return (symbol in PORTFOLIO_SYMBOLS and symbol not in symbols and len(symbols) < 4
+            and all(s in PORTFOLIO_SYMBOLS for s in symbols) and len(set(symbols)) == len(symbols))
 
 
 def _floor_to_step(value: float, step: float) -> float:
@@ -31,6 +47,7 @@ def calculate_position_size(
     volume_max: float,
     volume_step: float,
     existing_position_risks: list[float | None],
+    portfolio: bool = False,
 ) -> dict[str, Any]:
     """Return an explainable sizing decision in account currency.
 
@@ -43,19 +60,22 @@ def calculate_position_size(
         raise ValueError("All sizing inputs must be numeric")
     if balance <= 0 or not 0 < per_trade_risk_pct <= MAX_RISK:
         raise ValueError("Balance and per-trade risk percentage are invalid")
-    if not 0 < max_total_risk_pct <= MAX_RISK or per_trade_risk_pct > max_total_risk_pct:
+    if portfolio is True:
+        if max_total_risk_pct != PORTFOLIO_CAP or len(existing_position_risks) >= 4:
+            return {"approved": False, "reason": "Invalid portfolio cap or portfolio full."}
+    elif not 0 < max_total_risk_pct <= MAX_RISK or per_trade_risk_pct > max_total_risk_pct:
         raise ValueError("Total risk must cover per-trade risk and cannot exceed 1%")
     if loss_per_lot <= 0 or costs_per_lot < 0:
         raise ValueError("Loss per lot must be positive and costs cannot be negative")
     if volume_min <= 0 or volume_max < volume_min or volume_step <= 0:
         raise ValueError("Broker volume specifications are invalid")
-    if any(risk is None or not isinstance(risk, (int, float)) or risk < 0
+    if any(type(risk) not in (int, float) or not math.isfinite(risk) or risk < 0
            for risk in existing_position_risks):
         return {"approved": False, "reason": "An existing position has unknown or invalid stop-loss risk."}
 
-    if existing_position_risks:
+    if existing_position_risks and portfolio is not True:
         return {"approved": False, "reason": "One-position limit: account already has an open position."}
-    existing_risk = 0.0
+    existing_risk = sum(existing_position_risks, 0.0)
     per_trade_cap = balance * per_trade_risk_pct
     total_cap = balance * max_total_risk_pct
     remaining_total = total_cap - existing_risk
@@ -81,9 +101,11 @@ def calculate_position_size(
             "existing_risk": existing_risk,
         }
 
-    estimated_risk = volume * risk_per_lot
+    estimated_risk = (float(Decimal(str(volume)) * Decimal(str(risk_per_lot)))
+                      if portfolio is True else volume * risk_per_lot)
     return {
-        "approved": estimated_risk <= allowed_risk + 1e-8,
+        "approved": (estimated_risk <= allowed_risk and existing_risk + estimated_risk <= total_cap
+                     if portfolio is True else estimated_risk <= allowed_risk + 1e-8),
         "volume": volume,
         "estimated_risk": estimated_risk,
         "existing_risk": existing_risk,
@@ -312,7 +334,7 @@ def evaluate_trade_proposal(
         return hold()
     loss_per_lot = abs(float(pl)) / probe
 
-    known = all(r is not None and r >= 0 for r in existing_position_risks)
+    known = all(type(r) in (float, int) and math.isfinite(r) and r >= 0 for r in existing_position_risks)
     if not check("existing_positions_risk", known,
                  f"{len(existing_position_risks)} open position(s) with known stop-loss risk" if known
                  else "an open position has no stop-loss or its risk cannot be calculated"):
@@ -328,7 +350,7 @@ def evaluate_trade_proposal(
             balance=capital, per_trade_risk_pct=config.per_trade_risk_pct,
             max_total_risk_pct=config.max_total_risk_pct, loss_per_lot=loss_per_lot,
             costs_per_lot=float(config.costs_per_lot), volume_min=vmin, volume_max=vmax,
-            volume_step=vstep, existing_position_risks=existing_position_risks,
+            volume_step=vstep, existing_position_risks=existing_position_risks, portfolio=portfolio_mode(),
         )
     except ValueError as exc:
         check("sizing", False, f"sizing rejected inputs: {exc}")
