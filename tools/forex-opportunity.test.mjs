@@ -93,7 +93,7 @@ test('V3.4: only the flat entry Trader gets the discretionary analysis policy, n
   assert.match(entryAnalysisV34,/M15 confirmation is a plus, not a prerequisite/);
   assert.match(entryAnalysisV34,/Never promote a prior watch into a ready order without fresh evidence in this round/);
   assert.match(entryAnalysisV34,/Prefer the route that is executable now/);
-  assert.match(entryAnalysisV34,/specific price or close that would unblock each/);
+  assert.match(entryAnalysisV34,/explain the distinct safety blockers; otherwise the conditional-force rule applies/);
   assert.ok(entryAnalysisV34.includes('Treat H4 as context, not as a gate'));
   assert.ok(entryAnalysisV34.includes('H1 direction plus M15 timing in the same direction'));
   assert.ok(entryAnalysisV34.includes('Net reward/risk after costs is reported for measurement only and is never a veto')); assert.ok(!entryAnalysisV34.includes('1.3'));
@@ -269,8 +269,8 @@ test('no second exceptional review within one H1 even if Main creates another wa
   await f.poll(0);await f.poll(1);await f.poll(2);await f.poll(3);
   assert.equal(f.prompts.length,2);assert.equal(f.status().opportunity.issue,'LIMIT');
 });
-test('8795 adapter: prior observation reaches Trader and Main; HOLD cannot reach a submit port',async t=>{
-  let now=base+2000, main=0, trader=0, entered=0;
+for (const enableAuto of [false, true]) test(`8795 adapter: prior observation reaches Trader and Main only with Auto on; HOLD cannot submit (auto=${enableAuto})`,async t=>{
+  let now=base+2000, main=0, trader=0, entered=0, auto=false;
   t.mock.method(Date,'now',()=>now);
   const client={model:'offline',async *stream({system,messages}){
     let text='Synthetic report';
@@ -287,7 +287,7 @@ test('8795 adapter: prior observation reaches Trader and Main; HOLD cannot reach
     yield {type:'text',block:'0',text};yield {type:'finish',reason:'stop',usage:{inputTokens:1,outputTokens:1}};
   }};
   const {runner}=fullDesk({client,symbols:[symbol],analyzeOnStart:true,gate:{syncToH1:true},limitOrders:true,
-    exposureReader:()=> 'FLAT',controller:{version:0,canAutoEntry:()=>false,snapshot:()=>({emergencyStop:false})},
+    exposureReader:()=> 'FLAT',controller:{version:0,canAutoEntry:()=>auto,snapshot:()=>({emergencyStop:false})},
     audit:()=>{},emit:()=>{},submit:()=>{entered++},submitLimit:()=>{entered++},now:()=>now,
     budget:new AiBudgetGuard({maxRunsPerDay:3,maxTokensPerDay:1000},undefined,()=>new Date(now)),
     mt5:{async callTool(name){
@@ -298,8 +298,10 @@ test('8795 adapter: prior observation reaches Trader and Main; HOLD cannot reach
       if(name==='mt5_get_closed_candles')return series(now);
       throw Error('Unexpected tool');
     }}});
+  auto=enableAuto; // Simulate activation only after the offline adapter starts disarmed.
   for(const n of [0,1]){now=base+n*quarter+2000;await runner.pollOnce();await runner.idle();}
-  assert.deepEqual([main,trader,entered],[2,2,0]);assert.equal(runner.analysisStatus()[0].holdStage,'AI_HOLD');
+  assert.deepEqual([main,trader,entered],enableAuto?[2,2,0]:[1,1,0]);
+  assert.equal(runner.analysisStatus()[0].holdStage,'AI_HOLD');
 });
 
 test('a permission change while reading an M15 bar discards the result',async()=>{
@@ -317,5 +319,7 @@ test('no R/R gate: low reward/risk never vetoes, safety holds remain',()=>{
   }
   // Safety conditions unrelated to R/R stay in force.
   assert.match(trader.prompt,/Missing\/stale MT5 evidence, unknown existing-position risk or a failed risk check still means HOLD/);
-  assert.match(entryAnalysisV34,/missing required data, risk rejection or unclear exposure still means HOLD/);
+  assert.match(entryAnalysisV34,/HOLD is reserved for safety only: stale\/missing\/blocking-gap data/);
+  assert.match(entryAnalysisV34,/unknown or conflicting exposure/);
+  assert.match(entryAnalysisV34,/failed or unverifiable risk check|failed\/unverifiable risk check/);
 });

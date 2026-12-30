@@ -42,7 +42,7 @@ export function classifyTrigger(trigger: string): TriggerSource {
   if (trigger.startsWith("new closed H1 candle")) return "H1_CLOSE";
   if (trigger.startsWith("price broke the last closed H1 range")) return "SETUP_CHANGED";
   if (trigger.startsWith("fresh analysis after data recovery")) return "DATA_RECOVERY";
-  if (trigger.startsWith("manual")) return "MANUAL";
+  if (trigger.startsWith("manual") || trigger.startsWith("phân tích ngay theo yêu cầu (H1 ")) return "MANUAL";
   if (trigger.startsWith("analysis on start")) return "START";
   return "OTHER";
 }

@@ -145,6 +145,7 @@ test('snapshot records every cycle with inputs, outputs and decision; secrets sc
   assert.equal(scrubbed.signal.risk_engine.balance, undefined);
   assert.equal(classifyTrigger('fresh M15 range break 2026-12-26T10:00:00.000Z (review only, not an entry signal)'),
     'M15_RANGE_BREAK');
+  assert.equal(classifyTrigger('phân tích ngay theo yêu cầu (H1 2026-12-26T10:00:00.000Z)'), 'MANUAL');
 });
 
 test('recorder is fail-open and rotation caps retention at two files', async () => {

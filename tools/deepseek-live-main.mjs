@@ -89,7 +89,7 @@ let snapshots;
 if (env.DESK_SNAPSHOT_RECORDER !== '0') {
   try {
     const {SnapshotRecorder} = await import('../.forex-desk/deepseek-live-build/forex/snapshot-recorder.js');
-    snapshots = new SnapshotRecorder(join(dir,'cycle-snapshots.jsonl'),
+    snapshots = new SnapshotRecorder(resolve('.forex-desk','cycle-snapshots.jsonl'),
       {onError:message=>console.warn(message)});
   } catch { console.warn('Không thể mở Snapshot Recorder; Desk vẫn chạy bình thường.'); }
 }
