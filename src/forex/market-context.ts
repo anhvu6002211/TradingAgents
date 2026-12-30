@@ -315,7 +315,7 @@ const sizing = z.object({
 });
 
 /** Validate the bridge echo, not just the caller's request or an AI's claim. */
-function sizingProblem(raw: unknown, args: Record<string, unknown>, now: number): keyof typeof sizingProblems | undefined {
+export function sizingProblem(raw: unknown, args: Record<string, unknown>, now: number): keyof typeof sizingProblems | undefined {
   const parsed = sizing.safeParse(raw);
   if (!parsed.success) return "INVALID_SIZING";
   const r = parsed.data;

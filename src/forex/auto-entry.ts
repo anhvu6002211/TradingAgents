@@ -4,7 +4,7 @@ import type { AutoTradingController } from "./auto-controller.js";
 import { FOREX_AGENT_NAMES } from "./catalog.js";
 import { ForexDeskRunner, type DeskDeps, type DeskSignal } from "./desk-runner.js";
 import { limitMinutes, readDecision, triggerConfirmed } from "./entry-contract.js";
-import { approvedSizing, freshTick, sizingObservation } from "./market-context.js";
+import { approvedSizing, freshTick, sizingObservation, sizingProblem } from "./market-context.js";
 
 const positive = z.number().positive();
 const limit = positive.max(0.01);
@@ -23,14 +23,23 @@ const snapshot = z.object({ symbol: z.string(), analysis_allowed: z.literal(true
   tick: z.object({ fresh: z.literal(true), time_utc: z.iso.datetime(), bid: positive, ask: positive }),
   timeframes: z.object({ H4: frame, H1: frame, M15: frame }) });
 
-function withinBudget(raw: unknown, currency: string, volume: number) {
+function budgetProblem(raw: unknown, currency: string, volume: number, improvedMarket = false) {
   const parsed = proof.safeParse(raw);
-  if (!parsed.success) return false;
+  if (!parsed.success) return 'invalid_budget_proof';
   const { balance, equity, config, sizing, account_currency } = parsed.data;
   const cap = Math.min(balance, equity) * Math.min(config.per_trade_risk_pct, config.max_total_risk_pct);
-  return account_currency === currency && config.costs_currency === currency &&
-    parsed.data.volume === volume && sizing.volume === volume && sizing.combined_risk === sizing.estimated_risk &&
-    sizing.estimated_risk <= sizing.allowed_risk && sizing.allowed_risk <= cap;
+  if (account_currency !== currency || config.costs_currency !== currency) return 'currency_mismatch';
+  if (parsed.data.volume !== sizing.volume) return 'inconsistent_volume';
+  // Only a better MARKET quote may return a higher maximum. Never resize the order.
+  if (volume > sizing.volume) return 'volume_above_max';
+  if (!improvedMarket && volume !== sizing.volume) return 'volume_changed';
+  if (sizing.combined_risk !== sizing.estimated_risk || sizing.estimated_risk > sizing.allowed_risk ||
+      sizing.allowed_risk > cap) return 'risk_budget';
+  return undefined;
+}
+
+function withinBudget(raw: unknown, currency: string, volume: number) {
+  return budgetProblem(raw, currency, volume) === undefined;
 }
 
 export type PaperOrder = Readonly<{
@@ -162,8 +171,10 @@ function autoDesk(deps: Inputs, controller: AutoTradingController, currency: str
       if (!enabled()) return "DISABLED";
       // Validate the proposed entry again, then size at the simulated executable quote if it moved.
       const recheck = await deps.mt5.callTool("mt5_calculate_position_size", args);
-      if (!approvedSizing(recheck, args, now()) || !withinBudget(recheck, currency, s.volume)) {
+      const originalProblem = sizingProblem(recheck, args, now()) ?? budgetProblem(recheck, currency, s.volume);
+      if (originalProblem) {
         s.entryCheck = sizingObservation(recheck, false);
+        if (!s.entryCheck.reasons.length) s.entryCheck.reasons.push(`Giá đề xuất (original_${originalProblem.toLowerCase()})`);
         return "RISK_REJECTED";
       }
       if (!enabled()) return "DISABLED";
@@ -175,8 +186,11 @@ function autoDesk(deps: Inputs, controller: AutoTradingController, currency: str
       const state = runner.analysisStatus().find(item => item.symbol === s.symbol);
       if (!state || state.dataIssue || state.feeIssue || !freshTick(s.at, time) || !freshTick(tick.time_utc, time) ||
           !approvedSizing(s.riskEngine, args, time) || !approvedSizing(recheck, args, time)) return "STALE";
-      if (!approvedSizing(sized, actual, time) || !withinBudget(sized, currency, s.volume)) {
+      const improvedMarket = p.order_type === 'MARKET' && (buy ? price < p.entry : price > p.entry);
+      const quoteProblem = sizingProblem(sized, actual, time) ?? budgetProblem(sized, currency, s.volume, improvedMarket);
+      if (quoteProblem) {
         s.entryCheck = sizingObservation(sized, false);
+        if (!s.entryCheck.reasons.length) s.entryCheck.reasons.push(`Giá khớp (quote_${quoteProblem.toLowerCase()})`);
         return "RISK_REJECTED";
       }
       if (submit) {

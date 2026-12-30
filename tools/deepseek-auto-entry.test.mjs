@@ -77,8 +77,36 @@ function fixture(t, options = {}) {
     ? createDeepSeekRehearsal({...deps,client:options.client,controller:ctrl,audit:record})
     : createPaperAutoDesk(deps,ctrl,options.currency ?? 'VNC',record);
   async function run(arm=true){if(arm)desk.setPaperAuto(true);await desk.pollOnce();await desk.idle();assert.deepEqual(unexpected,[]);assert.equal(signals.length,symbols.length);return desk.position();}
-  return {desk,run,ctrl,path,audit,sizes};
+  return {desk,run,ctrl,path,audit,sizes,signals};
 }
+
+for (const sell of [false,true]) test(`improved MARKET ${sell?'SELL':'BUY'}: retain original lot below the new maximum`,async t=>{
+  const f=fixture(t,{sell,patch:{order_type:'MARKET',entry:sell?9.99:10.02},changeRisk(r,n){
+    if(n===4) r.volume=r.sizing.volume=0.11;
+  }});
+  const pos=await f.run();
+  assert.equal(f.sizes.get('BTCUSDc'),4);
+  assert.equal(f.audit[0].status,'PAPER_OPEN');
+  assert.equal(pos.volume,0.1);
+  assert.equal(pos.price,sell?10:10.01);
+});
+
+for(const [name,step,entry,mutate,code] of [
+  ['changed original maximum',3,10.02,r=>{r.volume=r.sizing.volume=0.11;},'original_volume_changed'],
+  ['worse quote',4,10,r=>{r.volume=r.sizing.volume=0.11;},'quote_volume_changed'],
+  ['reduced maximum',4,10.02,r=>{r.volume=r.sizing.volume=0.09;},'quote_volume_above_max'],
+  ['inconsistent maximum',4,10.02,r=>{r.volume=0.11;},'quote_inconsistent_volume'],
+  ['missing equity',4,10.02,r=>{delete r.equity;},'quote_invalid_budget_proof'],
+  ['excess risk',4,10.02,r=>{r.volume=r.sizing.volume=0.11;r.sizing.estimated_risk=r.sizing.combined_risk=10.1;},'quote_risk_budget'],
+  ['expired proof',4,10.02,r=>{r.tick.time_utc='2026-01-05T12:09:29Z';},'quote_stale_tick'],
+  ['wrong entry echo',4,10.02,r=>{r.entry_price=10.02;},'quote_sizing_mismatch'],
+]) test(`MARKET recheck blocks ${name} with a diagnostic`,async t=>{
+  const f=fixture(t,{patch:{order_type:'MARKET',entry},changeRisk(r,n){if(n===step)mutate(r);}});
+  assert.equal(await f.run(),undefined);
+  assert.equal(f.sizes.get('BTCUSDc'),step);
+  assert.equal(f.audit[0].status,'RISK_REJECTED');
+  assert.ok(f.signals[0].entryCheck.reasons.some(r=>r.endsWith(`(${code})`)));
+});
 
 test('real Python risk engine with FakeMt5: paper size respects the 1% cap',async t=>{
   const root=fileURLToPath(new URL('../',import.meta.url));
