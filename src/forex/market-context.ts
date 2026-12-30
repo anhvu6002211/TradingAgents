@@ -6,6 +6,10 @@ import type { Mt5Caller } from "./mt5-tools.js";
 const price = z.number().positive();
 const time = z.iso.datetime();
 const quoteLifetimeMs = 30_000;
+// Bridge timestamps can lead the Desk clock by a few ms (observed M15 samples 4-5 ms
+// ahead). The final-quote gate tolerates the same 100 ms envelope the tick path uses;
+// anything beyond that is still a future quote and holds. Staleness is unchanged.
+const clockSkewMs = 100;
 const closedFrame = z.object({
   quality: z.object({ valid: z.literal(true), stale: z.literal(false), last_closed_close_utc: time }),
 });
@@ -129,8 +133,12 @@ export function checkFinalQuote(raw: unknown, initial: MarketContext, now: numbe
   const expiresAt = tickAt + quoteLifetimeMs;
   if (symbol !== initial.symbol) return reject("Báo giá cuối không đúng mã.");
   if (tick.ask < tick.bid) return reject("Báo giá cuối có Ask thấp hơn Bid.");
-  if (!(Date.parse(initial.as_of_utc) <= asOf && tickAt <= asOf && asOf <= now))
-    return reject("Thời gian báo giá cuối không khớp với thời gian phân tích hoặc đồng hồ máy.");
+  if (!(Date.parse(initial.as_of_utc) <= asOf && tickAt <= asOf + clockSkewMs &&
+      tickAt <= now + clockSkewMs && asOf <= now + clockSkewMs)) {
+    // A small lead beyond skew can clear on one fresh read; a large future quote cannot.
+    const ahead = Math.max(asOf - now, tickAt - now, tickAt - asOf);
+    return reject("Thời gian báo giá cuối không khớp với thời gian phân tích hoặc đồng hồ máy.", ahead <= 1000);
+  }
   for (const tf of frames) {
     const closed = Date.parse(timeframes[tf].quality.last_closed_close_utc);
     const previous = Date.parse(initial.regime[tf].as_of_utc);
@@ -140,7 +148,8 @@ export function checkFinalQuote(raw: unknown, initial: MarketContext, now: numbe
       return reject(`Nến ${tf} không còn khớp với lượt phân tích.`);
   }
   if (!(now <= expiresAt)) return reject("Tick cuối đã quá 30 giây.", true);
-  return { ok: true, asOf, expiresAt };
+  // Clamp the tolerated lead so downstream expiry checks compare against machine time.
+  return { ok: true, asOf: Math.min(asOf, now), expiresAt };
 }
 
 export function quoteWindow(raw: unknown, initial: MarketContext, now: number) {

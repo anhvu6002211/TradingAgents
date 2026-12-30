@@ -195,7 +195,7 @@ test("unconfirmed snapshots and changed H4/H1 bars stop before final sizing", as
 test("invalid timestamps and non-executable quotes cannot reach sizing", async () => {
   for (const patch of [
     { fresh: false }, { bid: undefined }, { ask: NaN }, { bid: 0 }, { ask: 9 },
-    ...[undefined, "bad", "2026-01-05T12:14:59", new Date(start + 1).toISOString()]
+    ...[undefined, "bad", "2026-01-05T12:14:59", new Date(start + 5000).toISOString()]
       .map((time_utc) => ({ time_utc })),
   ]) {
     const { signal, calls } = await simulate({ snapshot: (s) => ({ ...s, tick: { ...s.tick, ...patch } }) });
