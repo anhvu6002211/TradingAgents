@@ -18,7 +18,7 @@ console.log('Isolated build:', build);
 run(['node_modules/typescript/bin/tsc','-p','tsconfig.build.json','--noEmitOnError','--outDir',build]);
 const tests = [
   'forex-safety','forex-signal-guards','forex-signal-quality','forex-contract','forex-desk-review',
-  'desk-hold','desk-limit-replay','forex-opportunity-unit','forex-opportunity','forex-m15-trigger-snapshot','forex-conditional-force','forex-final-quote-clock','deepseek-final-decision','desk-full-model',
+  'desk-hold','desk-limit-replay','forex-opportunity-unit','forex-opportunity','forex-m15-trigger-snapshot','forex-conditional-force','forex-final-quote-clock','forex-final-sizing-clock','deepseek-final-decision','desk-full-model',
   'forex-data-recovery','deepseek-management','deepseek-profile','forex-backtest','forex-learning',
   'forex-strategy','desk-scanner','forex-diagnostics','forex-web-health','desk-scanner-demo','desk-release','desk-updates',
 ].map(name => `tools/${name}.test.mjs`);

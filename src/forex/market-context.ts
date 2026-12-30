@@ -277,6 +277,7 @@ const failureLabels = new Map(Object.entries({
   stops_level: "SL gần hơn mức tối thiểu của broker", loss_calculation: "Không tính được khoản lỗ",
   existing_positions_risk: "Không xác định được rủi ro vị thế hiện có", risk_capital: "Vốn tính rủi ro không hợp lệ",
   sizing: "Khối lượng không đạt giới hạn rủi ro", margin: "Ký quỹ thiếu hoặc không xác minh được",
+  portfolio_exposure: "Mã đã có vị thế hoặc danh mục không hợp lệ",
 }));
 const sizingLabels = new Map([
   ["An existing position has unknown or invalid stop-loss risk.", "Không xác định được rủi ro SL của vị thế hiện có"],
@@ -301,11 +302,19 @@ export function riskFailures(result: unknown): string[] {
   });
 }
 export type RiskObservation = { status: "APPROVED" | "REJECTED" | "UNVERIFIED" | "UNAVAILABLE" | "NOT_CHECKED"; reasons: string[] };
-export function sizingObservation(raw: unknown, approved: boolean): RiskObservation {
+export function sizingObservation(raw: unknown, approved: boolean, problem?: string): RiskObservation {
   const r = raw as {decision?:unknown; approved?:unknown} | null;
   if (approved) return {status:"APPROVED", reasons:[]};
   const rejected = r?.decision === "HOLD" && r.approved === false;
-  return {status:rejected ? "REJECTED" : "UNVERIFIED", reasons:riskFailures(raw)};
+  const reasons = riskFailures(raw);
+  // An approved receipt can still fail Desk-side verification (e.g. bridge clock
+  // lead) with every Risk Engine check passed, so reasons must never be empty.
+  if (problem && sizingProblems[problem as keyof typeof sizingProblems])
+    reasons.unshift(`${sizingProblems[problem as keyof typeof sizingProblems]} (${problem})`);
+  if (!reasons.length) reasons.push(rejected
+    ? "Risk Engine từ chối nhưng không trả check thất bại cụ thể (SIZING_REJECTED)"
+    : "Risk Engine không trả kết quả duyệt xác minh được (SIZING_UNVERIFIED)");
+  return {status:rejected ? "REJECTED" : "UNVERIFIED", reasons};
 }
 
 export function freshTick(value: unknown, now: number) {
@@ -332,11 +341,23 @@ export function sizingProblem(raw: unknown, args: Record<string, unknown>, now: 
       r.stop_loss_price !== args.stop_loss_price) return "SIZING_MISMATCH";
   const tick = Date.parse(r.tick.time_utc), stamp = Date.parse(r.as_of_utc);
   if (!Number.isFinite(now) || !Number.isFinite(tick) || !Number.isFinite(stamp)) return "INVALID_TIME";
-  if (tick > now) return "FUTURE_TICK";
-  if (!freshTick(r.tick.time_utc, now)) return "STALE_TICK";
-  if (tick > stamp) return "TICK_AFTER_SNAPSHOT";
-  if (stamp > now) return "FUTURE_AS_OF";
+  // Same 100 ms bridge-clock envelope as the final-quote gate: the bridge stamps
+  // as_of_utc with its own clock, which can lead Node by a few ms and otherwise
+  // turns an approved sizing into an unexplained UNVERIFIED. Staleness is unchanged.
+  if (tick > now + clockSkewMs) return "FUTURE_TICK";
+  if (now - tick > quoteLifetimeMs) return "STALE_TICK";
+  if (tick > stamp + clockSkewMs) return "TICK_AFTER_SNAPSHOT";
+  if (stamp > now + clockSkewMs) return "FUTURE_AS_OF";
   return undefined;
+}
+/** Clock lead beyond the skew envelope that one fresh sizing read can clear. */
+export function sizingClockLeadMs(raw: unknown, args: Record<string, unknown>, now: number): number {
+  const problem = sizingProblem(raw, args, now);
+  if (problem !== "FUTURE_TICK" && problem !== "FUTURE_AS_OF" && problem !== "TICK_AFTER_SNAPSHOT") return 0;
+  const r = raw as {tick?: {time_utc?: unknown}; as_of_utc?: unknown} | null;
+  const tick = Date.parse(String(r?.tick?.time_utc)), stamp = Date.parse(String(r?.as_of_utc));
+  const lead = Math.max(tick - now, stamp - now, tick - stamp);
+  return Number.isFinite(lead) && lead > clockSkewMs && lead <= 1000 ? lead : 0;
 }
 export function approvedSizing(raw: unknown, args: Record<string, unknown>, now: number) {
   return sizingProblem(raw, args, now) === undefined;

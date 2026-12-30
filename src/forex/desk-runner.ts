@@ -19,7 +19,7 @@ import { BalancedAnalysisGate, type AnalysisGateOptions } from "./balanced-polic
 import { challengerApproves, limitInstructions, matchesTrader, proposalInstructions, readDecision, triggerConfirmed, type AiDecision } from "./entry-contract.js";
 export type { AiDecision } from "./entry-contract.js";
 import { approvedSizing, blockingGaps, freshTick, checkFinalQuote, contextSession, entryDistanceReason, validContext, type MarketContext } from "./market-context.js";
-import { sizingObservation, type RiskObservation } from "./market-context.js";
+import { sizingClockLeadMs, sizingObservation, sizingProblem, type RiskObservation } from "./market-context.js";
 import type { EntryOutcome } from "./auto-entry.js";
 import type { Mt5Caller } from "./mt5-tools.js";
 import { signalQuality } from "./signal-quality.js";
@@ -1330,6 +1330,13 @@ export class ForexDeskRunner {
             entry_price: ai.entry, stop_loss_price: ai.stop_loss,
           };
           riskEngine = await this.deps.mt5.callTool("mt5_calculate_position_size", request, this.controller.signal);
+          // Calculation only, never an order: one fresh read can clear a small
+          // bridge-clock lead beyond the skew envelope. Anything else fails closed.
+          const lead = sizingClockLeadMs(riskEngine, request, this.now());
+          if (lead) {
+            await delay(Math.min(lead + 5, 1005), undefined, { signal: this.controller.signal });
+            riskEngine = await this.deps.mt5.callTool("mt5_calculate_position_size", request, this.controller.signal);
+          }
           const r = riskEngine as {
             approved?: boolean;
             decision?: string;
@@ -1347,18 +1354,18 @@ export class ForexDeskRunner {
             volume = r.volume;
             finalCheck = sizingObservation(r, true);
           } else {
-            finalCheck = sizingObservation(r, false);
+            finalCheck = sizingObservation(r, false, sizingProblem(r, request, this.now()));
             const distanceReason = entryDistanceReason(r);
             if (distanceReason) reasons.push(distanceReason);
             const otherReasons = r.reasons?.filter(
               (reason) => !distanceReason || !/^entry .+ points from executable price /.test(reason),
             );
             if (otherReasons?.length) reasons.push(...otherReasons.map((reason) => `Risk Engine: ${reason}`));
-            else if (!distanceReason) reasons.push("Hệ thống kiểm tra rủi ro không duyệt phương án cuối cùng.");
+            else if (!distanceReason) reasons.push(...finalCheck.reasons);
             final = "HOLD";
           }
         } catch {
-          finalCheck = {status:"UNAVAILABLE", reasons:[]};
+          finalCheck = {status:"UNAVAILABLE", reasons:["Không nhận được kết quả tính khối lượng hợp lệ từ Risk Engine (SIZING_UNAVAILABLE)"]};
           reasons.push("Không nhận được kết quả tính khối lượng hợp lệ từ Risk Engine.");
           final = "HOLD";
         }
