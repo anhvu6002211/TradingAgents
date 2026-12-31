@@ -13,7 +13,7 @@ import { boot } from './desk-bootstrap.mjs';
 import { finishHandoff, releaseQueue, releaseIdle, updateGate as checkUpdateGate } from './desk-release.mjs';
 import { openAICompatibleClient } from '../.forex-desk/deepseek-live-build/models/openai-compatible.js';
 import { fullDesk, livePort, deskAnalyzer } from './deepseek-live.mjs';
-import { fullModelGate, fullModelPool, modelPositionGuard, vilaoModelIds } from './desk-full-model.mjs';
+import { fullModelGate, fullModelPool, modelPositionGuard, selectAstraDefault, vilaoModelIds } from './desk-full-model.mjs';
 import { management, manualReview, positionJournal, matchesPositionPlan } from './deepseek-management.mjs';
 import { createHash } from 'node:crypto';
 import { limitPort } from './deepseek-limit-port.mjs';
@@ -31,6 +31,10 @@ const dir = resolve('.forex-desk/profiles/deepseek-live');
 const lock = join(dir,'unconfirmed.json');
 const baseURL = 'https://api.vilao.ai/v1';
 const model = 'chib/deepseek-v4.1-flash';
+const astraDefault = env.DESK_ASTRA_DEFAULT === '1';
+if (env.DESK_ASTRA_DEFAULT !== undefined && (!astraDefault || env.DESK_FULL_MODELS || boot.preserved !== undefined)) {
+  throw Error('Astra default requires an unfiltered catalog and no position handoff.');
+}
 const profile = liveAnalysis(dailyCountLimit(env.FOREX_MAX_RUNS_PER_SYMBOL_PER_DAY));
 // An existing launcher retains its old 1% total environment across in-app restarts.
 // Only a locally selected, tested release can activate the new four-symbol profile.
@@ -71,16 +75,17 @@ if (liveLimits && (!limitOrders || contract.limitMinutes !== 60 ||
 if (!liveLimits && existsSync(limitFile)) throw Error('Pending LIMIT journal present. Verify broker state before changing profile.');
 const providerKey = env.TRADINGAGENTS_MODEL_API_KEY.trim();
 const modelPositions = modelPositionGuard();
+const modelGate = () => fullModelGate({
+  ...controller.snapshot(), paused:runner.paused, analyzing:runner.analyzing || !!top?.idle(),
+  uncertain, stopping, writing, reviewTask, managing:manager.idle, locked:()=>existsSync(lock),
+  pending:()=>limits?.pending(), limitFile:()=>existsSync(limitFile), positions, checked:modelPositions.checked(checked),
+});
 const fullModel = fullModelPool(model, env.DESK_FULL_MODELS, id => openAICompatibleClient({
   baseURL,model:id,apiKey:providerKey,fetch(input, init) {
   const url = new URL(input instanceof Request ? input.url : input);
   if (url.href !== baseURL+'/chat/completions') throw new Error('Unexpected provider URL');
   return fetch(input,{...init,redirect:'error'});
-}}), () => fullModelGate({
-  ...controller.snapshot(), paused:runner.paused, analyzing:runner.analyzing || !!top?.idle(),
-  uncertain, stopping, writing, reviewTask, managing:manager.idle, locked:()=>existsSync(lock),
-  pending:()=>limits?.pending(), limitFile:()=>existsSync(limitFile), positions, checked:modelPositions.checked(checked),
-}), () => vilaoModelIds(providerKey),
+}}), modelGate, () => vilaoModelIds(providerKey),
   event => log(event === 'catalog-refreshed'
     ? 'Model catalog: đã tự tải lại trước khi hết hạn.'
     : 'Model catalog: tự tải lại thất bại; danh sách model cần tải lại thủ công. Auto không bị tắt vì việc này.'));
@@ -196,7 +201,7 @@ const common = {client, controller, portfolio, portfolioSymbols, ...profile, mt5
 const desk = fullDesk(common);
 const {runner} = desk;
 let starting=true, restart=null, interrupted=false;
-if (boot.restarted) runner.paused=true;
+if (boot.restarted || astraDefault) runner.paused=true;
 const manager = management({portfolioSymbols,controller,mt5,budget,journal,send,log,analyze:deskAnalyzer(client,symbols),
   blocked:()=>blocked() || runner.paused, onUncertain:()=>{ uncertain=true; }});
 // One explicit selection per session. No entry, management port or journal is passed.
@@ -273,7 +278,8 @@ function preservedPlan(final=false) {
   return createHash('sha256').update(JSON.stringify([env.MT5_SERVER,env.MT5_LOGIN,env.MT5_DESK_PORTFOLIO,portfolioSymbols,plans])).digest('hex');
 }
 const release = releaseQueue({store:boot.store,current:boot.current,
-  preserve:()=>starting ? null : preservedPlan(),
+  // A preserved position cannot satisfy Astra's flat-account startup gate.
+  preserve:()=>starting || astraDefault ? null : preservedPlan(),
   gate:()=>starting || releaseBusy() ? 'locked' : updateGate()});
 // send() owns the write mutex through the final authorization callback. Test
 // contention on admission, not inside that callback (it would reject its own write).
@@ -320,26 +326,45 @@ function stop() {
 }
 function interrupt() { interrupted=true; stop(); }
 process.once('SIGINT',interrupt); process.once('SIGTERM',interrupt);
+async function readAccountPositions() {
+  const h = await mt5.callTool('mt5_health_check',{});
+  if (h?.connected !== true || h.bridge_mode !== 'read-only' || h.account?.account_type !== 'real' ||
+      h.account.server !== env.MT5_SERVER || h.account.currency !== 'VNC') throw new Error('Account mismatch');
+  const requestedRevision=release.status().revision;
+  const positionRead = modelPositions.begin();
+  const readStarted = Date.now();
+  const p = await mt5.callTool('mt5_get_open_positions',{});
+  if (p?.account_currency !== 'VNC' || !Array.isArray(p.positions) || p.positions.length !== p.count) throw new Error('Exposure unknown');
+  positions = p.positions;
+  modelPositions.confirm(positionRead);
+  positionReadAt = readStarted;
+  algo = h.terminal?.algo_trading_enabled_in_terminal === true;
+  checked = Date.now();
+  return requestedRevision;
+}
 try {
   await once(web.server,'listening');
-  log(`Full DeepSeek LIVE · Auto OFF · ${model} · Main + 8 · 127.0.0.1:8795`);
+  if (astraDefault) {
+    // While starting, POST controls are locked except emergency stop. Never start
+    // the poll/analysis loop on the bootstrap model if this preference fails.
+    const verify = async () => {
+      try { await readAccountPositions(); }
+      catch { throw Error('Astra blocked: account or positions unavailable'); }
+    };
+    await verify();
+    await selectAstraDefault(fullModel, () => {
+      const reason = modelGate();
+      if (reason !== true) return reason;
+      const age = Date.now()-modelPositions.checked(positionReadAt);
+      return age >= 0 && age <= 25000 ? true : 'stale';
+    }, verify);
+  }
+  log(`Desk LIVE · Auto OFF · ${fullModel.status().current} · Main + 8 · 127.0.0.1:8795`);
   while (!stopping) {
     try {
-      const h = await mt5.callTool('mt5_health_check',{});
-      if (h?.connected !== true || h.bridge_mode !== 'read-only' || h.account?.account_type !== 'real' ||
-          h.account.server !== env.MT5_SERVER || h.account.currency !== 'VNC') throw new Error('Account mismatch');
-      const requestedRevision=release.status().revision;
-      const positionRead = modelPositions.begin();
-      const readStarted = Date.now();
-      const p = await mt5.callTool('mt5_get_open_positions',{});
-      if (p?.account_currency !== 'VNC' || !Array.isArray(p.positions) || p.positions.length !== p.count) throw new Error('Exposure unknown');
-      positions = p.positions;
-      modelPositions.confirm(positionRead);
-      positionReadAt = readStarted;
-      algo = h.terminal?.algo_trading_enabled_in_terminal === true;
+      const requestedRevision=await readAccountPositions();
       if (!algo) disarm('algo-off');
       else if (controller.resumeAutomation()) log('Auto đã tự khôi phục theo lựa chọn đã bật (kiểm tra MT5 đạt, Algo BẬT).');
-      checked = Date.now();
       if (!stopping) {
         if (starting) {
           if (boot.preserved!==undefined) {

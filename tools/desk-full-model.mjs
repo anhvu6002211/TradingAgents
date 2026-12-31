@@ -46,6 +46,25 @@ export function fullModelGate({paused, analyzing, autoEntry, autoPositionManagem
   return true;
 }
 
+// An explicit startup preference is still a normal, revision-bound selection.
+// Never run an analysis on the bootstrap model if Astra cannot be selected.
+export async function selectAstraDefault(pool, gate, readAgain) {
+  const target = 'gpt-6.3-astra';
+  function requireIdle() {
+    const reason = gate();
+    if (reason !== true) throw Error(`Astra blocked: ${reason || 'locked'}`);
+  }
+  requireIdle();
+  const before = pool.status();
+  if (before.catalog !== 'unloaded' || !await pool.refresh(before.revision)) throw Error('Astra blocked: catalog');
+  const catalog = pool.status();
+  if (catalog.catalog !== 'loaded' || !catalog.choices.includes(target)) throw Error('Astra blocked: catalog');
+  // Discovery can take seconds. Read the account and positions again before selecting.
+  await readAgain();
+  requireIdle();
+  if (!pool.select(target, catalog.revision)) throw Error('Astra blocked: selection');
+}
+
 // A supplied launch list narrows the provider list; it never grants access by itself.
 export function fullModelPool(initial, extra, createClient, idle, discover, onEvent) {
   const allowed = [...new Set([initial, ...(extra ? extra.split(',') : [])])];

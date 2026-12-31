@@ -1,7 +1,11 @@
 # Historical read-only by default. -Live selects the separate, initially OFF entry path.
 [CmdletBinding()]
 param([switch]$Live, [decimal]$CostsPerLotVnc, [switch]$LiveLimits, [string[]]$FullModels = @(),
-      [switch]$Portfolio, [switch]$ScannerTop1, [decimal]$ScannerCostsPerLotVnc)
+      [switch]$Portfolio, [switch]$ScannerTop1, [decimal]$ScannerCostsPerLotVnc, [switch]$AstraDefault)
+# Opt-in only. Do not change the bootstrap model or bypass the live selector.
+if ($AstraDefault -and (-not $Live -or $FullModels.Count -gt 0)) {
+    throw 'AstraDefault requires -Live and the unfiltered provider catalog (omit -FullModels).'
+}
 if ($Portfolio -and (-not $Live -or $LiveLimits)) { throw 'Portfolio requires the four-market Live profile without broker LIMIT orders.' }
 if ($ScannerTop1 -and (-not $Live -or -not $Portfolio -or $env:DESK_SCANNER_SHADOW -eq '0' -or
     -not $PSBoundParameters.ContainsKey('ScannerCostsPerLotVnc') -or $ScannerCostsPerLotVnc -lt 0)) {
@@ -59,6 +63,7 @@ $vars['TRADINGAGENTS_HOME'] = Join-Path $profile 'home'
 $vars['TRADINGAGENTS_SYNC'] = 'off'
 $vars['TRADINGAGENTS_BASE_URL'] = 'https://api.vilao.ai/v1'
 $vars['TRADINGAGENTS_MODEL'] = 'chib/deepseek-v4.1-flash'
+if ($AstraDefault) { $vars['DESK_ASTRA_DEFAULT'] = '1' }
 if ($FullModels.Count -gt 0) { $vars['DESK_FULL_MODELS'] = $FullModels -join ',' }
 $vars['FOREX_WEB_PORT'] = '8795'
 if ($Live -and $env:DESK_SCANNER_SHADOW -ne '0') { $vars['DESK_SCANNER_SHADOW'] = '1' }
@@ -117,7 +122,8 @@ if ($Live) {
         }
         Write-Host 'Scanner Top 1 LIVE | 4 HOLD -> 1 of 25 | Auto OFF at startup'
     }
-    Write-Host 'Full DeepSeek | LIVE REAL | Auto OFF | PAYG, no monetary cap | market evidence to ViLao | http://127.0.0.1:8795/ | Ctrl+C to stop'
+    $modelLabel = if ($AstraDefault) { 'Astra requested | Paused | requires flat account + catalog' } else { 'Full DeepSeek' }
+    Write-Host "$modelLabel | LIVE REAL | Auto OFF | PAYG, no monetary cap | market evidence to ViLao | http://127.0.0.1:8795/ | Ctrl+C to stop"
 } else {
     Write-Host 'Full DeepSeek | REAL READ-ONLY | PAYG, no monetary cap | http://127.0.0.1:8795/ | Ctrl+C to stop'
 }

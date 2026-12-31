@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fullModelGate, fullModelPool, modelPositionGuard, vilaoModelIds } from './desk-full-model.mjs';
+import { fullModelGate, fullModelPool, modelPositionGuard, selectAstraDefault, vilaoModelIds } from './desk-full-model.mjs';
 import { dashboard } from './forex-web-fixture.mjs';
 
 const initial = 'fixture/base', other = 'fixture/second';
@@ -44,6 +44,53 @@ test('optional launch filter cannot add an ID missing from ViLao', async () => {
   await pool.refresh(0);
   assert.deepEqual(pool.status().choices,[initial]);
   assert.equal(pool.select(other,2),false);
+});
+
+test('Astra default selects the exact discovered model only after a second position read', async () => {
+  const astra = 'gpt-6.3-astra', events = [];
+  const pool = fullModelPool(initial, undefined, client, () => true, async () => {
+    events.push('catalog');
+    return [astra];
+  });
+  await selectAstraDefault(pool, () => true, async () => {
+    assert.equal(pool.client().model, initial);
+    events.push('read');
+  });
+  assert.deepEqual(events, ['catalog','read']);
+  assert.equal(pool.client().model, astra);
+  assert.equal(pool.status().current, astra);
+});
+
+test('Astra default rejects existing locks before discovery and new exposure after discovery', async () => {
+  let reason = 'positions', discoveries = 0;
+  const gate = () => reason;
+  const pool = fullModelPool(initial, undefined, client, gate, async () => {
+    discoveries++;
+    return ['gpt-6.3-astra'];
+  });
+  for (reason of ['positions','auto','management','limit','stale']) {
+    await assert.rejects(selectAstraDefault(pool,gate,async()=>{}), /Astra blocked/);
+  }
+  assert.equal(discoveries,0);
+  reason = true;
+  await assert.rejects(selectAstraDefault(pool,gate,async()=>{reason='positions';}), /blocked: positions/);
+  assert.equal(discoveries,1);
+  assert.equal(pool.status().current,initial);
+});
+
+test('Astra default rejects missing, filtered, failed and changed catalogs without a fallback selection', async () => {
+  const astra = 'gpt-6.3-astra', gate = () => true;
+  for (const [extra, discover] of [
+    [undefined, async()=>['jpt/'+astra]], [other, async()=>[astra]],
+    [undefined, async()=>{ throw Error('unavailable'); }],
+  ]) {
+    const pool = fullModelPool(initial,extra,client,gate,discover);
+    await assert.rejects(selectAstraDefault(pool,gate,async()=>{}), /blocked: catalog/);
+    assert.equal(pool.client().model,initial);
+  }
+  const pool = fullModelPool(initial,undefined,client,gate,async()=>[astra]);
+  await assert.rejects(selectAstraDefault(pool,gate,()=>pool.refresh(pool.status().revision)), /blocked: selection/);
+  assert.equal(pool.client().model,initial);
 });
 
 test('Full mode keeps the default locked unless explicit alternatives are provided', () => {
