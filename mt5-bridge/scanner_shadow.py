@@ -95,7 +95,38 @@ def snapshot(api, name, cutoff):
                 fee_points=median / 4, max_volume=info.volume_min)
 
 
-def rank(markets, cutoff, primary=FIVE):
+TOP1_SCORE = 60
+TOP1_RR = 1.2
+
+
+def candidate(market, cutoff, features, relaxed=False):
+    if not relaxed:
+        return _candidates(market, cutoff, features).get('V3')
+    from scanner_variants import DIRECTION, _flexible, describe
+    row, _, efficiency, _, returns = features
+    states = row['regime']
+    frames, _, cost = base._frames(market, cutoff)
+    side = DIRECTION.get(states['H4'])
+    if states['H4'] in ('RANGING', 'UNCLEAR'):
+        structure = describe(frames['H1'], 'H1')['structure']
+        side = {'HH_HL': 1, 'LH_LL': -1}.get(structure)
+    if not side:
+        return None
+    setup = _flexible(frames, states, side)
+    atr = row['atr_m15']
+    rr = (min(base._atr(frames['H1']), 2.5 * atr) - cost) / (atr + cost)
+    if setup and rr >= TOP1_RR:
+        return ({**row, 'setup': setup, 'reason': None}, side, efficiency, returns)
+    return None
+
+
+def score(row, side, efficiency, strength, relaxed=False):
+    base._score(row, side, efficiency, strength)
+    if relaxed and row['reason'] == 'LOW_SCORE' and row['score'] >= TOP1_SCORE:
+        row['reason'] = None
+
+
+def rank(markets, cutoff, primary=FIVE, *, relaxed=False):
     moves = {c: [] for c in base.CURRENCIES}
     choices = {}
     valid = 0
@@ -103,7 +134,7 @@ def rank(markets, cutoff, primary=FIVE):
     for name, market in markets.items():
         try:
             features = base._features(market, cutoff)
-            choice = _candidates(market, cutoff, features).get('V3')
+            choice = candidate(market, cutoff, features, relaxed)
         except InvalidData:
             continue
         valid += 1
@@ -119,7 +150,7 @@ def rank(markets, cutoff, primary=FIVE):
     ranked, series = [], {}
     for name, (details, side, efficiency, returns) in choices.items():
         row = dict(details, symbol=name, side=side)
-        base._score(row, side, efficiency, strength)
+        score(row, side, efficiency, strength, relaxed)
         if row['reason'] is None:
             ranked.append(row)
             series[name] = returns

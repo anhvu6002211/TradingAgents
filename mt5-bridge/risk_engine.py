@@ -9,7 +9,7 @@ from decimal import Decimal, ROUND_DOWN
 from typing import Any
 
 from market_analysis.quality import timestamp
-from symbols import asset_class, env_suffix
+from symbols import asset_class, env_suffix, SCANNER_DESK_SYMBOLS
 
 
 MAX_RISK = 0.01
@@ -17,18 +17,33 @@ PORTFOLIO_CAP = 0.04
 PORTFOLIO_SYMBOLS = ('EURUSDc', 'GBPUSDc', 'XAUUSDc', 'BTCUSDc')
 
 
+# Secondary entries are opt-in. The original four-v1 roster never expands.
+TOP1_PORTFOLIO = tuple(s for s in SCANNER_DESK_SYMBOLS if s not in ('ETHUSDc', 'XAGUSDc'))
+
+
+def scanner_portfolio() -> bool:
+    return (os.getenv('MT5_DESK_PORTFOLIO') == 'four-top1-v1'
+            and os.getenv('MT5_ALLOWED_SYMBOLS') == ','.join(SCANNER_DESK_SYMBOLS)
+            and os.getenv('MT5_COSTS_CURRENCY') == 'VNC')
+
+
+def portfolio_roster():
+    return TOP1_PORTFOLIO if scanner_portfolio() and portfolio_mode() else PORTFOLIO_SYMBOLS
+
+
 def portfolio_mode() -> bool:
     # Both pins must agree. All other clients keep the original one-position rule.
-    return (os.getenv('MT5_DESK_PORTFOLIO') == 'four-v1'
+    return ((scanner_portfolio() or (os.getenv('MT5_DESK_PORTFOLIO') == 'four-v1'
+            and os.getenv('MT5_ALLOWED_SYMBOLS') == ','.join((*PORTFOLIO_SYMBOLS, 'ETHUSDc'))))
             and os.getenv('MT5_MAX_TOTAL_RISK_PCT') == '0.04'
             and os.getenv('MT5_PER_TRADE_RISK_PCT') == '0.01'
-            and os.getenv('MT5_READONLY_ACCOUNT') == 'real'
-            and os.getenv('MT5_ALLOWED_SYMBOLS') == ','.join((*PORTFOLIO_SYMBOLS, 'ETHUSDc')))
+            and os.getenv('MT5_READONLY_ACCOUNT') == 'real')
 
 
 def portfolio_available(symbol, symbols):
-    return (symbol in PORTFOLIO_SYMBOLS and symbol not in symbols and len(symbols) < 4
-            and all(s in PORTFOLIO_SYMBOLS for s in symbols) and len(set(symbols)) == len(symbols))
+    roster = portfolio_roster()
+    return (symbol in roster and symbol not in symbols and len(symbols) < 4
+            and all(s in roster for s in symbols) and len(set(symbols)) == len(symbols))
 
 
 def _floor_to_step(value: float, step: float) -> float:
@@ -193,6 +208,9 @@ class RiskConfig:
         bitcoin costs differ from FX costs, so they need MT5_ESTIMATED_COSTS_PER_LOT_<SYMBOL>.
         """
         config = cls.from_env()
+        if scanner_portfolio() and symbol not in PORTFOLIO_SYMBOLS:
+            # Never inherit a global or primary-symbol fee for a scanner candidate.
+            config = replace(config, costs_per_lot=None, costs_setting='MT5_ESTIMATED_COSTS_PER_LOT_' + env_suffix(symbol))
         klass = asset_class(symbol)
         changes: dict[str, Any] = {}
         defaults = CLASS_PRICE_LIMITS.get(klass)

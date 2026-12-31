@@ -39,12 +39,13 @@ if (pinnedPortfolio && env.MT5_MAX_TOTAL_RISK_PCT === '0.01' && !env.MT5_DESK_PO
   env.MT5_DESK_PORTFOLIO = 'four-v1';
   env.MT5_MAX_TOTAL_RISK_PCT = '0.04';
 }
-const portfolio = env.MT5_DESK_PORTFOLIO === 'four-v1';
-if (portfolio && (env.DESK_SCANNER_TOP1 === '1' || env.DESK_LIVE_LIMITS === '1' ||
+const scannerPortfolio = env.MT5_DESK_PORTFOLIO === 'four-top1-v1';
+const portfolio = scannerPortfolio || env.MT5_DESK_PORTFOLIO === 'four-v1';
+if (portfolio && ((env.DESK_SCANNER_TOP1 === '1') !== scannerPortfolio || env.DESK_LIVE_LIMITS === '1' ||
     profile.symbols.join(',') !== 'EURUSDc,GBPUSDc,XAUUSDc,BTCUSDc')) throw Error('Unsupported portfolio profile');
 const focused = env.DESK_SCANNER_TOP1 === '1';
 const symbols = focused ? roster.split(',') : tradingSymbols; // management and LIMIT review, not scheduled analysis
-if (focused && (env.DESK_SCANNER_SHADOW !== '1' || !deskPage.includes('id="shadow-description"') ||
+if (focused && (!scannerPortfolio || env.DESK_SCANNER_SHADOW !== '1' || !deskPage.includes('id="shadow-description"') ||
     profile.symbols.join(',') !== primaryPair.join(',') || symbols.some(symbol=>{
       const fee=env['MT5_ESTIMATED_COSTS_PER_LOT_'+symbol.toUpperCase()];
       return !/^\d+(?:\.\d+)?$/.test(fee??'') || !Number.isFinite(Number(fee));
@@ -127,7 +128,10 @@ let uncertain = existsSync(lock), last = 'Chưa gửi lệnh.', broker = '';
 const controller = new AutoTradingController(join(dir,'auto-state.json'),e=>log(`${e.kind} ${JSON.stringify(e.detail)}`));
 if (uncertain) controller.setEmergencyStop(true);
 const blocked = () => stopping || uncertain || !algo || Date.now()-checked > 25_000 || existsSync(lock);
-const journal = positionJournal(join(dir,'position-plan.json'),portfolio ? profile.symbols : undefined);
+const portfolioSymbols = portfolio ? (scannerPortfolio ? symbols.filter(s=>!['ETHUSDc','XAGUSDc'].includes(s)) : profile.symbols) : undefined;
+const journal = positionJournal(join(dir,'position-plan.json'),portfolioSymbols);
+if (scannerPortfolio && (await import('../.forex-desk/deepseek-live-build/forex/auto-entry.js')).scannerPortfolioProtocol !== 1)
+  throw Error('Scanner portfolio requires a matching auto-entry build');
 if (portfolio && (await import('../.forex-desk/deepseek-live-build/forex/auto-entry.js')).portfolioProtocol !== 1)
   throw Error('Portfolio requires a matching auto-entry build');
 const transport = livePort(lock, line => { broker = line; log(line); }, undefined, journal);
@@ -147,7 +151,7 @@ function send(order, authorized, plan, port=transport) {
   return task;
 }
 async function write(order, authorized, plan, port=transport) {
-  if (!symbols.includes(order.symbol) || writing || blocked() || existsSync(limitFile) || !authorized()) return 'REFUSED';
+  if (!(portfolioSymbols ?? symbols).includes(order.symbol) || writing || blocked() || existsSync(limitFile) || !authorized()) return 'REFUSED';
   // New entries are restricted to the pair or the exact in-flight Top 1 order.
   if (!Object.hasOwn(order,'action') && !profile.symbols.includes(order.symbol) && !top?.owns(order)) return 'REFUSED';
   writing = true;
@@ -163,9 +167,9 @@ function limitStatus() {
 const client = fullModel.client; // Each analysis captures one concrete client before its first await.
 // Reuse validated polls only. Never expose a position record to the model.
 let positionReadAt = 0;
-const common = {client, controller, portfolio, ...profile, mt5, budget, limitOrders, diagnostics, snapshots,
+const common = {client, controller, portfolio, portfolioSymbols, ...profile, mt5, budget, limitOrders, diagnostics, snapshots,
   modelLabel:()=>fullModel.status().current,
-  exposureReader: symbol => positionState({positions, symbol:portfolio ? symbol : undefined, checked:modelPositions.checked(positionReadAt),
+  exposureReader: symbol => positionState({positions, roster:portfolioSymbols, symbol:portfolio ? symbol : undefined, checked:modelPositions.checked(positionReadAt),
     locked:!!(!checked || stopping || writing || uncertain || controller.snapshot().emergencyStop ||
       existsSync(lock) || limits?.pending() || existsSync(limitFile))}),
   submitLimit:limits ? (order,authorized,plan)=>send(order,()=>positions.length===0 && authorized(),plan,limits.place) : undefined,
@@ -192,7 +196,7 @@ const desk = fullDesk(common);
 const {runner} = desk;
 let starting=true, restart=null, interrupted=false;
 if (boot.restarted) runner.paused=true;
-const manager = management({portfolioSymbols:portfolio ? profile.symbols : undefined,controller,mt5,budget,journal,send,log,analyze:deskAnalyzer(client,symbols),
+const manager = management({portfolioSymbols,controller,mt5,budget,journal,send,log,analyze:deskAnalyzer(client,symbols),
   blocked:()=>blocked() || runner.paused, onUncertain:()=>{ uncertain=true; }});
 // One explicit selection per session. No entry, management port or journal is passed.
 const manual = deskPage.includes('id="manual-advice"') ? manualReview({
@@ -262,19 +266,19 @@ const available=()=>{
 };
 const markets=()=>runner.analysisStatus();
 const extrasLog=[];
-const top=focused ? topOne({controller,markets,available,submit:common.submit,submitLimit:common.submitLimit,
+const top=focused ? topOne({controller,markets,available,eligible:portfolioSymbols,submit:common.submit,submitLimit:common.submitLimit,
   create:opts=>fullDesk({...common,...opts,emit(event){
     if(event.type==='signal'){extrasLog.unshift(event);extrasLog.splice(10);}
     common.emit(event);
   }})}) : null;
 const coins=top ? coinCatalog() : null;
 const zeroCommission=focused && symbols.every(s=>/^0(?:\.0+)?$/.test(env['MT5_ESTIMATED_COSTS_PER_LOT_'+s.toUpperCase()]));
-const shadow=top ? shadowScanner({file:join(dir,'scanner-v3-top1-four.json'),markets,focused:true,zeroCommission,
+const shadow=top ? shadowScanner({file:join(dir,scannerPortfolio?'scanner-portfolio-top1.json':'scanner-v3-top1-four.json'),markets,focused:true,relaxed:scannerPortfolio,zeroCommission,
   allowed:()=>available() && !writing,revision:()=>controller.version,onTop:top.onTop,
   settings:updates.rules,
 }) : null;
 const web = startWebServer({port:8795,runner,controller,diagnostics,
-  live:{session:randomUUID(),updates,release,starting:()=>starting,fullModel,blocked,limitStatus,liveLimits,portfolio,manual,shadow:()=>shadow ? {...shadow.view(),focused:true,review:[top.status(),coins.status()].filter(Boolean).join(' · ')} : null,capital:()=>capital.view(checked,positions,journal),managementStatus:manager.status,status:()=>uncertain ? 'KHÓA: kết quả lệnh chưa rõ. Kiểm tra MT5 và nhật ký trước khi khởi động lại.' :
+  live:{session:randomUUID(),updates,release,starting:()=>starting,fullModel,blocked,limitStatus,liveLimits,portfolio,manual,shadow:()=>shadow ? {...shadow.view(),focused:true,relaxed:scannerPortfolio,review:[top.status(),coins.status()].filter(Boolean).join(' · ')} : null,capital:()=>capital.view(checked,positions,journal),managementStatus:manager.status,status:()=>uncertain ? 'KHÓA: kết quả lệnh chưa rõ. Kiểm tra MT5 và nhật ký trước khi khởi động lại.' :
     `${Date.now()-checked > 25_000 ? 'Không xác minh được tài khoản / vị thế' : algo ? 'MT5 Algo: BẬT' : 'MT5 Algo: TẮT'} · ${last}`},
   worker:()=>({lastPollAt,pollSeconds:10,usage:budget.snapshot(),events}),
   positions:()=>positions, signals:()=>[...runner.recentSignals(),...extrasLog]

@@ -8,6 +8,7 @@ import { limitMinutes, readDecision, triggerConfirmed } from "./entry-contract.j
 import { approvedSizing, clockSkewMs, freshTick, sizingClockLeadMs, sizingObservation, sizingProblem } from "./market-context.js";
 
 export const portfolioProtocol = 1;
+export const scannerPortfolioProtocol = 1;
 const positive = z.number().positive();
 const limit = positive.max(0.01);
 const proof = z.object({
@@ -27,7 +28,7 @@ const snapshot = z.object({ symbol: z.string(), analysis_allowed: z.literal(true
 
 const portfolioRows = z.object({ count:z.int().nonnegative().max(3), account_currency:z.literal('VNC'),
   unknown_risk_count:z.literal(0), total_known_risk:z.number().nonnegative(), positions:z.array(z.object({
-    symbol:z.enum(['EURUSDc','GBPUSDc','XAUUSDc','BTCUSDc']), stop_loss:positive, risk_known:z.literal(true),
+    symbol:z.string(), stop_loss:positive, risk_known:z.literal(true),
     risk_to_stop_account_currency:z.number().nonnegative(),
   })) });
 function budgetProblem(raw: unknown, currency: string, volume: number, portfolio = false) {
@@ -124,6 +125,7 @@ function autoDesk(deps: Inputs, controller: AutoTradingController, currency: str
   let holdRevision = 0;
   let busy = false;
   const portfolio = deps.portfolio === true && !!submit && !submitLimit && !requireTarget && currency === 'VNC';
+  const allowedMarkets = new Set(deps.portfolioSymbols ?? ['EURUSDc','GBPUSDc','XAUUSDc','BTCUSDc']);
   let queue = Promise.resolve();
   // Analyze concurrently; serialize the entire position read, re-sizing and write.
   // A queued signal must retain the original permission revision and pass freshness again.
@@ -187,7 +189,7 @@ function autoDesk(deps: Inputs, controller: AutoTradingController, currency: str
         const raw = await deps.mt5.callTool("mt5_get_open_positions", {});
         if (portfolio) {
           const result = portfolioRows.safeParse(raw);
-          if (!result.success || !/^(EURUSD|GBPUSD|XAUUSD|BTCUSD)c$/.test(s.symbol)) return false;
+          if (!result.success || !allowedMarkets.has(s.symbol) || result.data.positions.some(p=>!allowedMarkets.has(p.symbol))) return false;
           const {count,positions,total_known_risk} = result.data;
           const sum = positions.reduce((n,p)=>n+p.risk_to_stop_account_currency,0);
           return count === positions.length && new Set(positions.map(p=>p.symbol)).size === count &&

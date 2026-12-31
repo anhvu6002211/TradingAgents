@@ -26,13 +26,18 @@ def failure(name, exc):
     return dict(symbol=name, reason=str(exc) if str(exc) in ERRORS else 'INVALID_DATA', valid=False)
 
 
-def explain(market, cutoff, features, choice):
+def explain(market, cutoff, features, choice, relaxed=False):
     # _features.reason describes V2. V3 uses H4 direction and _flexible instead.
     raw = features[0]
     states = raw['regime']
     side = DIRECTION.get(states['H4'], 0)
     row = dict(valid=True, h4=states['H4'], h1=states['H1'], m15=states['M15'],
                side=side, rr=raw['net_rr'], spread=raw['spread_points'], setup=None)
+    if relaxed and states['H4'] in ('RANGING', 'UNCLEAR'):
+        frames, _, _ = base._frames(market, cutoff)
+        structure = describe(frames['H1'], 'H1')['structure']
+        side = {'HH_HL': 1, 'LH_LL': -1}.get(structure, 0)
+        row.update(side=side, h1Structure=structure)
     if choice:
         row.update(setup=choice[0]['setup'], reason='QUALIFIED')
     elif not side:
@@ -54,18 +59,18 @@ def explain(market, cutoff, features, choice):
     return row
 
 
-def diagnostics(markets, cutoff, failures, result, primary=v3.FIVE):
+def diagnostics(markets, cutoff, failures, result, primary=v3.FIVE, *, relaxed=False):
     details = dict(failures)
     moves = {c: [] for c in base.CURRENCIES}
     candidates = {}
     for name, market in markets.items():
         try:
             features = base._features(market, cutoff)
-            choice = v3._candidates(market, cutoff, features).get('V3')
+            choice = v3.candidate(market, cutoff, features, relaxed)
         except InvalidData as exc:
             details[name] = failure(name, exc)
             continue
-        d = details[name] = explain(market, cutoff, features, choice)
+        d = details[name] = explain(market, cutoff, features, choice, relaxed)
         d['symbol'] = name
         if name[:6] in base.FX:
             moves[name[:3]].append(features[3])
@@ -78,7 +83,7 @@ def diagnostics(markets, cutoff, failures, result, primary=v3.FIVE):
     ranked, series = [], {}
     for name, (raw, side, efficiency, returns) in candidates.items():
         row = dict(raw, symbol=name, side=side)
-        base._score(row, side, efficiency, strength)
+        v3.score(row, side, efficiency, strength, relaxed)
         details[name].update(score=row['score'], reason=row['reason'])
         if row['reason'] is None:
             ranked.append(row)

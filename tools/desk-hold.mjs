@@ -1,9 +1,8 @@
 // V3.2: local observations only. Never return the input, position records or account values.
-export function positionState({checked, positions, locked, symbol}, now = Date.now()) {
+export function positionState({checked, positions, locked, symbol, roster=['EURUSDc','GBPUSDc','XAUUSDc','BTCUSDc']}, now = Date.now()) {
   if (locked !== false || !Number.isSafeInteger(checked) || checked <= 0 || !Number.isSafeInteger(now) ||
       now < checked || now - checked > 25_000 || !Array.isArray(positions)) return 'UNKNOWN';
   if (symbol !== undefined) {
-    const roster = ['EURUSDc','GBPUSDc','XAUUSDc','BTCUSDc'];
     if (!roster.includes(symbol) || positions.some(p => !roster.includes(p?.symbol)) ||
         new Set(positions.map(p=>p.symbol)).size !== positions.length) return 'UNKNOWN';
     if (positions.some(p=>p.symbol === symbol)) return 'OCCUPIED';

@@ -3,7 +3,7 @@ import {secondary, pairHold, holdKey} from './desk-scanner.mjs';
 const H=3600000, hour=t=>Math.floor(t/H)*H;
 // Construct the dormant runners while Auto is OFF. Only the current winner ever polls;
 // refreshOnly prevents scheduled, recovery and M15 runs outside its one manual turn.
-export function topOne({create,markets,available,controller,submit,submitLimit,now=Date.now}) {
+export function topOne({create,markets,available,controller,submit,submitLimit,eligible=secondary,now=Date.now}) {
   let current, used=-1, stopped=false, text='';
   const valid=job=>{
     const t=now(), rows=markets();
@@ -24,7 +24,7 @@ export function topOne({create,markets,available,controller,submit,submitLimit,n
       finally { job.order=undefined; }
     };
   }
-  const pool=new Map(secondary.map(symbol=>[symbol,create({symbols:[symbol],submit:port(symbol,submit),
+  const pool=new Map(secondary.filter(symbol=>eligible.includes(symbol)).map(symbol=>[symbol,create({symbols:[symbol],submit:port(symbol,submit),
     submitLimit:port(symbol,submitLimit)}).runner]));
   async function run(job) {
     const {runner,symbol}=job;

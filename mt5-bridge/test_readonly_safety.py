@@ -59,14 +59,18 @@ class ReadOnlySafetyTests(unittest.TestCase):
             tree = ast.parse(path.read_text(encoding="utf-8"))
             allowed = set()
             if path.name == 'order_exec.py':
-                for owner, names, count in [('LiveEntry', ('open', '_ready'), 2), ('LiveManagement', ('manage',), 1),
+                # Post-fill polling may read pending orders once per iteration, never check or send.
+                for owner, names, count in [('LiveEntry', ('open', '_ready'), 2),
+                                            ('LiveEntry', ('_confirm_fill',), 1),
+                                            ('LiveManagement', ('manage',), 1),
                                             ('LiveLimit', ('inspect', '_prepare', 'execute'), 3)]:
                     methods = [m for cls in tree.body if isinstance(cls, ast.ClassDef) and cls.name == owner
                                for m in cls.body if isinstance(m, ast.FunctionDef) and m.name in names]
                     calls = {n.func for m in methods for n in ast.walk(m) if isinstance(n, ast.Call)
                              and isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name)
                              and n.func.value.id == 'mt' and n.func.attr in ('orders_get', 'order_check', 'order_send')}
-                    self.assertCountEqual([n.attr for n in calls], ['orders_get'] * count + ['order_check', 'order_send'])
+                    writes = [] if names == ('_confirm_fill',) else ['order_check', 'order_send']
+                    self.assertCountEqual([n.attr for n in calls], ['orders_get'] * count + writes)
                     allowed.update(calls)
             for node in ast.walk(tree):
                 if node in allowed:

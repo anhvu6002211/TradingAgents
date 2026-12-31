@@ -28,7 +28,7 @@ test('local check, exact revision, changed file and one-step restore',()=>{
   s.gate=true;assert.ok(act('restore'));assert.equal(u.status().current,initial);assert.equal(act('restore'),false);
 });
 test('invalid config or changes outside static presentation keep the active bundle',()=>{
-  for(const delta of [{minScore:69},{minRewardRisk:1.4},{maxCandidates:4},{historyLimit:0},{other:true}]){
+  for(const delta of [{minScore:59},{minRewardRisk:1.19},{maxCandidates:4},{historyLimit:0},{other:true}]){
     const {s,u,act}=fixture();Object.assign(s.rules,delta);act('check');assert.equal(u.status().message,'invalid');assert.equal(act('apply'),false);
   }
   for (const change of [page.replace('id="estop"','id="changed"'),page.replace('function renderShadow','function other'),page.replace('<style>','<style>@import "other";')]){

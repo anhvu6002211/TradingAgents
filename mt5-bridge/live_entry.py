@@ -23,6 +23,21 @@ def worker_symbols(raw, pin=None):
     raise SystemExit('Not a live Desk worker')
 
 
+def portfolio_worker_symbols(env, mode):
+    from risk_engine import portfolio_mode, portfolio_roster, scanner_portfolio
+    if not portfolio_mode() or mode not in (['--live-plan'], ['--live-manage']):
+        raise SystemExit('Invalid portfolio worker')
+    pin = env.get('DESK_TOP1_WORKER_SYMBOL')
+    if scanner_portfolio():
+        # Full book visibility is needed for risk; execution is still single-symbol.
+        if pin not in portfolio_roster():
+            raise SystemExit('Invalid portfolio target')
+        return (pin,)
+    if pin is not None:
+        raise SystemExit('Unexpected scanner pin')
+    return portfolio_roster()
+
+
 def main():
     env = os.environ
     mode = sys.argv[1:]
@@ -35,12 +50,10 @@ def main():
             or not re.fullmatch(r'Exness-MT5Real[0-9]+', env.get('MT5_SERVER', ''))
             or env.get('MT5_COSTS_CURRENCY') != 'VNC' or env.get('MT5_PASSWORD')):
         raise SystemExit('Not a live Desk worker')
-    roster = worker_symbols(env.get('MT5_ALLOWED_SYMBOLS'), env.get('DESK_TOP1_WORKER_SYMBOL'))
     if env.get('MT5_DESK_PORTFOLIO'):
-        from risk_engine import portfolio_mode, PORTFOLIO_SYMBOLS
-        if not portfolio_mode() or mode not in (['--live-plan'], ['--live-manage']):
-            raise SystemExit('Invalid four-market worker')
-        roster = PORTFOLIO_SYMBOLS
+        roster = portfolio_worker_symbols(env, mode)
+    else:
+        roster = worker_symbols(env.get('MT5_ALLOWED_SYMBOLS'), env.get('DESK_TOP1_WORKER_SYMBOL'))
     args = json.loads(sys.stdin.readline(2048))
     if args.get('symbol') not in roster:
         raise SystemExit('Symbol outside active Desk profile')

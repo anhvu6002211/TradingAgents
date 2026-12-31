@@ -43,7 +43,12 @@ def observe(api, request, now=time.time, wait=time.sleep, clock=time.monotonic):
         except InvalidData:
             continue
 
+    relaxed = request.get('relaxed') is True and request.get('focused') is True
+
     def collect(name):
+        if relaxed and name in ('ETHUSDc', 'XAGUSDc'):
+            failures[name] = dict(symbol=name, reason='OUTSIDE_ROSTER', valid=False)
+            return
         try:
             markets[name] = v3.snapshot(api, name, int(now()))
             # Replace only the historical commission proxy. Bid/ask and spread caps stay intact.
@@ -76,9 +81,9 @@ def observe(api, request, now=time.time, wait=time.sleep, clock=time.monotonic):
             collect(name)  # replace the whole snapshot; never splice old and new bars
     cutoff = int(now())
     primary = FOCUSED_PRIMARY if request.get('focused') is True else v3.FIVE
-    result = dict(v3.rank(markets, cutoff, primary), at=cutoff*1000, quotes=quotes)
+    result = dict(v3.rank(markets, cutoff, primary, relaxed=relaxed), at=cutoff*1000, quotes=quotes)
     try:
-        details = intel.diagnostics(markets, cutoff, failures, result, primary)
+        details = intel.diagnostics(markets, cutoff, failures, result, primary, relaxed=relaxed)
         for d in details:
             name = d['symbol']
             d['retry'] = name in retried

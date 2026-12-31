@@ -1,4 +1,5 @@
 // Local-only position identity. No account data, lot size, P/L or tickets in model prompts.
+import {roster} from './desk-scanner.mjs';
 import {randomUUID} from 'node:crypto';
 import {existsSync, readFileSync, renameSync, writeFileSync} from 'node:fs';
 import {z} from 'zod';
@@ -19,7 +20,7 @@ export function positionJournal(file, symbols) {
   // Separate atomic files: a late confirmation for one symbol cannot overwrite another.
   if (symbols) {
     const journals = new Map(symbols.map(symbol => {
-      if (!/^(EURUSD|GBPUSD|XAUUSD|BTCUSD)c$/.test(symbol)) throw Error('Unexpected portfolio symbol');
+      if (!roster.split(',').includes(symbol) || ['XAGUSDc','ETHUSDc'].includes(symbol)) throw Error('Unexpected portfolio symbol');
       return [symbol,positionJournal(file+'.'+symbol)];
     }));
     function select(symbol) {

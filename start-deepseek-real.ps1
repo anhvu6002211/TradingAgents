@@ -2,10 +2,10 @@
 [CmdletBinding()]
 param([switch]$Live, [decimal]$CostsPerLotVnc, [switch]$LiveLimits, [string[]]$FullModels = @(),
       [switch]$Portfolio, [switch]$ScannerTop1, [decimal]$ScannerCostsPerLotVnc)
-if ($Portfolio -and (-not $Live -or $ScannerTop1 -or $LiveLimits)) { throw 'Portfolio requires the four-market Live profile without broker LIMIT orders.' }
-if ($ScannerTop1 -and (-not $Live -or $env:DESK_SCANNER_SHADOW -eq '0' -or
+if ($Portfolio -and (-not $Live -or $LiveLimits)) { throw 'Portfolio requires the four-market Live profile without broker LIMIT orders.' }
+if ($ScannerTop1 -and (-not $Live -or -not $Portfolio -or $env:DESK_SCANNER_SHADOW -eq '0' -or
     -not $PSBoundParameters.ContainsKey('ScannerCostsPerLotVnc') -or $ScannerCostsPerLotVnc -lt 0)) {
-    throw 'ScannerTop1 requires Live, scanner enabled and verified conservative round-trip fees per lot in VNC for all 25 secondary symbols. Use 0 only if verified.'
+    throw 'ScannerTop1 requires Live, Portfolio, scanner enabled and verified conservative round-trip fees per lot in VNC for all 23 secondary FX pairs. Use 0 only if verified.'
 }
 # Optional filter on ViLao discovery. Omit to show all IDs returned for the configured key.
 if ($FullModels.Count -gt 0 -and -not $Live) { throw 'The historical read-only profile has a fixed model.' }
@@ -106,10 +106,11 @@ if ($Live) {
         $vars['MT5_ESTIMATED_COSTS_PER_LOT_' + $symbol.ToUpperInvariant()] = $CostsPerLotVnc.ToString([Globalization.CultureInfo]::InvariantCulture)
     }
     if ($ScannerTop1) {
+        if ($Portfolio) { $vars['MT5_DESK_PORTFOLIO'] = 'four-top1-v1' }
         $vars['DESK_SCANNER_TOP1'] = '1'
         $vars['MT5_ALLOWED_SYMBOLS'] = 'AUDCADc,AUDCHFc,AUDJPYc,AUDNZDc,AUDUSDc,BTCUSDc,CADJPYc,CHFJPYc,ETHUSDc,EURAUDc,EURCADc,EURCHFc,EURGBPc,EURJPYc,EURNZDc,EURUSDc,GBPAUDc,GBPCADc,GBPCHFc,GBPJPYc,GBPNZDc,GBPUSDc,NZDJPYc,NZDUSDc,USDCADc,USDCHFc,USDJPYc,XAGUSDc,XAUUSDc'
         foreach ($symbol in $vars['MT5_ALLOWED_SYMBOLS'].Split(',')) {
-            if ($symbol -in @('BTCUSDc','XAUUSDc')) { continue }
+            if ($symbol -in @('BTCUSDc','XAUUSDc') -or ($Portfolio -and $symbol -in @('EURUSDc','GBPUSDc'))) { continue }
             $fee = $ScannerCostsPerLotVnc
             if ($symbol -in $symbols -and $fee -lt $CostsPerLotVnc) { $fee = $CostsPerLotVnc }
             $vars['MT5_ESTIMATED_COSTS_PER_LOT_' + $symbol.ToUpperInvariant()] = $fee.ToString([Globalization.CultureInfo]::InvariantCulture)

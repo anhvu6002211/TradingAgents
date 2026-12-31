@@ -1,6 +1,9 @@
-# Zero-commission account profile only. No change to Auto startup or spread checks.
+# MARKET only. Supply verified conservative round-trip ceilings per lot in VNC.
 [CmdletBinding()]
-param([switch]$LiveLimits, [string[]]$FullModels = @())
+param([decimal]$CostsPerLotVnc, [decimal]$ScannerCostsPerLotVnc, [string[]]$FullModels = @())
 $ErrorActionPreference = 'Stop'
-Write-Host 'Desk 8795 REAL | EUR + GBP + XAU + BTC | Top 1 of 25 | Commission 0; spread and AI costs still apply | Auto OFF'
-& (Join-Path $PSScriptRoot 'start-deepseek-real.ps1') -Live -CostsPerLotVnc 0 -ScannerTop1 -ScannerCostsPerLotVnc 0 -LiveLimits:$LiveLimits -FullModels $FullModels
+if (-not $PSBoundParameters.ContainsKey('CostsPerLotVnc') -or -not $PSBoundParameters.ContainsKey('ScannerCostsPerLotVnc')) {
+    throw 'Confirm both primary and secondary fees first. Do not assume zero commission.'
+}
+Write-Host 'Desk 8795 REAL | EUR + GBP + XAU + BTC | Top 1 of 23 FX pairs | 1% per entry, 4% total | Auto OFF'
+& (Join-Path $PSScriptRoot 'start-deepseek-real.ps1') -Live -Portfolio -CostsPerLotVnc $CostsPerLotVnc -ScannerTop1 -ScannerCostsPerLotVnc $ScannerCostsPerLotVnc -FullModels $FullModels

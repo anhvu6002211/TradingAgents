@@ -370,7 +370,7 @@ for(const action of ['check','apply','queue','cancel','restore']) $('update-'+ac
   } finally { clearTimeout(timer); updating=false; renderUpdates(updateInfo); }
 };
 const scanReasons = {
-  PRIMARY:'Mã chính · không xét Top 3', WATCHLIST:'Được theo dõi', DISPLAY_FILTER:'Bộ lọc hiển thị',
+  OUTSIDE_ROSTER:'Ngoài danh mục Top 1', PRIMARY:'Mã chính · không xét Top 3', WATCHLIST:'Được theo dõi', DISPLAY_FILTER:'Bộ lọc hiển thị',
   NO_H4_TREND:'H4 chưa có hướng', H1_STRUCTURE:'Cấu trúc H1 chưa khớp', FRAME_CONFLICT:'H1/M15 xung đột hoặc biến động mạnh',
   M15_MOMENTUM:'Động lượng M15 chưa xác nhận', WAIT_SETUP:'Chưa có mẫu V3', LOW_NET_RR:'R/R sau phí dưới 1,5',
   LOW_SCORE:'Điểm dưới 70', OUTSIDE_TOP_5:'Ngoài Top 5', TOP_3_FULL:'Đủ 3 mã', CORRELATED:'Tương quan cao',
@@ -381,7 +381,9 @@ const scanReasons = {
 };
 function renderIntelligence(s) {
   const diagnostics=Array.isArray(s?.diagnostics) ? s.diagnostics : [];
-  const reason=d=>scanReasons[d.reason] || d.reason;
+  const reason=d=>s?.relaxed && d.reason==='LOW_NET_RR' ? 'R/R sau phí dưới 1,2' :
+    s?.relaxed && d.reason==='LOW_SCORE' ? 'Điểm dưới 60' :
+    s?.relaxed && d.reason==='NO_H4_TREND' ? 'H4 biến động hoặc H1 chưa có cấu trúc' : scanReasons[d.reason] || d.reason;
   const counts=new Map();
   const rows=diagnostics.map(d=>{
     const label=reason(d);
@@ -430,7 +432,9 @@ function renderShadow(s) {
   if (!s) { note.textContent=''; output.textContent=''; return; }
   const focused = s.focused === true;
   const description = $('shadow-description');
-  if (description) description.textContent = focused
+  if (description) description.textContent = s.relaxed
+    ? '4 mã chính cùng HOLD H1 → Top 1 trong 23 cặp FX phụ. H4 đi ngang/chưa rõ: cần cấu trúc H1 và xác nhận M15. Auto có thể gửi MARKET thật sau 8 chuyên gia, kiểm tra rủi ro và SL cấu trúc.'
+    : focused
     ? 'EURUSDc, GBPUSDc, XAUUSDc và BTCUSDc cùng HOLD H1 → tối đa 1 ứng viên trong 25 mã phụ; Auto có thể đặt lệnh nếu đạt kiểm tra rủi ro.'
     : 'Quét mỗi giờ nếu 5 mã đều HOLD. Tối đa 3 ứng viên mới, không đặt lệnh. Các mốc là biến động sau phí giả định (bp), không phải PnL.';
   const messages = {WAIT: focused ? 'Chờ đủ 4 mã chính cùng HOLD ở H1' : 'Chờ đủ 5 mã HOLD cùng giờ', READING:'Đang đọc dữ liệu',
@@ -441,14 +445,14 @@ function renderShadow(s) {
   const readyText = focused ? 'Đủ 4 HOLD · chờ lượt quét' : 'Đủ 5 HOLD · chờ lượt quét';
   note.textContent = (waiting && !waiting.length ? readyText : messages[s.status] || messages.ERROR) +
     (waiting?.length ? ' · ' + waiting.join(' · ') : '') +
-    (Number.isInteger(s.valid) && ['WATCH','HOLD','NO_DATA'].includes(s.status) ? ' · '+s.valid+'/29 mã qua kiểm tra' : '') +
+    (Number.isInteger(s.valid) && ['WATCH','HOLD','NO_DATA'].includes(s.status) ? ' · '+s.valid+(s.relaxed?'/27':'/29')+' mã qua kiểm tra' : '') +
     (s.status === 'WAIT' && Number.isInteger(s.attemptCount) ? ' · Số lượt quét đã lưu: '+s.attemptCount : '') +
     (s.status === 'WAIT' && s.lastAttempt && Number.isFinite(s.lastAttempt.at) && ['WATCH','HOLD','FAILED','NO_DATA'].includes(s.lastAttempt.status)
       ? ' · Lần gần nhất: '+new Date(s.lastAttempt.at).toLocaleString('vi-VN')+' · '+messages[s.lastAttempt.status] : '');
   const f = s.funnel;
   if (f && ['HOLD','WATCH','NO_DATA'].includes(s.status)) {
     note.textContent += focused
-      ? ' · Ngoài 4 mã chính: hợp lệ ' + f.extras + '/25 → đạt mẫu V3 và R/R ' + f.setup +
+      ? ' · Ngoài 4 mã chính: hợp lệ ' + f.extras + (s.relaxed?'/23':'/25') + ' → đạt mẫu V3 và R/R ' + f.setup +
         ' → đạt điểm ' + f.score + ' → danh sách rút gọn ' + f.shortlist + ' → hiển thị ' + f.shown
       : ' · Ngoài 5 mã chính: hợp lệ ' + f.extras + '/24 → đạt mẫu V3 và R/R ' + f.setup +
         ' → đạt điểm ' + f.score + ' → danh sách rút gọn ' + f.shortlist + ' → hiển thị ' + f.shown;
@@ -585,7 +589,7 @@ async function poll() {
     state.session = s.liveSession;
     state.scannerDemo = !!state.session && s.scannerDemo === true;
     $('shadow-title').textContent = state.scannerDemo ? 'Scanner V3 · Top 1 → Main + 8 · DEMO'
-      : (state.session && s.shadow?.focused === true ? 'Market Scanner V3 · Top 1 → 8 chuyên gia · LIVE' : 'Market Scanner V3 · Chỉ theo dõi');
+      : (state.session && s.shadow?.focused === true ? 'Market Scanner · Top 1 → 8 chuyên gia · LIVE' : 'Market Scanner V3 · Chỉ theo dõi');
     renderCapital(state.session ? s.capital : null);
     renderShadow(state.session ? s.shadow : null);
     state.auto = s.autoTrade === true; state.tradingEnabled = s.tradingEnabled === true;

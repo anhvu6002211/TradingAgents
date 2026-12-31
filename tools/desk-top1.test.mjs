@@ -21,23 +21,28 @@ test('private worker receives only one exact approved symbol',()=>{
   assert.throws(()=>pinWorker(env,'EURUSDc','1'));
   assert.throws(()=>pinWorker({MT5_ALLOWED_SYMBOLS:roster},'OTHER','1'));
 });
-for(const mode of ['BUY','SELL','LIMIT','no-limit','over','exposed','seven','off','revoked'])
+for(const mode of ['BUY','SELL','LIMIT','no-limit','over','exposed','seven','off','revoked','portfolio','veto','lower-max','duplicate'])
   test(`Top 1 through Desk runner and simulated ports: ${mode}`,async()=>{
     const symbol='AUDJPYc',sell=mode==='SELL',limit=['LIMIT','no-limit'].includes(mode);
     const p={...ready(symbol,sell?'SELL':'BUY',10,sell?11:9),take_profit:[sell?8:12],order_type:limit?'LIMIT':'MARKET'};
-    let armed=false, calls=0;
+    const portfolio=['portfolio','veto','lower-max','duplicate'].includes(mode);
+    let armed=false, calls=0, sizes=0;
     const sent=[],controller={version:0,canAutoEntry:()=>armed,setEmergencyStop(){armed=false;}};
     const mt5={async callTool(name,args){
       if(name==='mt5_poll_state') return {symbols:{[symbol]:{ok:true,h1_valid:true,h1_stale:false,tick_fresh:true,tick_time_utc:close,
         problems:[],last_closed_h1_open_utc:new Date(at-3600000).toISOString(),fee_check:{status:'OK',unit_confirmed:true}}}};
       if(name==='mt5_get_market_context') return contextFixture(args.symbol,at);
       if(name==='mt5_get_market_snapshot') return snapshotFixture(args.symbol,at);
-      if(name==='mt5_get_open_positions') return {positions:mode==='exposed'?[{}]:[],count:mode==='exposed'?1:0,unknown_risk_count:0,account_currency:'VNC'};
+      if(name==='mt5_get_open_positions') {
+        const positions=mode==='exposed'?[{}]:mode==='duplicate'?[{symbol,risk_known:true,stop_loss:9,risk_to_stop_account_currency:1}]:[];
+        return {positions,count:positions.length,unknown_risk_count:0,total_known_risk:positions.length,account_currency:'VNC'};
+      }
       if(name==='mt5_calculate_position_size') {
         const risk=mode==='over'?11:10;
-        return {...sized(args,at),account_currency:'VNC',equity:1000,balance:1200,existing_known_risk:0,positions_with_unknown_risk:0,
-          config:{costs_currency:'VNC',per_trade_risk_pct:0.01,max_total_risk_pct:0.01},
-          sizing:{approved:true,volume:0.1,estimated_risk:risk,combined_risk:risk,existing_risk:0,allowed_risk:10}};
+        const volume=++sizes>=3 && mode==='lower-max' ? 0.09 : 0.1;
+        return {...sized(args,at),volume,account_currency:'VNC',equity:1000,balance:1200,existing_known_risk:0,positions_with_unknown_risk:0,
+          config:{costs_currency:'VNC',per_trade_risk_pct:0.01,max_total_risk_pct:portfolio?0.04:0.01},
+          sizing:{approved:true,volume,estimated_risk:risk,combined_risk:risk,existing_risk:0,allowed_risk:10}};
       }
       throw Error('unexpected tool');
     }};
@@ -47,18 +52,21 @@ for(const mode of ['BUY','SELL','LIMIT','no-limit','over','exposed','seven','off
       sent.push([kind,order.symbol,order.side]);return 'CONFIRMED';
     };
     const top=topOne({controller,markets:primary,available:()=>true,now:()=>at,submit:port('MARKET'),
-      submitLimit:mode==='no-limit'?undefined:port('LIMIT'),create:({symbols,submit,submitLimit})=>createLiveAutoDesk({
-        symbols,mt5,now:()=>at,verifiedAnalysisClock:true,gate:{syncToH1:true},limitOrders:true,emit:()=>{},
+      submitLimit:mode==='no-limit'||portfolio?undefined:port('LIMIT'),create:({symbols,submit,submitLimit})=>createLiveAutoDesk({
+        symbols,mt5,portfolio,portfolioSymbols:portfolio?[...primaryPair,symbol]:undefined,now:()=>at,verifiedAnalysisClock:true,gate:{syncToH1:true},limitOrders:true,emit:()=>{},
         budget:new AiBudgetGuard({maxRunsPerDay:Infinity,maxTokensPerDay:Infinity}),
         async analyze(prompt,signal,progress,tools){
           calls++;
           await tools.callTool('mt5_calculate_position_size',sizeArgs(p),signal,riskRun,p.proposal_id);
-          return {...reportsFor(p),agents:mode==='seven'?FOREX_AGENT_NAMES.slice(1):FOREX_AGENT_NAMES,status:'completed',
+          const reports=reportsFor(p);
+          if(mode==='veto') reports.challenger.report=reports.challenger.report.replace('APPROVED','REJECTED');
+          return {...reports,agents:mode==='seven'?FOREX_AGENT_NAMES.slice(1):FOREX_AGENT_NAMES,status:'completed',
             usage:{inputTokens:2,outputTokens:1},answer:`FINAL_DECISION: ${JSON.stringify(p)}`};
         }},controller,()=>{},submit,submitLimit)});
     armed=mode!=='off';top.onTop({symbol,side:sell?-1:1,at});await top.idle();
     assert.equal(calls,1,top.status());
-    assert.deepEqual(sent,['BUY','SELL','LIMIT'].includes(mode)?[[p.order_type,symbol,p.decision.toLowerCase()]]:[],top.status());
+    if(mode==='portfolio')assert.ok(sizes>=3,'precheck, sizing, recheck');
+    assert.deepEqual(sent,['BUY','SELL','LIMIT','portfolio'].includes(mode)?[[p.order_type,symbol,p.decision.toLowerCase()]]:[],top.status());
   });
 test('requires 4 current complete HOLDs, not stale, partial, conditional, blocked or active',()=>{
   assert.deepEqual(primaryPair,['EURUSDc','GBPUSDc','XAUUSDc','BTCUSDc']);
@@ -106,5 +114,23 @@ test('mock winner only; stale HOLD, permission change, Auto OFF and opposite sid
         }}})});
     top.onTop({...candidate,at});await top.idle();top.onTop({...candidate,at});await top.idle();
     assert.equal(calls,1);assert.equal(sent,mode==='ok'?1:0,mode);
+  }
+});
+
+test('relaxed live profile keeps a single target pin and filters the exact thresholds',async t=>{
+  const env={MT5_ALLOWED_SYMBOLS:roster,MT5_DESK_PORTFOLIO:'four-top1-v1'};
+  pinWorker(env,'AUDUSDc','1');
+  assert.equal(env.MT5_ALLOWED_SYMBOLS,roster);
+  assert.equal(env.DESK_TOP1_WORKER_SYMBOL,'AUDUSDc');
+  const dir=mkdtempSync(join(tmpdir(),'scanner-profile-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  for(const [relaxed,score,rr,symbol,expected] of [[true,60,1.2,'AUDUSDc',1],[false,60,1.2,'AUDUSDc',0],
+    [true,59,1.2,'AUDUSDc',0],[true,60,1.1999,'AUDUSDc',0],[true,80,2,'XAGUSDc',0],[true,80,2,'ETHUSDc',0]]){
+    const picked=[];
+    const scan=shadowScanner({file:join(dir,[relaxed,score,rr,symbol].join('-')),focused:true,relaxed,
+      now:()=>at,markets:primary,allowed:()=>true,onTop:x=>picked.push(x),read:async request=>{
+        assert.equal(!!request.relaxed,relaxed);
+        return {valid:27,at,quotes:{},rows:[{...candidate,symbol,score,rr}]};
+      }});
+    await scan.poll();await scan.poll();assert.equal(picked.length,expected);
   }
 });

@@ -25,7 +25,7 @@ from threading import Lock
 from functools import wraps
 
 from bridge_service import Mt5Service
-from risk_engine import portfolio_available, portfolio_mode, PORTFOLIO_SYMBOLS
+from risk_engine import portfolio_available, portfolio_mode, portfolio_roster, PORTFOLIO_SYMBOLS
 from dataclasses import dataclass
 from typing import Any
 
@@ -239,6 +239,13 @@ class LiveEntry:
                 or not 0 < config['max_total_risk_pct'] <= (0.04 if portfolio else 0.01)
                 or abs(price - entry_price) > config['max_entry_deviation_points'] * info.point):
             raise OrderRejectedError("risk")
+        secondary = portfolio and symbol not in PORTFOLIO_SYMBOLS
+        if secondary:
+            from scanner_preflight import check_scanner_entry, ScannerRejected
+            try:
+                check_scanner_entry(snapshot, info, symbol, side, stop_loss, risk, self.service.clock())
+            except ScannerRejected as exc:
+                raise OrderRejectedError(str(exc)) from exc
         sizing = risk['sizing']
         # Prefer all-or-nothing. Select the broker-supported policy before submission, never retry a send.
         if info.filling_mode & 1:
@@ -279,6 +286,12 @@ class LiveEntry:
         elif (not positive(account.balance) or not positive(account.equity) or not positive(sizing['combined_risk'])
                 or not sizing['combined_risk'] <= sizing['allowed_risk'] <= min(account.equity, account.balance) * 0.01):
             raise OrderRejectedError("risk_changed")
+        if secondary:
+            try:
+                check_scanner_entry(snapshot, mt.symbol_info(symbol), symbol, side, stop_loss,
+                                    fresh, self.service.clock())
+            except ScannerRejected as exc:
+                raise OrderRejectedError(str(exc)) from exc
         tick = self.service.tick(symbol)
         if (tick['fresh'] is not True or tick['ask' if buy else 'bid'] != price
                 or tick['spread_points'] > risk['tick']['spread_points']
@@ -448,7 +461,7 @@ class LiveManagement:
             rows = mt.positions_get()
             if not self.guard._portfolio() or rows is None:
                 return rows
-            if symbol not in PORTFOLIO_SYMBOLS or any(
+            if symbol not in portfolio_roster() or any(
                     p.symbol != symbol and (p.ticket == ticket or p.identifier == identifier) for p in rows):
                 raise OrderRejectedError('unexpected_identity')
             return tuple(p for p in rows if p.symbol == symbol)

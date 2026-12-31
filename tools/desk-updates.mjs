@@ -3,12 +3,13 @@ import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync } from 'node:fs';
 import { Script } from 'node:vm';
 
-const defaults = Object.freeze({minScore:70, minRewardRisk:1.5, maxCandidates:3, historyLimit:10});
+export const scannerFloor = Object.freeze({minScore:60, minRewardRisk:1.2});
+const defaults = Object.freeze({...scannerFloor, maxCandidates:3, historyLimit:10});
 function settings(value) {
   if (!value || Object.keys(value).sort().join() !== Object.keys(defaults).sort().join()) throw Error('settings');
   const {minScore, minRewardRisk, maxCandidates, historyLimit} = value;
-  if (!Number.isInteger(minScore) || minScore < 70 || minScore > 100 ||
-      !Number.isFinite(minRewardRisk) || minRewardRisk < 1.5 || minRewardRisk > 100 ||
+  if (!Number.isInteger(minScore) || minScore < scannerFloor.minScore || minScore > 100 ||
+      !Number.isFinite(minRewardRisk) || minRewardRisk < scannerFloor.minRewardRisk || minRewardRisk > 100 ||
       !Number.isInteger(maxCandidates) || maxCandidates < 1 || maxCandidates > 3 ||
       !Number.isInteger(historyLimit) || historyLimit < 1 || historyLimit > 30) throw Error('range');
   return Object.freeze({minScore,minRewardRisk,maxCandidates,historyLimit});

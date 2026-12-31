@@ -20,7 +20,7 @@ const tests = [
   'forex-safety','forex-signal-guards','forex-signal-quality','forex-contract','forex-desk-review',
   'desk-hold','desk-limit-replay','forex-opportunity-unit','forex-opportunity','forex-m15-trigger-snapshot','forex-conditional-force','forex-final-quote-clock','forex-final-sizing-clock','forex-presend-recheck','deepseek-final-decision','desk-full-model',
   'forex-data-recovery','deepseek-management','deepseek-profile','forex-backtest','forex-learning',
-  'forex-strategy','desk-scanner','forex-diagnostics','forex-web-health','desk-scanner-demo','desk-release','desk-updates',
+  'forex-strategy','desk-scanner','desk-top1','desk-portfolio','desk-coins','forex-diagnostics','forex-web-health','desk-scanner-demo','desk-release','desk-updates',
 ].map(name => `tools/${name}.test.mjs`);
 run(['--import','./tools/desk-offline-imports.mjs','--test','--test-reporter=spec',...tests],
   {...process.env, DESK_OFFLINE_BUILD:build});

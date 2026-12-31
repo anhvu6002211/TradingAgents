@@ -3,6 +3,7 @@ import {execFile} from 'node:child_process';
 import {readFileSync, renameSync, writeFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {tradingSymbols} from './deepseek-profile.mjs';
+import {scannerFloor} from './desk-updates.mjs';
 import {observations, observationsView} from './desk-intelligence.mjs';
 
 export const roster = 'AUDCADc,AUDCHFc,AUDJPYc,AUDNZDc,AUDUSDc,BTCUSDc,CADJPYc,CHFJPYc,ETHUSDc,EURAUDc,EURCADc,EURCHFc,EURGBPc,EURJPYc,EURNZDc,EURUSDc,GBPAUDc,GBPCADc,GBPCHFc,GBPJPYc,GBPNZDc,GBPUSDc,NZDJPYc,NZDUSDc,USDCADc,USDCHFc,USDJPYc,XAGUSDc,XAUUSDc';
@@ -47,7 +48,8 @@ export function holdKey(rows) {
 export function pinWorker(env,symbol,mode=process.env.DESK_SCANNER_TOP1) {
   if (mode!=='1') return;
   if (env.MT5_ALLOWED_SYMBOLS!==roster || !roster.split(',').includes(symbol)) throw Error('Invalid worker pin');
-  env.MT5_ALLOWED_SYMBOLS=symbol;
+  // Portfolio workers must read and stress all open symbols, but can act only on the pin.
+  if (env.MT5_DESK_PORTFOLIO!=='four-top1-v1') env.MT5_ALLOWED_SYMBOLS=symbol;
   env.DESK_TOP1_WORKER_SYMBOL=symbol;
 }
 export function readerEnv(env) {
@@ -74,11 +76,13 @@ function observe(request, signal, detailed=false, recovery=false) {
   });
 }
 
-function validRows(rows,extras,zeroCommission=false) {
+function validRows(rows,extras,zeroCommission=false,relaxed=false) {
+  const floor=relaxed ? scannerFloor : {minScore:70,minRewardRisk:1.5};
   return Array.isArray(rows) && rows.length<=3 && new Set(rows.map(r=>r.symbol)).size===rows.length &&
-    rows.every(r=>extras.has(r.symbol) && [1,-1].includes(r.side) && positive(r.entry) &&
+    rows.every(r=>extras.has(r.symbol) && (!relaxed || !['ETHUSDc','XAGUSDc'].includes(r.symbol)) &&
+      [1,-1].includes(r.side) && positive(r.entry) &&
       (zeroCommission ? r.fee===0 : positive(r.fee)) &&
-      Number.isInteger(r.score) && r.score>=70 && r.score<=100 && Number.isFinite(r.rr) && r.rr>=1.5);
+      Number.isInteger(r.score) && r.score>=floor.minScore && r.score<=100 && Number.isFinite(r.rr) && r.rr>=floor.minRewardRisk);
 }
 
 // Counts only. An absent/old/invalid breakdown must never affect V3 selection or journal loading.
@@ -91,7 +95,8 @@ function funnel(raw, valid, shown,extras) {
   return {extras:available, setup, score, shortlist, shown};
 }
 
-export function shadowScanner({file,allowed,markets,now=Date.now,read=observe,settings,onTop,intelligence=false,recovery=false,focused=false,revision=()=>0,zeroCommission=false}) {
+export function shadowScanner({file,allowed,markets,now=Date.now,read=observe,settings,onTop,intelligence=false,recovery=false,focused=false,revision=()=>0,zeroCommission=false,relaxed=false}) {
+  if (relaxed && !focused) throw Error('Relaxed scan requires four primaries');
   const noFee=focused===true && zeroCommission===true;
   const primary=focused?primaryPair:tradingSymbols;
   const extras=new Set(roster.split(',').filter(s=>!primary.includes(s)));
@@ -105,7 +110,7 @@ export function shadowScanner({file,allowed,markets,now=Date.now,read=observe,se
   try {
     const saved=JSON.parse(readFileSync(file,'utf8'));
     if (!Array.isArray(saved) || saved.length>720 || !saved.every((r,i)=>Number.isSafeInteger(r.at) &&
-        (!i || hour(r.at)>hour(saved[i-1].at)) && validRows(r.rows,extras,focused && r.zeroCommission===true) && r.rows.every(row=>
+        (!i || hour(r.at)>hour(saved[i-1].at)) && validRows(r.rows,extras,focused && r.zeroCommission===true,relaxed) && r.rows.every(row=>
           row.outcomes && horizons.every(h=>row.outcomes[h]==null || Number.isFinite(row.outcomes[h]))))) throw Error('journal');
     if (detailed) for (const run of saved) {
       run.diagnostics=observations(run.diagnostics,names,extras,run);
@@ -158,13 +163,14 @@ export function shadowScanner({file,allowed,markets,now=Date.now,read=observe,se
         if (broken) return;
       }
       busy=new AbortController();
-      const result=await read({scan,quotes:[...due],...(focused?{focused:true}:{}),...(noFee?{zeroCommission:true}:{})},busy.signal,detailed,focused || (detailed && recovery===true));
+      const result=await read({scan,quotes:[...due],...(focused?{focused:true}:{}),...(noFee?{zeroCommission:true}:{}),
+        ...(relaxed?{relaxed:true}:{})},busy.signal,detailed,focused || (detailed && recovery===true));
       const end=now();
       if (!enabled() || busy.signal.aborted || end<start || end-start>30000 ||
           !Number.isSafeInteger(result.at) || result.at<start-1000 || result.at>end || !result.quotes) return;
       const changed=settle(end,result.quotes);
       if (scan && hour(start)===hour(end) && ready(markets(),end) &&
-          (!focused || (version===revision() && key===holdKey(markets()))) && validRows(result.rows,extras,noFee) &&
+          (!focused || (version===revision() && key===holdKey(markets()))) && validRows(result.rows,extras,noFee,relaxed) &&
           Number.isInteger(result.valid) && result.valid>=result.rows.length && result.valid<=29) {
         // Presentation policy can only narrow an already validated V3 shortlist.
         const filtered=rules ? result.rows.filter(r=>r.score>=rules.minScore && r.rr>=rules.minRewardRisk)
@@ -173,13 +179,14 @@ export function shadowScanner({file,allowed,markets,now=Date.now,read=observe,se
         const rows=selected.map(({symbol,side,score,rr,entry,fee})=>({symbol,side,score,rr,entry,fee,outcomes:{}}));
         const counts = result.funnel?.shortlist === result.rows.length && funnel(result.funnel,result.valid,rows.length,extras);
         const run={at:Math.max(start,result.at),valid:result.valid,rows,status:rows.length?'WATCH':result.valid?'HOLD':'NO_DATA',
+          ...(relaxed ? {relaxed:true} : {}),
           ...(noFee ? {zeroCommission:true} : {}), ...(counts ? {funnel:counts} : {})};
         if (detailed) run.diagnostics=observations(result.diagnostics,names,extras,run,result.rows);
         runs[runs.length-1]=run;
       }
       if (changed || scan) save();
       // Only a freshly validated result, never journal replay or a 1/4/8h update.
-      // The callback receives a research target only, never prices, volume or permission.
+      // No quote, lot, authority or order is copied from the scanner.
       const fresh = scan && runs.at(-1);
       if (onTop && fresh?.status === 'WATCH' && enabled() && !busy.signal.aborted) {
         const {symbol,side}=fresh.rows[0];

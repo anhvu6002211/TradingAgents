@@ -272,6 +272,8 @@ export type DeskDeps = {
   /** V3.3: session-only observations; never an execution permission. */
   trackOpportunities?: (symbol: string) => boolean;
   portfolio?: boolean;
+  /** Pinned by the launcher; never inferred from a proposal. */
+  portfolioSymbols?: readonly string[];
   /** Symbols that may be analyzed but must never reach an execution port. */
   watchOnly?: readonly string[];
   /** Continuous feeds can wait up to three minutes for a fresh poll, still one retry. */
