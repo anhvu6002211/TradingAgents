@@ -44,18 +44,21 @@ class LiveEntryTests(unittest.TestCase):
 
         # Fake order_send that can expose the resulting position as a visible fill.
         self.visible = True
+        self.fill_mutation = {}
         original_send = self.fake.order_send
 
         def send(request):
             result = original_send(request)
             if (self.visible and result is not None
                     and result.retcode == self.fake.TRADE_RETCODE_DONE):
-                self.fake.positions.append(NS(
+                row = dict(
                     ticket=result.order, identifier=result.order, symbol=request["symbol"],
                     type=request["type"], volume=request["volume"], price_open=request["price"],
                     price_current=request["price"], sl=request["sl"], tp=request["tp"],
                     profit=0.0, swap=0.0, magic=request["magic"],
-                ))
+                )
+                row.update(self.fill_mutation)
+                self.fake.positions.append(NS(**row))
             return result
 
         self.fake.order_send = send
@@ -182,13 +185,80 @@ class LiveEntryTests(unittest.TestCase):
 
     def test_uncertain_result_is_never_retried(self):
         self.visible = False  # order_send reports DONE, but no position is visible
-        with self.assertRaises(OrderRejectedError):
+        self.entry.confirm_timeout_s = 0.05
+        with self.assertRaises(OrderRejectedError) as ctx:
             self.entry.open(**self.params)
+        self.assertEqual(str(ctx.exception), 'unconfirmed:no_position')
         self.assertEqual(len(self.fake.sent), 1)
         self.assertTrue(self.entry.attempted)
         with self.assertRaises(OrderRejectedError):
             self.entry.open(**self.params)
         self.assertEqual(len(self.fake.sent), 1)
+
+    def test_broker_normalized_fill_is_confirmed(self):
+        # GBP cases 31/12: correctly filled, then locked LIVE_UNCERTAIN.
+        # SL/TP normalized by one tick, small adverse fill slip, and a
+        # position identifier different from the order ticket must confirm.
+        point = self.fake.symbols["EURUSD"].point
+        self.fill_mutation = {
+            "ticket": 203963946, "identifier": 203963946,
+            "sl": self.params["stop_loss"] - point,
+            "tp": self.params["take_profit"] + point,
+            "price_open": self.params["entry_price"] + 3 * point,
+        }
+        deal = self.entry.open(**self.params)
+        self.assertEqual(deal, 12345)
+        self.assertEqual(self.entry.fill["ticket"], 203963946)
+        self.assertEqual(self.entry.fill["sl"], self.fill_mutation["sl"])
+        self.assertEqual(self.entry.fill["tp"], self.fill_mutation["tp"])
+        self.assertEqual(self.entry.fill["volume"], 0.1)
+
+    def test_delayed_position_visibility_is_polled(self):
+        self.visible = False
+        self.entry.confirm_timeout_s = 2.0
+        self.entry.confirm_poll_s = 0.01
+        original_get = self.fake.positions_get
+        reads = {"after_send": 0}
+
+        def positions_get(*args, **kwargs):
+            rows = original_get(*args, **kwargs)
+            if self.fake.sent and not self.fake.positions:
+                reads["after_send"] += 1
+                if reads["after_send"] >= 3:
+                    request = self.fake.sent[0]
+                    self.fake.positions.append(NS(
+                        ticket=777, identifier=777, symbol=request["symbol"],
+                        type=request["type"], volume=request["volume"],
+                        price_open=request["price"], price_current=request["price"],
+                        sl=request["sl"], tp=request["tp"], profit=0.0, swap=0.0,
+                        magic=request["magic"]))
+                    return tuple(self.fake.positions)
+            return rows
+
+        self.fake.positions_get = positions_get
+        self.assertEqual(self.entry.open(**self.params), 12345)
+        self.assertGreaterEqual(reads["after_send"], 3)
+        self.assertEqual(len(self.fake.sent), 1)
+
+    def test_wrong_symbol_or_excess_volume_still_locks_with_reason(self):
+        for mutation, reason in (
+            ({"symbol": "GBPUSD"}, 'unconfirmed:symbol_mismatch'),
+            ({"volume": 0.11}, 'unconfirmed:volume_above_approved'),
+            ({"volume": 0.09}, 'unconfirmed:volume_mismatch'),
+            ({"sl": self.params["stop_loss"] - 0.0010}, 'unconfirmed:sl_mismatch'),
+            ({"magic": 0}, 'unconfirmed:magic_mismatch'),
+        ):
+            with self.subTest(reason=reason):
+                self.fake.positions.clear()
+                self.fake.sent.clear()
+                self.fill_mutation = mutation
+                entry = LiveEntry(self.fake, self.service, self.pin, self.authorize)
+                entry.confirm_timeout_s = 0.05
+                with self.assertRaises(OrderRejectedError) as ctx:
+                    entry.open(**self.params)
+                self.assertEqual(str(ctx.exception), reason)
+                self.assertTrue(entry.attempted)
+                self.assertEqual(len(self.fake.sent), 1)
 
     def test_rejected_retcode_is_not_retried(self):
         self.fake.result = FakeResult(self.fake.TRADE_RETCODE_REQUOTE)

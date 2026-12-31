@@ -76,7 +76,9 @@ def main():
                 print('CONFIRMED', deal, flush=True)
     except Exception as error:
         if worker.attempted:
-            print('UNCERTAIN', flush=True)
+            detail = str(error)
+            suffix = detail.removeprefix('unconfirmed:') if detail.startswith('unconfirmed:') else ''
+            print('UNCERTAIN' + (f' {suffix}' if re.fullmatch(r'[a-z0-9_]+', suffix) else ''), flush=True)
         else:
             reason = str(error) if isinstance(error, (OrderRejectedError, TradingDisabledError)) else 'preflight'
             print('REFUSED', reason, flush=True)

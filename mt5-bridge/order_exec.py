@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import math
+import time
 from decimal import Decimal
 from threading import Lock
 from functools import wraps
@@ -100,6 +101,10 @@ class LiveEntry:
     # Fixed by the worker class, never by order fields, the model or the environment.
     _trade_mode = 2
     _account_type = 'real'
+    # Post-fill visibility poll. The broker write already happened; this only
+    # waits for the resulting position to become readable, never resends.
+    confirm_timeout_s = 5.0
+    confirm_poll_s = 0.1
 
     def __init__(self, module, service, pin, authorize):
         self.module = module
@@ -107,6 +112,7 @@ class LiveEntry:
         self.pin = pin
         self.authorize = authorize
         self.attempted = False
+        self.fill = None
 
     def _portfolio(self):
         return self._trade_mode == 2 and portfolio_mode()
@@ -133,6 +139,73 @@ class LiveEntry:
         if mt.orders_get() != () or (not managing and not self._portfolio() and mt.positions_get() != ()):
             raise OrderRejectedError("exposure")
         return account
+
+    def _confirm_fill(self, *, symbol, buy, price, volume, stop_loss, broker_tp,
+                      info, max_deviation_points, portfolio, book):
+        """Verify the one new position the broker just filled.
+
+        Broker-normalized SL/TP may differ from the request by a tick and the
+        fill price may slip within the configured entry deviation; exact
+        float equality locked the desk on correctly filled orders. Anything
+        outside those tolerances, a wrong symbol, or volume above the
+        approved lot still fails closed with a specific reason code.
+        """
+        mt = self.module
+        point = float(info.point) if positive(getattr(info, 'point', None)) else 0.0
+        step = float(info.volume_step) if positive(getattr(info, 'volume_step', None)) else 0.0
+        sign = 1 if buy else -1
+        deadline = time.monotonic() + max(0.0, self.confirm_timeout_s)
+        reason = 'no_position'
+        while True:
+            positions = mt.positions_get()
+            orders = mt.orders_get()
+            if positions is None:
+                reason = 'positions_unreadable'
+            elif orders is None:
+                reason = 'orders_unreadable'
+            elif orders != ():
+                reason = 'pending_orders'
+            else:
+                blocked = False
+                if portfolio:
+                    others = sorted((p.symbol, p.ticket, p.identifier, p.type, p.volume, p.sl, p.tp, p.price_open)
+                                    for p in positions if p.symbol != symbol)
+                    if others != book:
+                        reason = 'other_positions_changed'
+                        blocked = True
+                    else:
+                        positions = [p for p in positions if p.symbol == symbol]
+                if not blocked:
+                    if not positions:
+                        reason = 'no_position'
+                    elif len(positions) != 1:
+                        reason = 'multiple_positions'
+                    else:
+                        p = positions[0]
+                        if p.magic != DESK_MAGIC:
+                            reason = 'magic_mismatch'
+                        elif p.symbol != symbol:
+                            reason = 'symbol_mismatch'
+                        elif p.type != (mt.ORDER_TYPE_BUY if buy else mt.ORDER_TYPE_SELL):
+                            reason = 'type_mismatch'
+                        elif not positive(p.volume) or p.volume > volume + step / 2 + 1e-9:
+                            reason = 'volume_above_approved'
+                        elif abs(p.volume - volume) > step / 2 + 1e-9:
+                            reason = 'volume_mismatch'
+                        elif not positive(p.sl) or abs(p.sl - stop_loss) > point + 1e-12 \
+                                or sign * (p.price_open - p.sl) <= 0:
+                            reason = 'sl_mismatch'
+                        elif abs(p.tp - broker_tp) > point + 1e-12 \
+                                or (broker_tp > 0 and sign * (p.tp - p.price_open) <= 0):
+                            reason = 'tp_mismatch'
+                        elif not positive(p.price_open) \
+                                or abs(p.price_open - price) > max_deviation_points * point + 1e-12:
+                            reason = 'fill_price_deviation'
+                        else:
+                            return p
+            if time.monotonic() >= deadline:
+                raise OrderRejectedError(f'unconfirmed:{reason}')
+            time.sleep(min(self.confirm_poll_s, max(0.0, deadline - time.monotonic())))
 
     def open(self, *, symbol, side, entry_price, volume, stop_loss, take_profit, expires_ms, no_fixed_tp=False):
         if (self.attempted or side not in ('buy', 'sell') or type(no_fixed_tp) is not bool
@@ -217,23 +290,16 @@ class LiveEntry:
             self._ready(expires_ms)  # Last DEMO identity/exposure check after the tick read.
         self.attempted = True
         result = mt.order_send(request)
-        if not result or result.retcode != mt.TRADE_RETCODE_DONE or not result.deal or not result.order:
-            raise OrderRejectedError("unconfirmed")
-        positions = mt.positions_get()
-        if portfolio and positions:
-            others = sorted((p.symbol, p.ticket, p.identifier, p.type, p.volume, p.sl, p.tp, p.price_open)
-                            for p in positions if p.symbol != symbol)
-            if others != book:
-                raise OrderRejectedError('unconfirmed')
-            positions = [p for p in positions if p.symbol == symbol]
-        if not positions or len(positions) != 1 or mt.orders_get() != ():
-            raise OrderRejectedError("unconfirmed")
-        p = positions[0]
-        if (p.magic != DESK_MAGIC or p.symbol != symbol or p.type != request['type'] or p.volume != volume
-                or p.sl != stop_loss or p.tp != broker_tp or p.identifier != result.order
-                or (p.price_open > price if buy else p.price_open < price)):
-            raise OrderRejectedError("unconfirmed")
-        self.fill = dict(ticket=int(p.ticket), identifier=int(p.identifier), price=float(p.price_open))
+        done = (mt.TRADE_RETCODE_DONE, getattr(mt, 'TRADE_RETCODE_DONE_PARTIAL', mt.TRADE_RETCODE_DONE))
+        if not result or result.retcode not in done or not result.deal or not result.order:
+            retcode = getattr(result, 'retcode', 'none')
+            raise OrderRejectedError(f'unconfirmed:retcode_{retcode}')
+        p = self._confirm_fill(symbol=symbol, buy=buy, price=price, volume=volume,
+                               stop_loss=stop_loss, broker_tp=broker_tp, info=info,
+                               max_deviation_points=config['max_entry_deviation_points'],
+                               portfolio=portfolio, book=book)
+        self.fill = dict(ticket=int(p.ticket), identifier=int(p.identifier), price=float(p.price_open),
+                         volume=float(p.volume), sl=float(p.sl), tp=float(p.tp))
         return int(result.deal)
 
 

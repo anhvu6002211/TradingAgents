@@ -213,6 +213,10 @@ export function livePort(lock, report, launch = spawn, journal) {
           report(line);
           if (committed) unlinkSync(lock);
           return 'REFUSED';
+        } else if (/^UNCERTAIN( [a-z0-9_]+)?$/.test(line)) {
+          // Specific post-fill reason for the audit log; the lock stays.
+          report(line);
+          break;
         } else if (committed && journal && (managing ? line === `MANAGED ${order.ticket}` : line.startsWith('FILLED '))) {
           journal.confirm(order, managing ? null : JSON.parse(line.slice(7)), plan);
           report(managing ? `MANAGED ${order.action}` : 'CONFIRMED');

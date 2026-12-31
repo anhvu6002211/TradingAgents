@@ -41,9 +41,13 @@ export function positionJournal(file, symbols) {
   }
   return {read,confirm(order,fill,plan) {
     if (fill) {
+      // Store broker-actual volume/SL/TP: management matches rows exactly,
+      // and broker normalization may differ from the request by a tick.
       save({ticket:fill.ticket,identifier:fill.identifier,deal:fill.deal,open_price:fill.price,
-        symbol:order.symbol,side:order.side,initial_sl:order.stop_loss,initial_volume:order.volume,
-        sl:order.stop_loss,tp:order.take_profit,volume:order.volume,entry:order.entry_price,
+        symbol:order.symbol,side:order.side,initial_sl:fill.sl ?? order.stop_loss,
+        initial_volume:fill.volume ?? order.volume,
+        sl:fill.sl ?? order.stop_loss,tp:fill.tp ? fill.tp : order.take_profit,
+        volume:fill.volume ?? order.volume,entry:order.entry_price,
         targets:plan.targets,trigger:plan.trigger});
       return;
     }
