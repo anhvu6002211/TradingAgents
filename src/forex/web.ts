@@ -173,6 +173,7 @@ const PAGE = `<!doctype html>
       <div class="row">
         <button type="button" id="release-check" disabled>Kiểm tra gói</button>
         <button type="button" id="release-install" disabled>Cài và mở lại</button>
+        <button type="button" id="release-preserve" disabled>Cài và giữ vị thế</button>
         <button type="button" id="release-restore" disabled>Khôi phục gói</button>
         <button type="button" id="release-cancel" disabled>Hủy chờ</button>
       </div>
@@ -297,7 +298,7 @@ const releaseMessages={idle:'Kiểm tra gói đã được chuẩn bị ngoại 
   current:'Không có gói mới.',queued:'Đã xác nhận. Chờ dữ liệu vị thế mới, phân tích và Scanner kết thúc (tối đa 15 phút).',
   expired:'Đã hết thời gian chờ.',cancelled:'Đã hủy yêu cầu.',invalid:'Không xác minh được gói. Kiểm tra lại bản dựng cục bộ.',
   restarting:'Đang mở lại Desk. Trang sẽ tự kết nối lại.'};
-const releaseActions=['check','install','restore','cancel'];
+const releaseActions=['check','install','preserve','restore','cancel'];
 function renderRelease(info) {
   if(info && releaseInfo && info.revision<releaseInfo.revision) return;
   releaseInfo=info;
@@ -306,19 +307,24 @@ function renderRelease(info) {
   if(!info) return;
   $('release-version').textContent='Đang dùng: '+info.current+(info.available?' · Gói mới: '+info.available:'')+
     (info.previous?' · Gói trước: '+info.previous:'');
-  $('release-status').textContent=(info.queued==='restore'?'Khôi phục. ':'')+(releaseMessages[info.message]||'');
+  $('release-status').textContent=info.queued==='preserve'?'Đã yêu cầu cài và giữ vị thế.':
+    (info.queued==='restore'?'Khôi phục. ':'')+(releaseMessages[info.message]||'');
   const busy=['analysis','scanner'].includes(info.lock), locked=!!info.lock && !busy;
-  $('release-lock').textContent=locked?'Cần xác minh không có vị thế, LIMIT hoặc khóa an toàn. Tắt cả hai chế độ tự động và chờ tác vụ kết thúc.':
+  $('release-lock').textContent=info.queued==='preserve'?'Chờ đối chiếu vị thế mới (tối đa 30 giây).':
+    info.canPreserve?'Vị thế khớp nhật ký. Sau khi mở lại, Desk sẽ tạm dừng và cả hai chế độ tự động sẽ tắt.':
+    locked?'Cài thường cần hết vị thế và LIMIT. Để giữ vị thế MARKET của Desk, tạm dừng, tắt cả hai chế độ tự động, chờ hết tác vụ rồi kiểm tra gói lại.':
     busy?'Đang phân tích hoặc quét. Có thể xác nhận trước để chờ.':'';
   if(!connected || submittingRelease || info.message==='restarting') return;
   $('release-check').disabled=!!info.queued;
   $('release-install').disabled=!!info.queued || locked || !info.available;
+  $('release-preserve').disabled=!!info.queued || info.canPreserve!==true || !info.available;
   $('release-restore').disabled=!!info.queued || locked || !info.previous;
   $('release-cancel').disabled=!info.queued;
 }
 for(const action of releaseActions) $('release-'+action).onclick=async()=>{
   if(!connected || !state.session || !releaseInfo || submittingRelease || $('release-'+action).disabled) return;
   const {revision,available,previous}=releaseInfo;
+  if(action==='preserve' && (!available || !releaseInfo.canPreserve || !confirm('Cài gói '+available+' và giữ vị thế MARKET? Hãy kiểm tra MT5 không có lệnh chờ ngoài Desk. Desk không đóng lệnh hoặc sửa SL/TP. AI ngừng quản lý đến khi bạn bật lại. Nếu đối chiếu thất bại, Desk có thể dừng và cần mở lại thủ công.'))) return;
   const target=action==='install'?available:action==='restore'?previous:null;
   if(target && !confirm((action==='install'?'Cài gói ':'Khôi phục gói ')+target+' và mở lại Desk khi an toàn? Chờ tối đa 15 phút. Desk sẽ tạm dừng, Auto tắt, mô hình về mặc định.')) return;
   submittingRelease=true; renderRelease(releaseInfo);
@@ -1825,7 +1831,7 @@ async function handle(
     if (url.pathname === '/api/release') {
       const body = await readBody(req).catch(() => null) as {action?: unknown; revision?: unknown} | null;
       if (!body || Object.keys(body).length !== 2 || typeof body.action !== 'string' ||
-          !['check','install','restore','cancel'].includes(body.action) ||
+          !['check','install','preserve','restore','cancel'].includes(body.action) ||
           typeof body.revision !== 'number' || !Number.isSafeInteger(body.revision) || body.revision < 0) {
         res.writeHead(400).end(); return;
       }

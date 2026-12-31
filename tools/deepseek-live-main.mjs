@@ -10,11 +10,12 @@ import { Mt5McpClient } from '../.forex-desk/deepseek-live-build/forex/mt5-mcp-c
 import { deskPage, startWebServer } from '../.forex-desk/deepseek-live-build/forex/web.js';
 import { deskUpdates } from './desk-updates.mjs';
 import { boot } from './desk-bootstrap.mjs';
-import { finishHandoff, releaseQueue, updateGate as checkUpdateGate } from './desk-release.mjs';
+import { finishHandoff, releaseQueue, releaseIdle, updateGate as checkUpdateGate } from './desk-release.mjs';
 import { openAICompatibleClient } from '../.forex-desk/deepseek-live-build/models/openai-compatible.js';
 import { fullDesk, livePort, deskAnalyzer } from './deepseek-live.mjs';
 import { fullModelGate, fullModelPool, modelPositionGuard, vilaoModelIds } from './desk-full-model.mjs';
-import { management, manualReview, positionJournal } from './deepseek-management.mjs';
+import { management, manualReview, positionJournal, matchesPositionPlan } from './deepseek-management.mjs';
+import { createHash } from 'node:crypto';
 import { limitPort } from './deepseek-limit-port.mjs';
 import { limitReviewer } from './deepseek-limits.mjs';
 import { capitalDisplay } from './desk-capital.mjs';
@@ -246,16 +247,34 @@ function disarm(reason = 'safety-check', final = false) {
   }
 }
 // Apply only presentation and shadow filter settings. Check hard locks before queueable work.
-function updateGate() {
-  return checkUpdateGate({flags:controller.snapshot(),checked:modelPositions.checked(checked),positions,
-    locked:!!(stopping || uncertain || writing || reviewTask || manager.idle() || manual?.idle() || limits?.pending() ||
-      existsSync(lock) || existsSync(limitFile)),analyzing:runner.analyzing || !!top?.idle(),scanning:shadow?.isBusy()??false});
+function releaseState(final=false) {
+  return {flags:controller.snapshot(),checked:modelPositions.checked(checked),positions,
+    locked:!!(interrupted || (stopping && !final) || uncertain || writing || reviewTask || manager.idle() || manual?.idle() || limits?.pending() ||
+      existsSync(lock) || existsSync(limitFile)),analyzing:runner.analyzing || !!top?.idle(),scanning:shadow?.isBusy()??false};
 }
+const updateGate=()=>checkUpdateGate(releaseState());
 const updates = deskUpdates({page:deskPage, gate:()=>release.queued()?'locked':updateGate()});
-const release = releaseQueue({store:boot.store,current:boot.current,gate:()=>{
-  if (starting || updates.status().queued || runner.analysisStatus().some(m=>m.recovery==='queued') || fullModel.status().catalog==='loading') return 'locked';
-  return updateGate();
-}});
+const releaseBusy=()=>updates.status().queued || runner.analysisStatus().some(m=>m.recovery==='queued') || fullModel.status().catalog==='loading';
+// Bind a one-use handoff to confirmed Desk plans, not mark prices or floating P/L.
+// This is restricted to MARKET portfolios. No broker writes or raw plans in the ticket.
+function preservedPlan(final=false) {
+  if (!portfolio || liveLimits || !runner.paused || !algo || !checked || !controller.explicitlyDisarmed() ||
+      !positions.length || positions.length>4 || releaseBusy() ||
+      releaseIdle({...releaseState(final),checked:modelPositions.checked(positionReadAt)})!==true) return null;
+  const seen=new Set(), tickets=new Set(), identifiers=new Set(), plans=[];
+  for(const row of positions){
+    if(!portfolioSymbols.includes(row.symbol) || seen.has(row.symbol) || tickets.has(row.ticket) || identifiers.has(row.identifier) ||
+        row.risk_known!==true || !Number.isFinite(row.risk_to_stop_account_currency) || row.risk_to_stop_account_currency<0) return null;
+    const plan=journal.read(row.symbol);
+    if(!matchesPositionPlan(plan,row)) return null;
+    seen.add(row.symbol);tickets.add(row.ticket);identifiers.add(row.identifier);plans.push(plan);
+  }
+  plans.sort((a,b)=>a.ticket-b.ticket);
+  return createHash('sha256').update(JSON.stringify([env.MT5_SERVER,env.MT5_LOGIN,env.MT5_DESK_PORTFOLIO,portfolioSymbols,plans])).digest('hex');
+}
+const release = releaseQueue({store:boot.store,current:boot.current,
+  preserve:()=>starting ? null : preservedPlan(),
+  gate:()=>starting || releaseBusy() ? 'locked' : updateGate()});
 // send() owns the write mutex through the final authorization callback. Test
 // contention on admission, not inside that callback (it would reject its own write).
 const available=()=>{
@@ -320,12 +339,18 @@ try {
       algo = h.terminal?.algo_trading_enabled_in_terminal === true;
       if (!algo) disarm('algo-off');
       else if (controller.resumeAutomation()) log('Auto đã tự khôi phục theo lựa chọn đã bật (kiểm tra MT5 đạt, Algo BẬT).');
-      fullModel.maybeRefresh();
       checked = Date.now();
       if (!stopping) {
         if (starting) {
-          if (boot.restarted && (updateGate()!==true || !runner.paused)) throw Error('Unsafe restart');
-          boot.commit();
+          if (boot.preserved!==undefined) {
+            const verified=preservedPlan();
+            if (!boot.restarted || !verified || verified!==boot.preserved) throw Error('Position handoff mismatch');
+            boot.commit(verified);
+            last='Đã đối chiếu vị thế. Desk tạm dừng, Auto và AI quản lý đang tắt.';
+          } else {
+            if (boot.restarted && (updateGate()!==true || !runner.paused)) throw Error('Unsafe restart');
+            boot.commit();
+          }
           starting=false;
           log(`Desk V2 ${boot.current.slice(0,12)}${boot.restarted?' · Paused · Auto OFF':''}`);
         }
@@ -333,6 +358,7 @@ try {
           restart=release.tick();
           if (restart) { stop(); break; }
         }
+        fullModel.maybeRefresh();
         await syncLimit();
         if (stopping) break;
         if (!limits?.pending() && !writing) manager.poll(positions);
@@ -359,8 +385,6 @@ try {
   stop(); await Promise.allSettled([runner.idle(),manager.idle(),manual?.idle(),top?.idle()]); mt5.close();
   await learning?.drain();
 }
-await finishHandoff(boot,restart,()=>checkUpdateGate({
-  flags:controller.snapshot(), checked:modelPositions.checked(checked), positions,
-  locked:!!(interrupted || uncertain || writing || reviewTask || manager.idle() || manual?.idle() || limits?.pending() ||
-    existsSync(lock) || existsSync(limitFile)), analyzing:runner.analyzing || !!top?.idle(), scanning:shadow?.isBusy()??false,
-})===true);
+await finishHandoff(boot,restart,()=>restart.kind==='preserve'
+  ? !!restart.preserved && preservedPlan(true)===restart.preserved
+  : checkUpdateGate(releaseState(true))===true);

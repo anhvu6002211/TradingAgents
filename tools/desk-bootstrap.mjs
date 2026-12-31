@@ -9,5 +9,6 @@ const store=releaseStore();
 const startup=store.open(previous,Date.now(),true);
 loadBundle(startup.bundle);
 export const boot={store,current:startup.bundle.id,commit:startup.commit,restarted:!!previous || startup.changing,
-  handoff:({kind,id})=>store.handoff(nonce,startup.bundle.id,kind,id)};
+  preserved:startup.preserved,
+  handoff:({kind,id,preserved})=>store.handoff(nonce,startup.bundle.id,kind,id,Date.now(),preserved)};
 // Preloaded by Node --import before linking the application graph.

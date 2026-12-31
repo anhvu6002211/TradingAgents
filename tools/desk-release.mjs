@@ -78,10 +78,19 @@ export function releaseStore(root=releaseRoot){
   }
   // Only an orderly exit and the corresponding launcher nonce allow a restart.
   const ticket=nonce=>{requireValid(typeof nonce==='string' && /^[0-9a-f]{32}$/.test(nonce));return file('handoff-'+nonce);};
-  function handoff(nonce,current,kind,id,now=Date.now()){
-    requireValid(id!==current && id===select(kind,current));
-    get(current);
-    writeFileSync(ticket(nonce),JSON.stringify({current,kind,id,at:now}),{flag:'wx',flush:true});
+  // Preservation is a separate, one-use install operation, never a restore or offline selection.
+  function validateHandoff(current,kind,id,preserved){
+    const keep=kind==='preserve';
+    requireValid(id!==current && id===select(keep?'install':kind,current));
+    const activeBundle=get(current);
+    if(keep) {
+      requireValid(valid(preserved) && activeBundle.source.length===contextEntryModules.length &&
+        get(id).source.length===contextEntryModules.length && !existsSync(offline));
+    } else requireValid(preserved===undefined);
+  }
+  function handoff(nonce,current,kind,id,now=Date.now(),preserved){
+    validateHandoff(current,kind,id,preserved);
+    writeFileSync(ticket(nonce),JSON.stringify({current,kind,id,at:now,preserved}),{flag:'wx',flush:true});
   }
   // Local offline maintenance only. Never exposed as an HTTP action. Keep the
   // confirmed release until the candidate actually passes the startup checks.
@@ -94,12 +103,14 @@ export function releaseStore(root=releaseRoot){
   }
   function open(nonce,now=Date.now(),consumeOffline=false){
     const {current}=active();
-    let target=current;
+    let target=current, preserved;
     if(nonce){
       const path=ticket(nonce), request=JSON.parse(read(path));
       unlinkSync(path);
       requireValid(current && current===request.current && Number.isSafeInteger(request.at) &&
-        now>=request.at && now-request.at<=30000 && request.id===select(request.kind,current));
+        now>=request.at && now-request.at<=30000);
+      validateHandoff(current,request.kind,request.id,request.preserved);
+      preserved=request.preserved;
       target=request.id;
     } else if(consumeOffline && existsSync(offline)){
       const request=JSON.parse(read(offline));
@@ -111,15 +122,19 @@ export function releaseStore(root=releaseRoot){
       target=request.id;
     } else if(!target) target=staged();
     const bundle=get(target);
-    return {bundle,changing:!!current && target!==current,commit(){
+    return {bundle,preserved,changing:!!current && target!==current,commit(verified){
       requireValid(active().current===current);
+      if(preserved!==undefined) {
+        requireValid(verified===preserved);
+        validateHandoff(current,'preserve',target,preserved);
+      }
       if(target!==current){
         get(target);
         atomic(file('active.json'),JSON.stringify({current:target,previous:current}));
       }
     }};
   }
-  return {get,active,staged,select,selectOffline,handoff,open,stage(id){get(id);atomic(file('staged'),id);}};
+  return {get,active,staged,select,selectOffline,validateHandoff,handoff,open,stage(id){get(id);atomic(file('staged'),id);}};
 }
 
 // Only after the runner, manager and journal have drained and the bridge has
@@ -135,34 +150,43 @@ export async function finishHandoff(boot, restart, stillSafe) {
   process.exit(75);
 }
 
-// Both update paths use the same exposure gate. Only analysis and scanning may wait.
-export function updateGate({flags,checked,positions,locked,analyzing,scanning,now=Date.now()}){
+// Ordinary updates always require a flat account. The separate preserve path
+// additionally requires a paused controller and matching managed plans.
+export function releaseIdle({flags,checked,locked,analyzing,scanning,now=Date.now()}){
   const age=now-checked;
   if(locked!==false || flags?.autoEntry!==false || flags?.autoPositionManagement!==false ||
-      flags?.emergencyStop!==false || !Array.isArray(positions) || positions.length ||
-      !Number.isSafeInteger(checked) || checked<=0 || !(age>=0 && age<=25000)) return 'locked';
+      flags?.emergencyStop!==false || !Number.isSafeInteger(checked) || checked<=0 ||
+      !(age>=0 && age<=25000)) return 'locked';
   if(analyzing===true) return 'analysis';
   if(scanning===true) return 'scanner';
   return analyzing===false && scanning===false ? true : 'locked';
 }
 
+export function updateGate(input){
+  return Array.isArray(input.positions) && input.positions.length===0 ? releaseIdle(input) : 'locked';
+}
+
 // A request only arms a bounded wait. The main loop is the sole consumer, immediately
 // after a new successful position read and before starting more analysis or scanning.
-export function releaseQueue({store,current,gate,now=Date.now}){
-  let revision=0,available=null,previous=null,pending=null,message='idle';
+export function releaseQueue({store,current,gate,preserve,now=Date.now}){
+  let revision=0,available=null,previous=null,pending=null,message='idle',checkedPlan=null;
+  function snapshot(){
+    try {const value=preserve?.();return valid(value)?value:null;} catch {return null;}
+  }
+  const canPreserve=()=>!!checkedPlan && checkedPlan===snapshot();
   const lock=()=>{try{return gate();}catch{return 'locked';}};
   const waiting=reason=>reason==='analysis'||reason==='scanner';
   const clear=reason=>{pending=null;message=reason;revision++;};
   function status(){
     const reason=lock();
-    return {revision,current:current.slice(0,12),available:available?.slice(0,12)??null,
+    return {revision,canPreserve:!!available && !pending && canPreserve(),current:current.slice(0,12),available:available?.slice(0,12)??null,
       previous:previous?.slice(0,12)??null,queued:pending?.kind??null,message,lock:reason===true?null:reason};
   }
   function action(kind,expected){
     if(expected!==revision) return false;
     if(pending){if(kind!=='cancel') return false;clear('cancelled');return true;}
     if(kind==='check'){
-      available=previous=null;
+      available=previous=checkedPlan=null;
       try{
         const state=store.active();
         requireValid(state.current===current);
@@ -170,9 +194,19 @@ export function releaseQueue({store,current,gate,now=Date.now}){
         if(state.previous) previous=store.get(state.previous).id;
         const next=store.staged();
         if(next!==current) available=next;
+        const plan=available && snapshot();
+        if(plan){
+          try {store.validateHandoff(current,'preserve',available,plan);checkedPlan=plan;}
+          catch {checkedPlan=null;} // Other formats still support ordinary flat installs.
+        }
         clear(available?'ready':'current');
       }catch{clear('invalid');}
       return true;
+    }
+    if(kind==='preserve'){
+      if(!available || !canPreserve()) return false;
+      pending={kind,id:available,at:now(),preserved:checkedPlan};
+      message='queued';revision++;return true;
     }
     const id=kind==='install'?available:kind==='restore'?previous:null;
     const reason=lock();
@@ -184,6 +218,14 @@ export function releaseQueue({store,current,gate,now=Date.now}){
     if(!pending) return null;
     const age=now()-pending.at;
     if(!(age>=0 && age<900000)){clear('expired');return null;}
+    if(pending.kind==='preserve'){
+      const {kind,id,preserved}=pending;
+      if(age>=30000){clear('expired');return null;}
+      try {store.validateHandoff(current,kind,id,preserved);}
+      catch {available=checkedPlan=null;clear('invalid');return null;}
+      if(snapshot()!==preserved){cancel();return null;}
+      clear('restarting');return {kind,id,preserved};
+    }
     const reason=lock();
     if(waiting(reason)) return null;
     if(reason!==true){cancel();return null;}

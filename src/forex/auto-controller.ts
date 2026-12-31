@@ -80,6 +80,12 @@ export class AutoTradingController {
     }
   }
 
+  // A transient suspension is not consent to restart with exposure.
+  explicitlyDisarmed(): boolean {
+    return !this.suspended && !this.intent.autoEntry && !this.intent.autoPositionManagement &&
+      !this.state.autoEntry && !this.state.autoPositionManagement && !this.state.emergencyStop;
+  }
+
   snapshot(): AutoState {
     return { ...this.state };
   }

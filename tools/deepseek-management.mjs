@@ -65,6 +65,9 @@ export function positionJournal(file, symbols) {
   }};
 }
 function identity({entry,targets,trigger,...rest}) { return rest; }
+export function matchesPositionPlan(p, row) {
+  return matches(p, [row]);
+}
 function matches(p, rows) {
   const r = rows?.[0];
   return !!p && rows?.length===1 && r?.magic===26051 && r.ticket===p.ticket && r.identifier===p.identifier &&
